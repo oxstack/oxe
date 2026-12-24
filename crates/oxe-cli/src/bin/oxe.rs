@@ -459,7 +459,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3006,6 +3006,87 @@ fn cmd_vocab_freq(a: &Args) {
     }
 }
 
+fn teacher(args: &[String], spec: bool) -> Result<(), String> {
+    use oxe_speculator::oxs2::{distill, project, Trace, WIDTH};
+    use sha2::{Digest, Sha256};
+    let model = args
+        .first()
+        .ok_or("expected MODEL --prompts FILE --out FILE")?;
+    let mut opts = vec!["teacher".to_owned(), "--model".to_owned(), model.clone()];
+    opts.extend_from_slice(&args[1..]);
+    let a = Args::parse_from(opts);
+    let out = Path::new(a.get("out").ok_or("missing --out")?);
+    let mut text = String::new();
+    std::fs::File::open(a.get("prompts").ok_or("missing --prompts")?)
+        .and_then(|f| f.take(1048577).read_to_string(&mut text))
+        .map_err(|e| e.to_string())?;
+    if text.len() > 1048576 {
+        return Err("prompt file exceeds 1 MiB".into());
+    }
+    let tok = tokenizer::Tokenizer::from_gguf(a.model()).map_err(|e| format!("{e:?}"))?;
+    let ctx = 2048;
+    let s = setup(&a, ctx);
+    let mut eng = Engine::new(
+        &s.loaded.plan,
+        &s.loaded.ws,
+        EngineConfig {
+            n_ctx: ctx,
+            logits: spec,
+            trace: false,
+            profile: false,
+        },
+    )?;
+    if spec {
+        if !eng.supports_advisory_taps() {
+            return Err("requires exclusive L8/L10 taps".into());
+        }
+        eng.set_hidden_tap(&[8, 10]);
+    } else {
+        eng.start_moments()?
+    }
+    let mut traces = Vec::new();
+    let limit = (128usize << 20) / (tok.n_vocab().saturating_mul(4).saturating_add(8 * WIDTH));
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let tokens = tok.encode(line, true, false);
+        if tokens.len() > ctx {
+            return Err("prompt longer than 2048 tokens".into());
+        }
+        eng.reset();
+        let mut taps = [[[0; WIDTH]; 2]; 4];
+        for (i, t) in tokens.into_iter().enumerate() {
+            eng.step(&s.pool, t);
+            if spec {
+                if traces.len() >= limit.min(8192) {
+                    return Err("teacher trace budget exceeded".into());
+                }
+                let row = eng.tapped_lane(0);
+                if row.len() != 2 * s.loaded.plan.desc.n_embd || !row.iter().all(|x| x.is_finite())
+                {
+                    return Err("invalid hidden state".into());
+                }
+                let (l, r) = row.split_at(row.len() / 2);
+                taps.rotate_left(1);
+                taps[3] = [project(l), project(r)];
+                traces.push(Trace {
+                    taps,
+                    logits: eng.logits().to_vec(),
+                    start: i == 0,
+                })
+            }
+        }
+    }
+    if !spec {
+        return eng.save_moments(out);
+    }
+    let mut hash = Sha256::new();
+    let mut file = std::fs::File::open(a.model()).map_err(|e| e.to_string())?;
+    std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    let bytes = distill(hash.finalize().into(), &traces, a.num("heads", 4))?;
+    std::fs::File::create_new(out)
+        .and_then(|mut f| f.write_all(&bytes))
+        .map_err(|e| e.to_string())
+}
+
 fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {
     use std::fs::File;
     let raw = format!("{model}.oxq2h");
@@ -3019,7 +3100,16 @@ fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {
             return Err("turbo sidecar already exists".into());
         }
     }
-    let diagonal = if let Some(path) = hessian {
+    let calibrated = if let Some(path) = hessian {
+        let mut magic = [0; 4];
+        File::open(path)
+            .and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| e.to_string())?;
+        (magic == *b"OXH1").then_some(path)
+    } else {
+        None
+    };
+    let diagonal = if let Some(path) = hessian.filter(|_| calibrated.is_none()) {
         use std::io::Read;
         const LEN: usize = 27 * 160 * 512 * 4;
         let mut b = vec![0; LEN];
@@ -3043,15 +3133,24 @@ fn pack_turbo(model: &str, hessian: Option<&str>) -> Result<(), String> {
     let archive = tmp.path().join("archive");
     let z = tmp.path().join("compressed");
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
-    model::engine::oxq2h_cpm5::pack_with_diagonal(
-        model.as_ref(),
-        &archive,
-        oxq2h::Profile::Cpm31,
-        oxq2h::Coding::Trellis,
-        workers,
-        27,
-        diagonal.as_deref(),
-    )?;
+    if let Some(path) = calibrated {
+        model::engine::oxq2h_cpm5::pack_calibrated(
+            model.as_ref(),
+            &archive,
+            workers,
+            path.as_ref(),
+        )?;
+    } else {
+        model::engine::oxq2h_cpm5::pack_with_diagonal(
+            model.as_ref(),
+            &archive,
+            oxq2h::Profile::Cpm31,
+            oxq2h::Coding::Trellis,
+            workers,
+            27,
+            diagonal.as_deref(),
+        )?;
+    }
     (|| -> std::io::Result<()> {
         let src = File::open(&archive)?;
         let size = src.metadata()?.len();
@@ -3685,6 +3784,10 @@ fn main() {
     {
         let raw: Vec<String> = std::env::args().skip(1).collect();
         match raw.first().map(String::as_str) {
+            Some("spec-train") => return teacher(&raw[1..], true).unwrap_or_else(|e| die(&e)),
+            Some("cache") if raw.get(1).is_some_and(|v| v == "calibrate") => {
+                return teacher(&raw[2..], false).unwrap_or_else(|e| die(&e))
+            }
             Some("cache") if raw.get(1).is_some_and(|v| v == "pack-turbo") => {
                 let result = match &raw[2..] {
                     [model] => pack_turbo(model, None),

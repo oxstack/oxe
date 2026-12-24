@@ -14,6 +14,7 @@ npu-device = ["image-flow/npu-device", "npu-prefill", "model/npu-device", "oxn/d
 
 [dependencies]
 oxez = { path = "../oxez" }
+oxe-speculator = { path = "../oxe-speculator" }
 oxq2h = { path = "../oxq2h" }
 image-dit = { path = "../image-dit" }
 half = "2.7"

@@ -4791,3 +4791,64 @@ fn fixed_work_decode_dispatch_budget() {
         "eight decode steps used {episodes} barrier episodes"
     );
 }
+
+#[test]
+#[cfg_attr(not(target_arch = "aarch64"), ignore = "requires ARM kernels")]
+fn wave7_teacher_replay() -> Result<(), Box<dyn std::error::Error>> {
+    use oxe_speculator::oxs2::{distill, project, Model, Trace, WIDTH};
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("teacher.gguf");
+    transformer_layers("llama", true, false, false, 12).write(&path);
+    let digest = Sha256::digest(std::fs::read(&path)?).into();
+    let loaded = crate::load::open(
+        &path,
+        1,
+        128,
+        &LoadOptions {
+            backing: Backing::Anon,
+            verify: Verify::None,
+            ..Default::default()
+        },
+    )?;
+    let pool = sched::Pool::new(&[0], Duration::from_micros(50))?;
+    let build = || {
+        Engine::new(
+            &loaded.plan,
+            &loaded.ws,
+            EngineConfig {
+                n_ctx: 128,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+        )
+    };
+    let plain = build()?;
+    let mut engine = build()?;
+    engine.set_hidden_tap(&[8, 10]);
+    let mut taps = [[[0; WIDTH]; 2]; 4];
+    let mut rows = Vec::new();
+    for token in 3..11 {
+        assert_eq!(plain.step(&pool, token), engine.step(&pool, token));
+        assert!(plain
+            .logits()
+            .iter()
+            .zip(engine.logits())
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+        let row = engine.tapped_lane(0);
+        let (a, b) = row.split_at(row.len() / 2);
+        taps.rotate_left(1);
+        taps[3] = [project(a), project(b)];
+        rows.push(Trace {
+            taps,
+            logits: engine.logits().to_vec(),
+            start: token == 3,
+        });
+    }
+    let bytes = distill(digest, &rows, 4)?;
+    let model = Model::load(&bytes, &digest)?;
+    assert_eq!(model.vocab_size(), 64);
+    assert!(model.horizons(&taps)?.iter().all(|&id| id < 64));
+    Ok(())
+}
