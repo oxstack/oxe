@@ -921,6 +921,7 @@ const LOCAL: &[&str] = &[
     "OXE_MESH_CFG_PEER",
     "OXE_API_KEY",
     "OXE_API_KEY_FILE",
+    "OXE_FORGE_PROFILE",
     "OXE_FUZZ_RECORDING",
     "OXE_GIT_COMMIT",
     "OXE_INT8_GEMM_CFLAGS",

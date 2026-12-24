@@ -1,4 +1,4 @@
-//! FITQ 2.0 input-major U32 streams on Adreno (feature `hyperdrive`).
+//! FITQ 2.0 input-major U32 streams on Adreno and Apple Silicon Linux (Fq3p5 copies only, feature `hyperdrive`).
 //! Each plan owns its coherent weight panels and serializes submissions.
 //! Use [`Plan::load`] for direct file reads, [`Plan::upload`] for an explicit
 //! copy, or [`Plan::import`] to transfer a compatible host allocation. There
@@ -343,6 +343,37 @@ impl OwnedResidentPlan {
         }
         Ok(self)
     }
+    /// Submit block-major FWHT-128 A8 rows from Activation128::prepare_rows.
+    /// Transpose into coherent row-major records without a staging allocation.
+    pub fn submit_activations(
+        &mut self,
+        rows: usize,
+        unit: f32,
+        act: &[fitq::activation::Activation128],
+    ) -> R<PendingBatch<'_>> {
+        let blocks = self.plan.shape.k / 128;
+        if rows.checked_mul(blocks) != Some(act.len()) {
+            return Err("invalid FITQ activation count".into());
+        }
+        self.submit_packed(rows, unit, PackedOutput::Full, |dst| {
+            for (i, d) in dst.iter_mut().enumerate() {
+                let b = &act[(i % blocks) * rows + i / blocks];
+                if !b.scale.is_finite()
+                    || b.scale <= 0.
+                    || b.sum != b.q.iter().map(|&x| i32::from(x)).sum::<i32>()
+                {
+                    return Err("invalid FITQ activation".into());
+                }
+                d[0] = b.sum as u32;
+                d[1] = b.scale.to_bits();
+                for (word, q) in d[2..].iter_mut().zip(b.q.as_chunks::<4>().0) {
+                    *word = u32::from_le_bytes(q.map(|v| v as u8));
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Fill the coherent input in place, in row-major order, one record per
     /// 128 inputs. Each record contains sum, FP32 scale bits and 32 LE words.
     /// The producer is responsible for the sum and finite scale, as for
@@ -563,13 +594,19 @@ impl Plan {
                         ((start / 16) | ((cols / 16) << 16)) as u32,
                     )
                 } else {
-                    Queue::init(Some(External::Fitq(host.take())), kernel_for(1))
+                    let source = if matches!(code, CodeId::Fq3p5) && host.is_none() {
+                        External::Fq3p5
+                    } else {
+                        External::Fitq(host.take())
+                    };
+                    Queue::init(Some(source), kernel_for(1))
                 }
             }
             .map_err(|e| {
                 format!(
-                    "FITQ requires Adreno Vulkan 1.3, accelerated packed mixed \
-                    shaderIntegerDotProduct and HOST_CACHED coherent memory \
+                    "FITQ requires Adreno Vulkan 1.3 with accelerated packed mixed \
+                    shaderIntegerDotProduct or Apple M2 Linux Vulkan 1.4 with integer dot \
+                    (copied Fq3p5 only), and HOST_CACHED coherent memory \
                     (import requires VK_EXT_external_memory_host): {e:?}"
                 )
             })?;
