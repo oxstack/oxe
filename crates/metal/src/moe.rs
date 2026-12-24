@@ -664,6 +664,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     }
     let session = MiniMetalSession {
         draft: DraftLease::default(),
+        prune: std::env::var("OXE_MINI_METAL_PRUNE").as_deref() == Ok("on"),
         model,
         _weights: ws,
         flash,
@@ -705,6 +706,7 @@ impl Drop for DraftLease {
 
 struct MiniMetalSession<'a> {
     draft: DraftLease,
+    prune: bool,
     flash: bool,
     model: Mini,
     _weights: &'a model::weights::WeightStore,
@@ -728,6 +730,10 @@ impl Drop for MiniMetalSession<'_> {
 impl model::engine::MiniBackend for MiniMetalSession<'_> {
     fn split_attention(&self) -> bool {
         self.flash
+    }
+
+    fn pruned_routes(&self) -> bool {
+        self.prune
     }
 
     unsafe fn draft(&mut self, mut b: model::dflash::MiniDraft<'_>) -> bool {
@@ -869,11 +875,11 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         {
             return Err("invalid MiniCPM5 Metal burst".into());
         }
-        // The relaxed matrix kernel changes rounding at M >= 6. A SAM
-        // verification must match M=1 even when the router is pruned.
+        // The relaxed matrix kernel changes rounding at M >= 6, and exact_copy
+        // verification must keep all 16 routes unpruned.
         let relaxed = b.relaxed && !packed;
-        m.matrix = u32::from(relaxed && !b.exact_copy);
-        m.routed_k = if relaxed && n <= 16 && matches!(b.routed_k, 8 | 10) {
+        m.matrix = u32::from(relaxed && !b.exact_copy && n <= 16);
+        m.routed_k = if relaxed && !b.exact_copy && n <= 16 && matches!(b.routed_k, 8 | 10) {
             u32::from(b.routed_k)
         } else {
             16

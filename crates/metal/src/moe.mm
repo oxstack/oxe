@@ -31,8 +31,18 @@ struct MiniProgram {
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
         auto options = [MTLCompileOptions new];
-        options.mathMode = MTLMathModeSafe;
-        options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0, *)) {
+            options.mathMode = MTLMathModeSafe;
+            options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else
+#endif
+        {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            options.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
         if (narrow) {
             auto v=std::getenv("OXE_MINI_METAL_PANEL8");
             if (v && !strcmp(v,"1")) panelWidth=8;
@@ -136,8 +146,7 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
         auto session=new MiniMetalSession{};
         session->flash=flash;
         const char *prune=std::getenv("OXE_MINI_METAL_PRUNE");
-        session->prune=prune ? !strcmp(prune,"on") :
-            [program.device.name isEqualToString:@"Apple M4 Pro"];
+        session->prune=prune && !strcmp(prune,"on");
         session->unretained=unretained;
         session->program=&program;
         session->queue=[program.device newCommandQueue];

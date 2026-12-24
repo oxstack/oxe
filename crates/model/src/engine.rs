@@ -1797,9 +1797,26 @@ pub struct MiniBurst<'b> {
     pub hidden: &'b mut [f32],
 }
 
+#[cfg_attr(
+    not(all(target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+fn append_mini_metal_state_tag(kv: &mut String, split_attention: bool, pruned_routes: bool) {
+    kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
+    if split_attention {
+        kv.push_str("-split256-v1");
+    }
+    if pruned_routes {
+        kv.push_str("-prune-k10-k8-e3-2-v1");
+    }
+}
+
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub trait MiniBackend: Send {
     fn split_attention(&self) -> bool {
+        false
+    }
+    fn pruned_routes(&self) -> bool {
         false
     }
     /// # Safety
@@ -3400,12 +3417,15 @@ impl<'a> Engine<'a> {
         self.moe_edge_first = cfg.moe_edge_first;
         self.moe_edge_last = cfg.moe_edge_last;
         self.moe_k_mid = cfg.moe_k_mid;
-        self.mini_metal_k =
-            if self.relax_delta > 0.0 && cfg.moe_edge_first <= 3 && cfg.moe_edge_last <= 2 {
-                cfg.mini_metal_k
-            } else {
-                0
-            };
+        self.mini_metal_k = if self.relax_delta > 0.0
+            && self.moe_prune_tau > 0.0
+            && cfg.moe_edge_first <= 3
+            && cfg.moe_edge_last <= 2
+        {
+            cfg.mini_metal_k
+        } else {
+            0
+        };
         self.finish_tq4();
         self.cpm_decode = false;
         self.moe_union_budget = 0;
@@ -5320,10 +5340,8 @@ impl<'a> Engine<'a> {
         let mut kv = self.kv_type().state_tag();
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if let Some(backend) = &self.mini {
-            kv.push_str(" decode=mini-metal-f16-kt-vt-v1");
-            if backend.lock().unwrap().split_attention() {
-                kv.push_str("-split256-v1");
-            }
+            let guard = backend.lock().unwrap();
+            append_mini_metal_state_tag(&mut kv, guard.split_attention(), guard.pruned_routes());
         }
         if d.rope_attn_factor != 1. {
             kv.push_str(&format!(" rope_attn={}", d.rope_attn_factor));
@@ -5725,6 +5743,19 @@ impl<'a> Engine<'a> {
         Ok(())
     }
 
+    #[cfg_attr(
+        not(all(target_os = "macos", target_arch = "aarch64")),
+        allow(dead_code)
+    )]
+    #[inline]
+    fn mini_verify_mode(&self, exact_copy: bool) -> (bool, u8) {
+        if exact_copy {
+            (false, 0)
+        } else {
+            (self.is_fast_mode(), self.mini_metal_k)
+        }
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn mini_verify(
         &self,
@@ -5757,11 +5788,12 @@ impl<'a> Engine<'a> {
         };
         let greedy = self.argmax_scopes.load(Relaxed) != 0;
         let mut top = [[0; 4]; MAX_LANES];
+        let (relaxed, routed_k) = self.mini_verify_mode(exact_copy);
         backend
             .run(MiniBurst {
                 exact_copy,
-                relaxed: self.is_fast_mode(),
-                routed_k: self.mini_metal_k,
+                relaxed,
+                routed_k,
                 slots: &mut [],
                 top: greedy.then_some(&mut top[..n]),
                 tokens,
@@ -18304,8 +18336,11 @@ mod w5c_tests {
         ] {
             e.set_fast_config_v2(candidate);
             assert_eq!(e.mini_metal_k, width);
+            assert_eq!(e.mini_verify_mode(false), (true, width));
+            assert_eq!(e.mini_verify_mode(true), (false, 0));
             e.set_fast_config_v2(FastModeV2Config::strict());
             assert_eq!(e.mini_metal_k, 0);
+            assert_eq!(e.mini_verify_mode(false), (false, 0));
             candidate.moe_edge_first = 4;
             e.set_fast_config_v2(candidate);
             assert_eq!(e.mini_metal_k, 0);
@@ -18314,6 +18349,15 @@ mod w5c_tests {
             e.set_fast_config_v2(candidate);
             assert_eq!(e.mini_metal_k, 0);
         }
+        let mut s_plain = String::from("kv=f16");
+        append_mini_metal_state_tag(&mut s_plain, false, false);
+        let mut s_pruned = String::from("kv=f16");
+        append_mini_metal_state_tag(&mut s_pruned, false, true);
+        assert_ne!(s_plain, s_pruned);
+        assert!(s_pruned.ends_with("-prune-k10-k8-e3-2-v1"));
+        let mut s_both = String::from("kv=f16");
+        append_mini_metal_state_tag(&mut s_both, true, true);
+        assert!(s_both.ends_with("-split256-v1-prune-k10-k8-e3-2-v1"));
         let mut cfg = FastModeV2Config::fast();
         cfg.moe_k_mid = 14;
         cfg.moe_k_floor = 14;

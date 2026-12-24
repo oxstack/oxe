@@ -297,7 +297,7 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
             if((as_type<uint>(best[i].weight)&0x7f800000u)==0x7f800000u)
                 best[i].weight=0;
         if(policy[3]>0) {
-            uint k=uint(policy[3]);
+            uint k=min(uint(policy[3]),8u);
             float orig=0, kept=0;
             for(uint i=0;i<8;++i) {
                 float w=best[i].weight;
@@ -306,7 +306,9 @@ inline void step_prune(thread Pick *best,threadgroup uint *ids,constant float *p
                 else best[i].weight=0;
             }
             float scale=kept>0 ? sqrt(orig/kept) : 0;
-            for(uint i=0;i<k;++i) best[i].weight*=scale;
+            if(!isfinite(scale)) scale=0;
+            for(uint i=0;i<k;++i)
+                if(best[i].weight!=0) best[i].weight*=scale;
             return;
         }
         uint n=8;

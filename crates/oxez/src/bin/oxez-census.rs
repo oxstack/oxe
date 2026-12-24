@@ -38,11 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => "other",
         };
         let group = formats.entry(label).or_default();
-        group.raw += s.raw;
-        group.packed += s.packed;
-        group.weights += s.weights;
-        group.decoded += s.decoded;
-        group.scanned += s.scanned;
+        group.raw = group.raw.saturating_add(s.raw);
+        group.packed = group.packed.saturating_add(s.packed);
+        group.weights = group.weights.saturating_add(s.weights);
+        group.decoded = group.decoded.saturating_add(s.decoded);
+        group.scanned = group.scanned.saturating_add(s.scanned);
         group.elapsed += s.elapsed;
         group.entropy_bits += s.entropy_bits;
         tensors.raw = tensors.raw.saturating_add(s.raw);

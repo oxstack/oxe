@@ -105,7 +105,15 @@ int main() {
         id<MTLComputePipelineState> pipelines[3];
         for (int i = 0; i < 3; ++i) {
             auto opts = [MTLCompileOptions new];
-            opts.mathMode = MTLMathModeSafe;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+            if (@available(macOS 15.0, *))
+                opts.mathMode = MTLMathModeSafe;
+            else
+#endif
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
             opts.preprocessorMacros = @{@"PACKED": @(int(i > 0)), @"CHECK": @(int(i == 2))};
             NSError *error = nil;
             auto lib = [gpu newLibraryWithSource:source options:opts error:&error];
