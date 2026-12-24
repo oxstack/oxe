@@ -7717,6 +7717,109 @@ impl<'a> Engine<'a> {
         self.lanes = lanes;
     }
 
+    /// One causal copy, with projection panels spanning both attention groups.
+    /// Tiled KV8 attention finishes each group and barriers before
+    /// the next reads its prefix in the same cache. No separate slots, tree
+    /// masks, per-sequence cache ownership changes or approximate head scores.
+    pub fn verify_nanbeige_copy<P: Team + ?Sized>(
+        &mut self,
+        pool: &P,
+        tokens: &[u32],
+    ) -> Option<[u32; 64]> {
+        let n = tokens.len();
+        let pos = self.pos();
+        let d = &self.plan.desc;
+        if d.arch_kind() != crate::desc::Arch::Nanbeige
+            || d.num_loops != 2
+            || d.n_recurrent() != 0
+            || self.mtp.is_some()
+            || !self.head_rows.is_empty()
+            || self.kv_type() != KvType::KV8
+            || !(33..=64).contains(&n)
+            || n > self.n_ctx.saturating_sub(pos)
+            || n > self.max_batch_rows
+            || tokens.iter().any(|&t| t as usize >= d.n_vocab)
+            || !self.split_loop_attn_invariant(pos, n - 1, MAX_LANES)
+            || self.fused_at(pos + n - 1, MAX_LANES)
+            || !self.tiled_at_lanes(pos + n - 1, MAX_LANES)
+        {
+            return None;
+        }
+        #[cfg(feature = "f32-reference")]
+        if self.f32_reference.is_some() {
+            return None;
+        }
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill.is_some() {
+            return None;
+        }
+        if n > self.lanes {
+            let required = self
+                .packed_growth_bytes()
+                .saturating_add(self.scratch._state.len());
+            if crate::weights::mem_available_bytes().unwrap_or_default()
+                < (required as u64).saturating_add(512 << 20)
+            {
+                return None;
+            }
+            self.ensure_packed_lanes(self.max_batch_rows.min(64));
+        }
+        let kv = self.primary_kv_backing();
+        let mut seqs = [MultiSlotSeqMeta {
+            kv,
+            lane_start: 0,
+            lane_end: n / 2,
+        }; MAX_BATCH_SLOTS];
+        seqs[1].lane_start = n / 2;
+        seqs[1].lane_end = n;
+        seqs[1].kv.pos0 += n / 2;
+        let mut lane_seq = [(0, 0); MAX_BATCH_ROWS];
+        for (i, lane) in lane_seq[..n].iter_mut().enumerate() {
+            let group = usize::from(i >= n / 2);
+            *lane = (group as u8, (i - seqs[group].lane_start) as u8);
+            self.rope_init(i, pos + i);
+        }
+        let ms = MultiSlotRun {
+            routes: None,
+            cohorts: [cohort::Group::default(); MAX_BATCH_SLOTS],
+            n_seqs: 2,
+            seqs,
+            lane_seq,
+        };
+        self.note_kv(pos + n);
+        self.reset_cand_vals();
+        self.governor.pending.store(false, Relaxed);
+        let run = Run {
+            phases: self.phases_for_pool(pool),
+            toks: tokens,
+            pos0: pos,
+            head_mask: u32::MAX,
+            head_norm: self.plan.out_norm,
+            mtp: false,
+            seed: false,
+            tree: None,
+            active_lanes: AtomicUsize::new(n),
+            drop_layer: AtomicUsize::new(d.n_layer),
+            survivals: None,
+            start_at_layer: None,
+            stop_after_layer: None,
+            lane_offset: 0,
+            union_budget: 0,
+            exact_copy: true,
+            multi_slot: Some(&ms),
+        };
+        self.dispatch_run(pool, &run);
+        self.pend[0].store(pos, Relaxed);
+        self.pend[1].store(kv.cur_slot, Relaxed);
+        self.pend[2].store(n, Relaxed);
+        self.pend[3].store(0, Relaxed);
+        let mut out = [u32::MAX; 64];
+        for (i, id) in out[..n].iter_mut().enumerate() {
+            *id = self.gather_argmax(i);
+        }
+        Some(out)
+    }
+
     /// Strictly-lossless multi-slot packed decode/verify (`B = 1..=MAX_BATCH_SLOTS`):
     /// packs active tokens from `seqs` (each with its own independent [`SlotKv`] or the primary KV
     /// when `slot == None`, and its own logical `pos0`) into ONE shared `thread_run` pass over ONE
@@ -20343,6 +20446,71 @@ mod w5c_tests {
             }
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nanbeige_copy_packed_winners_taps_and_partial_rewind() {
+        let dir = std::env::temp_dir().join(format!("oxe-nanbeige-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("copy.gguf");
+        write_nanbeige_mini_model(&path, false);
+        let (plan, ws, pool) = load_test_parts(&path, 4);
+        let make = || {
+            let mut e = Engine::with_batch_rows(
+                &plan,
+                &ws,
+                cfg512(),
+                EngineOptions {
+                    verify_lanes: MAX_LANES,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+                0,
+                64,
+            )
+            .unwrap();
+            e.set_attn_fused(false);
+            e.set_hidden_tap(&[1, 3]);
+            e
+        };
+        let tokens: Vec<u32> = (0..65).map(|x| x * 7 % 64).collect();
+        let mut batch = make();
+        assert!(batch.verify_nanbeige_copy(&pool, &tokens).is_none());
+        assert!(batch.verify_nanbeige_copy(&pool, &[64; 48]).is_none());
+        assert_eq!(batch.pos(), 0);
+        for n in [33, 48, 64] {
+            batch.reset();
+            let plain = make();
+            for tok in [9, 1, 11] {
+                batch.step(&pool, tok);
+                plain.step(&pool, tok);
+            }
+            let ids = batch.verify_nanbeige_copy(&pool, &tokens[..n]).unwrap();
+            assert_eq!(batch.tapped_lane(n - 1).len(), 2 * plan.desc.n_embd);
+            for (&tok, &id) in tokens.iter().zip(&ids[..n]) {
+                assert_eq!(plain.step(&pool, tok), id);
+            }
+            batch.commit(n);
+            let mut actual = Vec::new();
+            let mut expected = Vec::new();
+            batch.write_kv_rows(0, n + 3, &mut actual).unwrap();
+            plain.write_kv_rows(0, n + 3, &mut expected).unwrap();
+            assert!(actual == expected, "KV mismatch at width {n}");
+            batch.commit(n - 1);
+            batch.commit(7);
+            plain.reset();
+            for tok in [9, 1, 11] {
+                plain.step(&pool, tok);
+            }
+            for &tok in &tokens[..7] {
+                plain.step(&pool, tok);
+            }
+            assert_eq!(batch.pos(), 10);
+            for tok in [11, 24, 33] {
+                assert_eq!(batch.step(&pool, tok), plain.step(&pool, tok));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
