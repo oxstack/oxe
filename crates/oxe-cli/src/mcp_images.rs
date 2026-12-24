@@ -203,9 +203,11 @@ pub(super) fn call(
     let bytes = if a.stream == Some(true) {
         body["stream"] = json!(true);
         body["partial_images"] = json!(3);
-        let response = server
-            .http
-            .post(format!("{}/v1/{path}", server.base))
+        let mut req = server.http.post(format!("{}/v1/{path}", server.base));
+        if let Some(key) = &server.bearer {
+            req = req.header("Authorization", key.as_str());
+        }
+        let response = req
             .config()
             .http_status_as_error(false)
             .build()

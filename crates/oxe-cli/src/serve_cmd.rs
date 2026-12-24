@@ -819,7 +819,7 @@ async fn handle(
                 .await
                 .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             {
-                for field in ["elastic_memory", "tuned_width"] {
+                for field in ["elastic_memory", "tuned_width", "shadow_strict"] {
                     status[field] = sample[field].take();
                 }
             }
@@ -838,6 +838,18 @@ async fn handle(
                 return busy_response(messages);
             };
             audio(request, host).await
+        }
+        (&Method::GET, path) if path.starts_with("/v1/models/") => {
+            let id = &path["/v1/models/".len()..];
+            let mut catalog = host.models_body();
+            if let Some(row) = catalog["data"]
+                .as_array_mut()
+                .and_then(|rows| rows.iter_mut().find(|v| v["id"] == id))
+            {
+                json_response(StatusCode::OK, row.take())
+            } else {
+                error_body(StatusCode::NOT_FOUND, "unknown model")
+            }
         }
         (&Method::GET, "/v1/models") | (&Method::GET, "/models") => {
             let mut catalog = host.models_body();
@@ -2907,13 +2919,31 @@ impl Host {
         }
         for (id, route) in launches {
             let model = &cfg.models[id];
+            let mut worker_env = base_environment.clone();
+            let authorized = if model.image() {
+                worker_env.remove("OXE_MESH_DRAFTER");
+                worker_env.contains_key("OXE_MESH_CFG_PEER")
+            } else {
+                worker_env.remove("OXE_MESH_CFG_PEER");
+                worker_env
+                    .get("OXE_MESH_SERVE_DRAFT")
+                    .is_some_and(|s| s == "1")
+                    && worker_env.contains_key("OXE_MESH_DRAFTER")
+            };
+            if authorized {
+                if let Some(secret) = lookup("OXE_MESH_SECRET") {
+                    worker_env.insert("OXE_MESH_SECRET".into(), secret);
+                }
+            } else {
+                worker_env.remove("OXE_MESH_SECRET");
+            }
             let (model, endpoint, auth) = prepare_model(
                 id,
                 model,
                 image_bytes.get(id).copied(),
                 route,
                 &binary,
-                &base_environment,
+                &worker_env,
                 &run_dir,
                 cfg.startup_timeout_seconds,
             )?;
@@ -4405,6 +4435,7 @@ fn prepare_model(
         ));
     }
     inject_npu_env_if_needed(
+        model.image(),
         &model.arguments,
         &mut child_environment,
         model::dflash::probe_npu_device,
@@ -4559,6 +4590,7 @@ fn fail(message: &str) -> ! {
 /// `DSP_LIBRARY_PATH`) for child processes configured with `--oxe-npu-prefill auto|device*`,
 /// strictly respecting any user override already present in `child_env`.
 fn inject_npu_env_if_needed(
+    image: bool,
     arguments: &[String],
     child_env: &mut BTreeMap<OsString, OsString>,
     probe: impl FnOnce() -> Option<model::dflash::NpuDeviceInfo>,
@@ -4571,7 +4603,7 @@ fn inject_npu_env_if_needed(
         npu_mode.as_deref(),
         Some("auto") | Some("device") | Some("device:w8") | Some("device:fp16")
     );
-    if !wants_device {
+    if !image && !wants_device {
         return;
     }
     if let Some(info) = probe() {
@@ -4918,9 +4950,13 @@ mod tests {
             })
         };
 
+        let mut image = BTreeMap::new();
+        inject_npu_env_if_needed(true, &[], &mut image, fake_info);
+        assert_eq!(image[std::ffi::OsStr::new("OXN_ATTENDED")], "1");
         // 1. `--oxe-npu-prefill auto` with NPU present injects defaults.
         let mut env = BTreeMap::new();
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env,
             fake_info,
@@ -4952,6 +4988,7 @@ mod tests {
             OsString::from("/custom/dsp"),
         );
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env_ov,
             fake_info,
@@ -4972,6 +5009,7 @@ mod tests {
         // 3. Missing NPU hardware -> clean CPU-only fallback (no env injected).
         let mut env_none = BTreeMap::new();
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env_none,
             || None,
@@ -4980,7 +5018,12 @@ mod tests {
 
         // 4. CPU-only model args -> probe not needed, no env injected.
         let mut env_cpu = BTreeMap::new();
-        inject_npu_env_if_needed(&["--engine".into(), "oxe".into()], &mut env_cpu, fake_info);
+        inject_npu_env_if_needed(
+            false,
+            &["--engine".into(), "oxe".into()],
+            &mut env_cpu,
+            fake_info,
+        );
         assert!(env_cpu.is_empty());
     }
 
@@ -5032,6 +5075,30 @@ margin_bytes = 1
     }
 
     #[test]
+    fn mesh_secret_only_reaches_opted_in_draft_worker() {
+        for enabled in ["0", "1"] {
+            let host = super::Host::with_child_env(long_context_config(), None, |key| {
+                Some(
+                    match key {
+                        "OXE_MESH_SERVE_DRAFT" => enabled,
+                        "OXE_MESH_DRAFTER" | "OXE_MESH_CFG_PEER" => "127.0.0.1:7890",
+                        "OXE_MESH_SECRET" => "test-only",
+                        _ => return None,
+                    }
+                    .to_string(),
+                )
+            })
+            .unwrap();
+            let env = &host.models["demo"].config.environment;
+            assert_eq!(
+                env.contains_key(std::ffi::OsStr::new("OXE_MESH_SECRET")),
+                enabled == "1"
+            );
+            assert!(!env.contains_key(std::ffi::OsStr::new("OXE_MESH_CFG_PEER")));
+            assert!(!host.base_environment.contains_key("OXE_MESH_SECRET"));
+        }
+    }
+    #[test]
     fn documented_runtime_environment_survives_scrubbing() {
         let host = super::Host::with_child_env(long_context_config(), None, |key| {
             (key.starts_with("OX")
@@ -5054,7 +5121,7 @@ margin_bytes = 1
             assert_eq!(host.base_environment.get(key), Some(&value), "{key}");
             // The stub must not activate the Qwen-only pager. Admission
             // resolves this one switch separately for each model.
-            if key != "OXE_QWEN4_NVME_KV" {
+            if key != "OXE_QWEN4_NVME_KV" && key != "OXE_MESH_CFG_PEER" {
                 assert_eq!(
                     env.get(std::ffi::OsStr::new(key)).and_then(|v| v.to_str()),
                     Some(value.as_str()),
@@ -5081,8 +5148,6 @@ margin_bytes = 1
                         | "OXE_CHANNEL"
                         | "OXE_CLUSTER_GATE_URL"
                         | "OXE_MESH_SECRET"
-                        | "OXE_MESH_DRAFTER"
-                        | "OXE_MESH_CFG_PEER"
                         | "OXE_CLUSTER_IROH_KEY"
                         | "OXE_CLUSTER_IROH_LOCAL"
                         | "OXE_CLUSTER_JOIN_KEY_FILE"

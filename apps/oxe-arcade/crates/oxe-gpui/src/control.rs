@@ -90,7 +90,22 @@ async fn listen(addr: SocketAddr, tx: &Sender<Update>) -> Result<()> {
         .body(Empty::<Bytes>::new())?;
     let mut response = sender.send_request(req).await?;
     if !response.status().is_success() {
-        return Err(response.status().to_string().into());
+        let status = response.status();
+        let read = async {
+            let body = http_body_util::Limited::new(response.into_body(), 64 << 10)
+                .collect()
+                .await
+                .ok()?
+                .to_bytes();
+            let json: Json = serde_json::from_slice(&body).ok()?;
+            Some(json["error"]["message"].as_str()?.to_owned())
+        };
+        let message = tokio::time::timeout(std::time::Duration::from_secs(3), read)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| "control stream unavailable".into());
+        return Err(format!("HTTP {status}: {message}").into());
     }
     let mut line = Vec::new();
     let mut event = String::new();

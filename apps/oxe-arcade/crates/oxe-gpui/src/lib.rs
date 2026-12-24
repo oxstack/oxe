@@ -1182,7 +1182,7 @@ impl OxeArcadeView {
                     p.message = msg;
                     return;
                 }
-                if self.busy == Some("Generating") {
+                if self.busy == Some("Generating") && self.chat.empty_response() {
                     self.chat.turns.pop();
                     self.chat.retry = self
                         .chat

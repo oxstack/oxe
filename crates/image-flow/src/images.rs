@@ -93,6 +93,7 @@ struct Fields {
     stream: bool,
     #[serde(default)]
     partial_images: Option<usize>,
+    oxe_mesh_cfg: Option<MeshCfg>,
     #[serde(default)]
     oxe_progress: bool,
     model: String,
@@ -139,10 +140,19 @@ pub enum ImageEvent {
     Step { current: usize, total: usize },
     Preview { index: usize, png: Vec<u8> },
     Completed(Value),
-    Failed,
+    Failed(String),
 }
 
+/// An operator-provisioned unconditional branch. No request-supplied endpoints.
+#[derive(Clone, Copy, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeshCfg {
+    pub conditioning: u64,
+    pub guidance: f32,
+}
 pub struct Job {
+    pub oxe_mesh_cfg: Option<MeshCfg>,
+    pub guidance: Option<Box<dyn crate::ideogram46::Guidance>>,
     pub stream: bool,
     partial_images: usize,
     oxe_progress: bool,
@@ -369,7 +379,14 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
             return Err("expected matching PNG mask".into());
         }
     }
+    if let Some(cfg) = f.oxe_mesh_cfg {
+        if edit || n != 1 || !(0.0..=30.).contains(&cfg.guidance) {
+            return Err("mesh CFG requires one generation and guidance in 0..30".into());
+        }
+    }
     Ok(Job {
+        oxe_mesh_cfg: f.oxe_mesh_cfg,
+        guidance: None,
         stream: f.stream,
         partial_images: f.partial_images.unwrap_or(usize::from(f.stream)),
         oxe_progress: f.oxe_progress,
@@ -1013,7 +1030,12 @@ impl Job {
                 // x, norm, QKV, output/projection or two FFN planes, plus
                 // probe and three residuals in approximate modes. Allow packing.
                 let planes = if mode == "strict" { 8 } else { 12 };
-                (3 << 30) + rows * 4608 * 4 * planes
+                let cfg_buffers = if self.oxe_mesh_cfg.is_some() {
+                    rows * 128 * 32
+                } else {
+                    0
+                };
+                (3 << 30) + rows * 4608 * 4 * planes + cfg_buffers
             }
             Manifest::Klein { npu_dit, .. } => {
                 // Fast load overlaps mapped Q8_0, packed rows, float embedders and DMA.
@@ -1054,6 +1076,11 @@ impl Job {
     }
 
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
+        if self.oxe_mesh_cfg.is_some()
+            && (mode != "fast" || !matches!(manifest, Manifest::Ideogram { .. }))
+        {
+            return Err("mesh CFG requires a fast Ideogram generation route".into());
+        }
         match manifest {
             Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. }
                 if !self.refs.is_empty()
@@ -1159,6 +1186,9 @@ impl Job {
         mut raw: Option<&mut Vec<u8>>,
     ) -> Result<Value> {
         self.validate(manifest, mode)?;
+        if self.oxe_mesh_cfg.is_some() && self.guidance.is_none() {
+            return Err("mesh CFG dispatch missing".into());
+        }
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(12));
         #[cfg(target_os = "linux")]
         let threads = if sched::is_apple_silicon() {
@@ -1528,7 +1558,7 @@ impl Job {
                                 &packed,
                                 &grids,
                                 seed,
-                                regions.as_mut(),
+                                (regions.as_mut(), self.guidance.as_deref()),
                                 |current, z| {
                                     self.step(
                                         current,
@@ -2171,7 +2201,7 @@ impl Job {
                         &packed,
                         &grids,
                         seed,
-                        regions.as_mut(),
+                        (regions.as_mut(), None),
                         |current, z| {
                             self.step(current, steps, original.as_ref().zip(mask.as_ref()), || {
                                 Ok(Rgb {
@@ -2973,4 +3003,17 @@ fn progressive_three_frames() {
         eprintln!("synthetic preview {index} at {elapsed:?}");
     }
     assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn cfg_plan_survives_supervisor_and_rejects_edits() {
+    let body=br#"{"model":"art:fast","prompt":"sky","size":"512x512","oxe_mesh_cfg":{"conditioning":17,"guidance":2.0}}"#;
+    let job = parse("application/json", body, false).unwrap();
+    let forwarded = parse_prepared(&job.worker_body(), false).unwrap();
+    let cfg = forwarded.oxe_mesh_cfg.unwrap();
+    assert_eq!((cfg.conditioning, cfg.guidance), (17, 2.0));
+    assert!(parse("application/json", body, true).is_err());
+    let mut bad: Value = serde_json::from_slice(body).unwrap();
+    bad["oxe_mesh_cfg"]["guidance"] = json!(99);
+    assert!(parse("application/json", bad.to_string().as_bytes(), false).is_err());
 }

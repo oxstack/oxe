@@ -39,6 +39,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let addr = endpoint(url)?;
     let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(Duration::from_secs(3)))
@@ -47,9 +48,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut response = agent.get(format!("http://{addr}/v1/models")).call().map_err(|_| {
         format!("cannot list local models at {addr}. Start `oxe serve` on a keyless loopback listener or check --endpoint")
     })?;
-    if !response.status().is_success() {
-        return Err("expected local oxe serve, refusing redirects".into());
-    }
+    oxe_control::check_response(&mut response)?;
     let body = response
         .body_mut()
         .with_config()

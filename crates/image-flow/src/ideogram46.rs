@@ -215,6 +215,18 @@ fn dequant_q4(src: &[u8]) -> Vec<f32> {
     dst
 }
 
+pub type Positive<'a> = dyn FnMut(&[f32]) -> Result<Vec<f32>, String> + 'a;
+
+/// The local graph stays on the caller thread. Only the negative RPC is parallel.
+pub trait Guidance: Send + Sync {
+    fn combine(
+        &self,
+        step: u32,
+        latent: &[f32],
+        positive: &mut Positive<'_>,
+    ) -> Result<Vec<f32>, String>;
+}
+
 pub struct Sampling<'a> {
     pub graph: Graph,
     pub weights: &'a dyn Weights,
@@ -230,7 +242,7 @@ impl Sampling<'_> {
         grids: &[(usize, usize)],
         seed: u64,
     ) -> Result<(Vec<f32>, Cache), String> {
-        self.run_observed(text, refs, grids, seed, None, |_, _| {})
+        self.run_observed(text, refs, grids, seed, (None, None), |_, _| {})
     }
     pub(crate) fn run_observed(
         &self,
@@ -238,7 +250,7 @@ impl Sampling<'_> {
         refs: &[f32],
         grids: &[(usize, usize)],
         seed: u64,
-        mut roi: Option<&mut crate::roi::Regions>,
+        (mut roi, guidance): (Option<&mut crate::roi::Regions>, Option<&dyn Guidance>),
         mut observe: impl FnMut(usize, &[f32]),
     ) -> Result<(Vec<f32>, Cache), String> {
         let (h, w) = self.grid;
@@ -308,7 +320,16 @@ impl Sampling<'_> {
                 state.edit_regions(if is_refresh { &[] } else { &r.active });
             }
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
-            let v = graph.velocity(self.weights, &ctx, &z, t[0], cache)?;
+            let v = if let Some(cfg) = guidance {
+                cfg.combine(i as u32, &z, &mut |x| {
+                    graph.velocity(self.weights, &ctx, x, t[0], None)
+                })?
+            } else {
+                graph.velocity(self.weights, &ctx, &z, t[0], cache)?
+            };
+            if v.len() != z.len() {
+                return Err("invalid velocity shape".into());
+            }
             if let Some(r) = roi.as_mut() {
                 r.select(&v)?;
             } else if early_ras {

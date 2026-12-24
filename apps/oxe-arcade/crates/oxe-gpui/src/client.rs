@@ -58,6 +58,7 @@ pub fn endpoint(s: &str) -> Result<String> {
 }
 fn agent(timeout: u64) -> ureq::Agent {
     ureq::Agent::config_builder()
+        .http_status_as_error(false)
         .proxy(None)
         .max_redirects(0)
         .timeout_connect(Some(Duration::from_secs(3)))
@@ -82,10 +83,12 @@ pub fn save_advertise(
     if !addr.ip().is_loopback() {
         return Err("Choose a loopback engine".into());
     }
-    let bytes = agent(25)
+    let mut response = agent(25)
         .put(format!("http://{addr}/_control/v1/advertise"))
         .header("Content-Type", "application/json")
-        .send(serde_json::to_vec(patch)?)?
+        .send(serde_json::to_vec(patch)?)?;
+    oxe_control::check_response(&mut response)?;
+    let bytes = response
         .body_mut()
         .with_config()
         .limit(4 << 20)
@@ -103,8 +106,11 @@ pub fn reload(addr: std::net::SocketAddr) -> Result<()> {
             .post(format!("http://{addr}/_control/v1/reload"))
             .send_empty()
         {
-            Ok(_) => return Ok(()),
-            Err(ureq::Error::StatusCode(409)) => std::thread::sleep(Duration::from_millis(300)),
+            Ok(r) if r.status() == 409 => std::thread::sleep(Duration::from_millis(300)),
+            Ok(mut r) => {
+                oxe_control::check_response(&mut r)?;
+                return Ok(());
+            }
             Err(e) => return Err(e.into()),
         }
     }
@@ -116,10 +122,12 @@ pub fn unload(addr: std::net::SocketAddr) -> Result<Json> {
 }
 
 pub fn topology(master: &Master) -> Result<Json> {
-    let data = agent(5)
+    let mut response = agent(5)
         .get(format!("{}/_cluster/status", master.origin))
         .header("Authorization", format!("Bearer {}", master.key))
-        .call()?
+        .call()?;
+    oxe_control::check_response(&mut response)?;
+    let data = response
         .body_mut()
         .with_config()
         .limit(4 << 20)
@@ -148,12 +156,14 @@ fn get_json_until(http: &ureq::Agent, url: &str, deadline: Option<Instant>) -> R
                 .ok_or("Discovery timed out")
         })
         .transpose()?;
-    let data = http
+    let mut response = http
         .get(url)
         .config()
         .timeout_global(timeout)
         .build()
-        .call()?
+        .call()?;
+    oxe_control::check_response(&mut response)?;
+    let data = response
         .body_mut()
         .with_config()
         .limit(4 << 20)
@@ -1045,7 +1055,15 @@ pub fn cockpit(base: &str) -> Result<Cockpit> {
         .timeout_global(Some(Duration::from_secs(2)))
         .build()
         .call()
-        .and_then(|mut r| r.body_mut().with_config().limit(128 << 10).read_to_string())
+        .ok()
+        .filter(|r| r.status().is_success())
+        .and_then(|mut r| {
+            r.body_mut()
+                .with_config()
+                .limit(128 << 10)
+                .read_to_string()
+                .ok()
+        })
         .unwrap_or_default();
     Ok(Cockpit::sample(status, slots, &metrics))
 }

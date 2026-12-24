@@ -181,3 +181,89 @@ mod tests {
         Ok(())
     }
 }
+
+struct ImageGuidance {
+    peer: std::sync::Mutex<MeshDispatch>,
+    config: image_flow::images::MeshCfg,
+}
+
+impl MeshDispatch {
+    pub(crate) fn serving_cfg(
+        config: image_flow::images::MeshCfg,
+    ) -> Result<Box<dyn image_flow::ideogram46::Guidance>> {
+        let addr = env::var("OXE_MESH_CFG_PEER")
+            .map_err(|_| "configure OXE_MESH_CFG_PEER for mesh CFG")?
+            .parse()?;
+        let secret =
+            env::var("OXE_MESH_SECRET").map_err(|_| "mesh CFG requires OXE_MESH_SECRET")?;
+        let cfg = MeshCfgPeer::new(addr, secret.as_bytes(), Duration::from_secs(10))?;
+        Ok(Box::new(ImageGuidance {
+            peer: std::sync::Mutex::new(Self {
+                draft: None,
+                cfg: Some(cfg),
+            }),
+            config,
+        }))
+    }
+}
+impl image_flow::ideogram46::Guidance for ImageGuidance {
+    fn combine(
+        &self,
+        step: u32,
+        latent: &[f32],
+        positive: &mut image_flow::ideogram46::Positive<'_>,
+    ) -> std::result::Result<Vec<f32>, String> {
+        use oxe_mesh::peer::prefill::cli::pack;
+        let x = pack(Format::Bf16, latent.to_vec());
+        // The negative conditioning lives on the worker. Abort instead of
+        // silently substituting an unrelated local prompt after a disconnect.
+        let mut dispatch = self.peer.lock().map_err(|_| "mesh CFG session stopped")?;
+        try_cfg(
+            dispatch.cfg.as_mut(),
+            step,
+            self.config.conditioning,
+            &x,
+            self.config.guidance,
+            || Ok(pack(x.format, positive(&x.values().collect::<Vec<_>>())?)),
+            || Err("mesh CFG worker unavailable or conditioning mismatch".into()),
+        )
+        .map(|(out, _)| out)
+        .map_err(|e| e.to_string())
+    }
+}
+
+#[test]
+fn image_cfg_combines_and_aborts_on_disconnect() -> Result<()> {
+    use image_flow::ideogram46::Guidance;
+    struct Negative;
+    impl Worker for Negative {
+        fn negative(&mut self, step: u32, id: u64, x: TensorSlab) -> Result<TensorSlab> {
+            if (step, id) != (0, 17) {
+                return Err("unavailable step".into());
+            }
+            Ok(x)
+        }
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = listener.local_addr()?;
+    let handle = std::thread::spawn(move || {
+        let _ = serve(listener.accept().unwrap().0, b"test", &mut Negative);
+    });
+    let guidance = ImageGuidance {
+        peer: std::sync::Mutex::new(MeshDispatch {
+            draft: None,
+            cfg: Some(MeshCfgPeer::new(addr, b"test", Duration::from_secs(1))?),
+        }),
+        config: image_flow::images::MeshCfg {
+            conditioning: 17,
+            guidance: 2.0,
+        },
+    };
+    let positive = &mut |x: &[f32]| Ok(x.iter().map(|v| v + 1.).collect::<Vec<_>>());
+    let z = [1., -1.];
+    assert_eq!(guidance.combine(0, &z, positive)?, [3., 1.]);
+    assert!(guidance.combine(1, &z, positive).is_err());
+    drop(guidance);
+    handle.join().unwrap();
+    Ok(())
+}

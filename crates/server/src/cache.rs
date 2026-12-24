@@ -2259,6 +2259,17 @@ impl<S> PrefixCache<S> {
         eng: &mut E,
         h: Held<S>,
     ) -> Result<usize> {
+        // An isolated request may have switched FITQ prompt arithmetic while
+        // the session was held. Restore its identity before importing any KV.
+        if self.radix.approximate_prompt != h.approximate_prompt {
+            use crate::engine::FastMode;
+            let mode = if h.approximate_prompt {
+                FastMode::Turbo(crate::engine::FastConfig::default_turbo())
+            } else {
+                FastMode::Strict
+            };
+            self.prepare_mode(eng, mode)?;
+        }
         let n = h.tokens.len();
         let low_water = h.low_water;
         let id = self.radix.alloc_session_id();
