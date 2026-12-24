@@ -732,6 +732,10 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
         self.flash
     }
 
+    fn pruned_routes(&self) -> bool {
+        self.prune
+    }
+
     unsafe fn draft(&mut self, mut b: model::dflash::MiniDraft<'_>) -> bool {
         let n = b.ids.len();
         let pending = b.taps.len() / 10240;
