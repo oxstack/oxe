@@ -2966,6 +2966,7 @@ dependencies = [
  "cc",
  "crc32fast",
  "half",
+ "oxez",
 ]
 
 [[package]]

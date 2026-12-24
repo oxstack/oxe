@@ -26,14 +26,14 @@ kernel void router(device const float *x, device const float *w, device float *l
 }
 
 inline void select_routes(device const float *prob, device const float *bias, device Route *routes,
-                          device atomic_uint *counts, float scale, uint t, uint lane) {
+                          device atomic_uint *counts, float scale, uint t, uint lane, uint keep=16) {
     prob += t*160;
     float scores[5];
     for (uint i=0; i<5; ++i) {
         float s = prob[i*32+lane]+bias[i*32+lane];
         scores[i] = isfinite(s) ? s : -FLT_MAX;
     }
-    float total = 0;
+    float total = 0, retained = 0;
     for (uint j=0; j<16; ++j) {
         float best = -INFINITY;
         uint id = lane;
@@ -42,12 +42,21 @@ inline void select_routes(device const float *prob, device const float *bias, de
         uint winner = simd_min(best==simd_max(best) ? id : 160u);
         if (winner%32==lane) scores[winner/32] = -INFINITY;
         if (lane==0) {
-            uint rank = counts ? atomic_fetch_add_explicit(counts+winner,1,memory_order_relaxed) : j;
+            uint rank = counts && j<keep ? atomic_fetch_add_explicit(counts+winner,1,memory_order_relaxed) : j;
             routes[t*16+j] = Route{winner,rank,prob[winner]};
             total += prob[winner];
+            if (j<keep) retained += prob[winner];
         }
     }
-    if (lane==0)
+    // Preserve the original full-width arithmetic on strict calls.
+    // The square root limits amplification when discarding the tail.
+    if (lane==0 && keep<16) {
+        float factor=sqrt(max(1.f,total/max(retained,0.00006103515625f)));
+        for (uint j=0; j<16; ++j) {
+            float w=routes[t*16+j].weight/max(total,0.00006103515625f)*scale;
+            routes[t*16+j].weight=j<keep ? w*factor : 0.f;
+        }
+    } else if (lane==0)
         for (uint j=0; j<16; ++j)
             routes[t*16+j].weight = routes[t*16+j].weight/max(total,0.00006103515625f)*scale;
 }
