@@ -8089,7 +8089,9 @@ impl Engine for Qwen4Engine {
     ) -> FastMode {
         if requested.is_fast() && self.use_metal_steps() {
             let tail = tok.decode(&prompt[prompt.len().saturating_sub(1024)..], false);
-            if rust_requires_exact_decode(&tail) {
+            if rust_requires_exact_decode(&tail)
+                || (self.mtp.is_some() && pending_tool_arguments(&tail))
+            {
                 return FastMode::Strict;
             }
         }
@@ -9638,6 +9640,36 @@ impl Qwen4Engine {
 #[cfg(all(test, feature = "flash-npu"))]
 #[path = "tests_qwen4_strict_gate.rs"]
 mod qwen4_strict_gate;
+
+// Native MTP loses repeated spans when a relaxed edge changes the
+// structure of a tool call. Protect the continuation before its first value.
+fn pending_tool_arguments(text: &str) -> bool {
+    let Some((prefix, tail)) = text.rsplit_once(r#""arguments""#) else {
+        return false;
+    };
+    let Some(value) = tail.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    matches!(value.trim(), "" | "{")
+        && prefix
+            .rsplit_once('{')
+            .is_some_and(|(_, fields)| fields.contains(r#""name""#))
+}
+
+#[test]
+fn exact_tool_controls_require_a_pending_argument_value() {
+    assert!(pending_tool_arguments(r#"{"name":"lookup","arguments":"#));
+    assert!(pending_tool_arguments(
+        r#"{"name": "lookup", "arguments" : { "#
+    ));
+    assert!(!pending_tool_arguments(
+        r#"{"name":"lookup","arguments":{}}"#
+    ));
+    assert!(!pending_tool_arguments(r#"{"arguments":"#));
+    assert!(!pending_tool_arguments(
+        r#"{"name":"lookup"} {"arguments":"#
+    ));
+}
 
 // A hard operator lock cannot protect a checked_add call omitted several
 // tokens earlier. Keep the whole greedy continuation on the exact schedule.
