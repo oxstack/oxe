@@ -7,7 +7,7 @@ mod universal;
 use crate::ideogram46::{Sampling, Shards, Stats};
 use base64::{engine::general_purpose::STANDARD, Engine};
 pub use cache::ImageStageCache;
-use cache::{shard_key, Transformer};
+use cache::{shard_key, RequestDecoder, Transformer};
 use cache::{Conditioning, Stages, Stamp, TextKey};
 pub use geometry::capabilities;
 use geometry::{OutputGeometry, ReferenceGeometry};
@@ -1063,19 +1063,32 @@ impl Job {
         if enabled {
             stages.record("ideogram_w8", warm.is_some(), lookup);
         }
-        // A live transformer owns the FastRPC sessions. Release it before
-        // a cold encoder allocation, including on a changed encoder stamp.
-        if let (Some(w), Manifest::Ideogram { text_encoder, .. }) = (&mut warm, manifest) {
-            if let Some(device) = w.session.take() {
-                let key = TextKey::ideogram_w8(self, Stamp::read(text_encoder)?, threads);
-                if stages.has_text(&key) {
-                    prompt = Some((
-                        stages
-                            .conditioning(key, || Err("missing cached encoder".into()))?
-                            .ctx,
-                        true,
-                    ));
-                    session = Some((w.stamp.clone(), device));
+        // Probe the exact NPU arithmetic before opening an encoder PD or
+        // releasing a resident transformer. Host-only hits also skip open(1).
+        if let Manifest::Ideogram {
+            text_encoder,
+            hmx: Some(fmt),
+            ..
+        } = manifest
+        {
+            if threshold > 0. {
+                let mut key = TextKey::ideogram_w8(self, Stamp::read(text_encoder)?, threads);
+                if !enabled {
+                    key.mode = mode.into();
+                }
+                key.w4 = matches!(fmt, Hmx::W4A8);
+                if matches!(fmt, Hmx::Fp16) {
+                    key.arithmetic =
+                        qwen3_te::ggml_arithmetic(oxn::wfmt::WFmt::Fp16, ENCODER_BUDGET);
+                }
+                if let Some(text) = stages.cached_conditioning(&key) {
+                    prompt = Some((text.ctx, true));
+                    session = warm
+                        .as_mut()
+                        .and_then(|w| w.session.take().map(|s| (w.stamp.clone(), s)));
+                } else if let Some(w) = &mut warm {
+                    // FastRPC permits one live session during a cold encode.
+                    w.session = None;
                 }
             }
         }
@@ -1269,7 +1282,10 @@ impl Job {
                         }
                         spare.borrow_mut().take().map_or_else(open_hmx, Ok)
                     };
-                    let vae_stamp = Stamp::read(vae)?;
+                    let decoder_key = (Stamp::read(vae)?, "ideogram", packed_cpu);
+                    let request_decoder = RequestDecoder::new(decoder_key.clone(), || {
+                        image_vae::VaeDecoder::from_safetensors(&SafeTensors::streamed(vae)?, 32)
+                    });
                     let (z, cache) = {
                         let start = std::time::Instant::now();
                         let key = shard_key(transformer)?;
@@ -1277,6 +1293,7 @@ impl Job {
                             Some(Transformer::Streamed(k, source)) if k == key => (*source, true),
                             _ => (Shards::open(transformer)?, false),
                         };
+                        let dit_event = stages.events.len();
                         stages.record("dit", hit, start);
                         let result = {
                             let accelerated = hmx.filter(|_| use_hmx).map(|fmt| {
@@ -1331,15 +1348,11 @@ impl Job {
                                 seed,
                                 |current, z| {
                                     self.step(current, steps, || {
-                                        let decoder = image_vae::VaeDecoder::from_safetensors(
-                                            &SafeTensors::streamed(vae)?,
-                                            32,
-                                        )?
-                                        .with_cancel(cancel.clone());
+                                        let decoder = request_decoder.preview(stages, cancel)?;
                                         if !decoder.fits_flux2_budget() {
                                             return Err("VAE shape".into());
                                         }
-                                        let planes = decoder.decode(
+                                        let planes = decoder.decode_fast(
                                             &stats.unpack(z),
                                             128,
                                             grid.0,
@@ -1352,7 +1365,7 @@ impl Job {
                                     })
                                 },
                             )?;
-                            stages.events.last_mut().unwrap()["sample_ms"] =
+                            stages.events[dit_event]["sample_ms"] =
                                 json!(sampling.elapsed().as_secs_f64() * 1000.);
                             if let Some(mut hmx) = accelerated {
                                 if sample + 1 < self.n || (vae_hmx && !keep_host) {
@@ -1405,15 +1418,7 @@ impl Job {
                     drift = cache.last_relative_l1;
                     drop(cache);
                     self.stage("decoding");
-                    let key = (vae_stamp, "ideogram", packed_cpu);
-                    let dec = stages
-                        .decoder(key.clone(), || {
-                            image_vae::VaeDecoder::from_safetensors(
-                                &SafeTensors::streamed(vae)?,
-                                32,
-                            )
-                        })?
-                        .with_cancel(cancel.clone());
+                    let dec = request_decoder.finish(stages)?.with_cancel(cancel.clone());
                     if !dec.fits_flux2_budget() {
                         return Err("VAE shape".into());
                     }
@@ -1464,7 +1469,7 @@ impl Job {
                     } else {
                         decode(&dec, &stats.unpack(&z), 128, grid.0, grid.1, threads)?
                     };
-                    stages.keep_decoder(key, dec);
+                    stages.keep_decoder(decoder_key, dec);
                     if !planes.iter().all(|v| v.is_finite()) {
                         return Err("non-finite Ideogram decode".into());
                     }

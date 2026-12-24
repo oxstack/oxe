@@ -34,3 +34,6 @@ npu-device = ["oxn/device", "qwen3-te/npu-device"]
 [[bin]]
 name = "oxi"
 path = "src/bin/oxi.rs"
+
+[dev-dependencies]
+image-vae = { path = "../image-vae", features = ["test-fixtures"] }

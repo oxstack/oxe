@@ -212,6 +212,41 @@ pub(super) fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
     )
 }
 
+fn png_dimensions(png: &[u8]) -> Result<(u32, u32)> {
+    const IEND: &[u8; 12] = b"\0\0\0\0IEND\xae\x42\x60\x82";
+    // Require signature (8) + IHDR chunk (25) + trailing IEND chunk (12) so
+    // preview=false never persists a truncated PNG payload.
+    if png.len() < 45 || !png.ends_with(IEND) {
+        return Err("invalid PNG response".into());
+    }
+    let header = &png[..24];
+    if &header[..16] != b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" {
+        return Err("invalid PNG response".into());
+    }
+    let width = u32::from_be_bytes(header[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(header[20..24].try_into().unwrap());
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) {
+        return Err("invalid PNG dimensions".into());
+    }
+    Ok((width, height))
+}
+
+#[test]
+fn dimensions_need_only_ihdr() {
+    let mut png = Vec::with_capacity(45);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x10\0\0\0\x08\0");
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    png.extend_from_slice(b"\0\0\0\0IEND\xae\x42\x60\x82");
+    assert_eq!(png_dimensions(&png).unwrap(), (4096, 2048));
+    assert!(png_dimensions(&png[..24]).is_err());
+    assert!(png_dimensions(&png[..png.len() - 1]).is_err());
+    png[17] = 1;
+    assert!(png_dimensions(&png).is_err());
+    png[17] = 0;
+    png[12] = 0;
+    assert!(png_dimensions(&png).is_err());
+}
+
 fn finish(
     out: &str,
     png: &[u8],
@@ -221,14 +256,8 @@ fn finish(
     files: Vec<String>,
     preview: bool,
 ) -> Result<Value> {
-    let mut reader = image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(8192);
-    limits.max_image_height = Some(8192);
-    limits.max_alloc = Some(160 << 20);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|_| "invalid PNG response")?;
-    let mut data = json!({"output_path":out,"path":out,"bytes":png.len(),"model":model,"metadata":oxe,"width":img.width(),"height":img.height()});
+    let (width, height) = png_dimensions(png)?;
+    let mut data = json!({"output_path":out,"path":out,"bytes":png.len(),"model":model,"metadata":oxe,"width":width,"height":height});
     for key in ["seed", "mode", "steps", "timings"] {
         data[key] = oxe[key].clone()
     }
@@ -239,6 +268,13 @@ fn finish(
         data["images"] = json!(files)
     }
     let thumbnail = if preview {
+        let mut reader = image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        limits.max_alloc = Some(160 << 20);
+        reader.limits(limits);
+        let img = reader.decode().map_err(|_| "invalid PNG response")?;
         let (dimensions, encoded) = thumbnail(&img)?;
         data["preview"] = dimensions;
         Some(encoded)
@@ -277,22 +313,52 @@ fn image_mask_png_limit_is_inclusive() {
     assert_eq!(mask_png(name).unwrap_err(), "expected PNG up to 4 MiB");
 }
 
+// Sample directly into the output. A separable resize can allocate a
+// full-width floating-point intermediate even with a nearest filter.
+fn sample_thumbnail(img: &image::DynamicImage, edge: u32) -> image::DynamicImage {
+    use image::GenericImageView;
+    let (w, h) = img.dimensions();
+    let long = w.max(h);
+    let scale = |n: u32| ((n * edge + long / 2) / long).max(1);
+    let (tw, th) = (scale(w), scale(h));
+    let center = |i: u32, n: u32, size: u32| ((2 * i + 1) * n) / (2 * size);
+    if let Some(rgb) = img.as_rgb8() {
+        image::RgbImage::from_fn(tw, th, |x, y| {
+            *rgb.get_pixel(center(x, w, tw), center(y, h, th))
+        })
+        .into()
+    } else {
+        image::RgbaImage::from_fn(tw, th, |x, y| {
+            img.get_pixel(center(x, w, tw), center(y, h, th))
+        })
+        .into()
+    }
+}
+
 fn thumbnail(img: &image::DynamicImage) -> Result<(Value, String)> {
-    let mut edge = 768.min(img.width().max(img.height()));
-    while edge > 0 {
-        let thumb = img.thumbnail(edge, edge);
-        let mut buf = Cursor::new(Vec::new());
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let edge = 768.min(img.width().max(img.height()));
+    let mut thumb = sample_thumbnail(img, edge);
+    // Only revisit the small thumbnail for incompressible images. Even
+    // uncompressed 300 x 300 RGBA8 fits the binary preview budget.
+    for attempt in 0..2 {
+        let mut buf = Vec::new();
         thumb
-            .write_to(&mut buf, image::ImageFormat::Png)
+            .write_with_encoder(PngEncoder::new_with_quality(
+                &mut buf,
+                CompressionType::Fast,
+                FilterType::Sub,
+            ))
             .map_err(|_| "thumbnail encoding failed")?;
-        // Base64 adds one byte for every three bytes of PNG data.
-        if buf.get_ref().len() <= 384 << 10 {
+        if buf.len() <= 384 << 10 {
             return Ok((
                 json!({"width":thumb.width(),"height":thumb.height()}),
-                STANDARD.encode(buf.into_inner()),
+                STANDARD.encode(buf),
             ));
         }
-        edge = edge * 3 / 4;
+        if attempt == 0 {
+            thumb = sample_thumbnail(img, 300.min(edge));
+        }
     }
     Err("thumbnail exceeds preview budget".into())
 }
@@ -307,8 +373,22 @@ fn detailed_preview_fits_encoded_budget() {
     });
     let (size, encoded) = thumbnail(&img.into()).unwrap();
     assert!(encoded.len() <= 512 << 10);
-    let decoded = image::load_from_memory(&STANDARD.decode(encoded).unwrap()).unwrap();
+    let png = STANDARD.decode(encoded).unwrap();
+    assert!(png.len() <= 384 << 10);
+    let decoded = image::load_from_memory(&png).unwrap();
     assert!(decoded.width() < 768);
     assert_eq!(size["width"], decoded.width());
     assert_eq!(size["height"], decoded.height());
+}
+
+#[test]
+fn large_rgba_preview_keeps_aspect_and_alpha() {
+    let img = image::RgbaImage::from_pixel(4096, 2048, image::Rgba([17, 32, 64, 128]));
+    let (size, encoded) = thumbnail(&img.into()).unwrap();
+    let png = STANDARD.decode(encoded).unwrap();
+    assert!(png.len() <= 384 << 10);
+    let thumb = image::load_from_memory(&png).unwrap().into_rgba8();
+    assert_eq!(size, json!({"width":768,"height":384}));
+    assert_eq!(thumb.dimensions(), (768, 384));
+    assert_eq!(thumb.get_pixel(767, 383).0, [17, 32, 64, 128]);
 }

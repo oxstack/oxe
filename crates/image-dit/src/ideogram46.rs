@@ -163,6 +163,33 @@ fn norm(x: &mut [f32], w: &[f32], eps: f32) {
         }
     }
 }
+
+fn modulated_norm(src: &[f32], dst: &mut [f32], gain: &[f32], scale: &[f32]) {
+    let r = (dot(src, src) / src.len() as f32 + 1e-5).sqrt().recip();
+    for j in 0..src.len() {
+        dst[j] = src[j] * r * gain[j] * (1. + scale[j]);
+    }
+}
+
+#[test]
+fn scratch_modulation_matches_in_place_bits() {
+    let src: Vec<_> = (0..4608).map(|i| (i as f32).sin()).collect();
+    let gain: Vec<_> = src.iter().map(|x| 1. + x * 0.25).collect();
+    let mut dst = vec![f32::NAN; src.len()];
+    for scale in [&src, &gain] {
+        let mut expected = src.clone();
+        norm(&mut expected, &gain, 1e-5);
+        for (v, s) in expected.iter_mut().zip(scale) {
+            *v *= 1. + s;
+        }
+        modulated_norm(&src, &mut dst, &gain, scale);
+        assert!(dst
+            .iter()
+            .zip(expected)
+            .all(|(x, y)| x.to_bits() == y.to_bits()));
+    }
+}
+
 fn cancelled(flag: Option<&std::sync::atomic::AtomicBool>) -> bool {
     flag.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
 }
@@ -1067,7 +1094,8 @@ impl Graph {
         let mut x: Vec<_> = (0..n * self.d)
             .map(|i| ((i * 31 % 509) as f32 - 254.) / 256.)
             .collect();
-        self.block(w, &ctx, &mut x, &vec![0.25; self.ada], 0)?;
+        let mut scratch = vec![0.; x.len()];
+        self.block(w, &ctx, &mut x, &vec![0.25; self.ada], 0, &mut scratch)?;
         Ok(x)
     }
     fn block(
@@ -1077,6 +1105,7 @@ impl Graph {
         x: &mut [f32],
         c: &[f32],
         l: usize,
+        scratch: &mut [f32],
     ) -> Result<()> {
         let d = self.d;
         let key = format!("layers.{l}");
@@ -1089,20 +1118,17 @@ impl Graph {
             true,
         )?;
         for (a, branch) in ["attention", "ffn"].iter().enumerate() {
-            let mut h = x.to_vec();
+            let h = &mut scratch[..x.len()];
             let gain = w.tensor(&format!("{key}.{branch}_norm1.weight"), &[d])?;
             let scale = &m[2 * a * d..][..d];
-            parallel(&mut h, d, self.threads, |_, row| {
-                norm(row, &gain, 1e-5);
-                for (v, &s) in row.iter_mut().zip(scale) {
-                    *v *= 1. + s
-                }
+            parallel(h, d, self.threads, |i, row| {
+                modulated_norm(&x[i * d..][..d], row, &gain, scale);
             });
             let mut y = if a == 0 {
-                self.attention(w, &format!("{key}.attention"), &h, ctx)?
+                self.attention(w, &format!("{key}.attention"), h, ctx)?
             } else {
                 let fused = if self.margin.is_some() && (d, self.ff) == (4608, 12288) {
-                    w.fused_ffn(l, &h)?
+                    w.fused_ffn(l, h)?
                 } else {
                     None
                 };
@@ -1113,9 +1139,9 @@ impl Graph {
                     y
                 } else {
                     let mut g =
-                        self.linear(w, &format!("{key}.feed_forward.w1"), &h, d, self.ff, false)?;
+                        self.linear(w, &format!("{key}.feed_forward.w1"), h, d, self.ff, false)?;
                     let u =
-                        self.linear(w, &format!("{key}.feed_forward.w3"), &h, d, self.ff, false)?;
+                        self.linear(w, &format!("{key}.feed_forward.w3"), h, d, self.ff, false)?;
                     parallel(&mut g, self.ff, self.threads, |i, row| {
                         for (v, &b) in row.iter_mut().zip(&u[i * self.ff..]) {
                             *v = silu(*v) * b
@@ -1167,7 +1193,8 @@ impl Graph {
         let e = self.linear(w, "t_embedding.mlp_out", &e, d, d, true)?;
         let mut c = self.linear(w, "adaln_proj", &e, d, self.ada, true)?;
         c.iter_mut().for_each(|v| *v = silu(*v));
-        self.block(w, ctx, &mut x, &c, 0)?;
+        let mut scratch = vec![0.; x.len()];
+        self.block(w, ctx, &mut x, &c, 0, &mut scratch)?;
         let reused = cache
             .as_mut()
             .is_some_and(|(state, limit)| state.verify(&mut x, time, *limit, ctx));
@@ -1204,7 +1231,7 @@ impl Graph {
                     outputs: kept - prefix,
                 };
                 for l in 1..self.layers {
-                    self.block(w, &compact, &mut x[..kept * d], &c, l)?
+                    self.block(w, &compact, &mut x[..kept * d], &c, l, &mut scratch)?
                 }
                 let state = &cache.as_ref().unwrap().0;
                 let residual = &state.history.back().unwrap().1;
@@ -1223,7 +1250,7 @@ impl Graph {
                 cache.as_mut().unwrap().0.pruned += pruned;
             } else {
                 for l in 1..self.layers {
-                    self.block(w, ctx, &mut x, &c, l)?
+                    self.block(w, ctx, &mut x, &c, l, &mut scratch)?
                 }
             }
             if let Some((state, _)) = cache {
