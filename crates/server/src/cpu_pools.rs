@@ -71,11 +71,14 @@ fn select_pools(
                     if let Some(mut quiet) =
                         sched::placement::quiet_decode_pool(&data, all_cpus, irq)
                     {
-                        // Keep a wider team for prefill and wide verification
-                        // on both two- and three-cluster hosts. The decode
-                        // team shares its leader and L2 order.
+                        // On 8-core two-cluster Oryon (Snapdragon X Plus), keep
+                        // all 7 quiet non-IRQ0 cores active for decode and
+                        // verification: physical ABBA shows +5%..+39% over 6
+                        // cores across MiniCPM5 and Nanbeige with zero
+                        // regressions, while excluding IRQ-bearing CPU 0 avoids
+                        // spin-barrier preemption cliffs.
                         let decode = if all_cpus.len() == 8 {
-                            6
+                            7
                         } else {
                             DEFAULT_DECODE_MAX
                         };
@@ -193,6 +196,6 @@ fn quiet_pools_keep_wider_verification_on_two_and_three_clusters() {
         }
     }
     let (decode, prefill) = select_pools(&all[..8], dir.path(), true, false, Some(""));
-    assert_eq!(decode, [4, 1, 5, 2, 6, 3]);
-    assert_eq!(prefill.unwrap(), [4, 1, 5, 2, 6, 3, 7]);
+    assert_eq!(decode, [4, 1, 5, 2, 6, 3, 7]);
+    assert_eq!(prefill, None);
 }
