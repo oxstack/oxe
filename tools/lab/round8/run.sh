@@ -44,6 +44,6 @@ for tool in gcc clang; do
     if [[ $tool == clang ]]; then compiler=("${clang[@]}"); fi
     "${compiler[@]}" -O3 -Wall -Werror -ffp-contract=off "$arch" -c tools/lab/round8/parity.c -o "$tmp/ref.o"
     aarch64-linux-gnu-ld -r --fatal-warnings "$tmp"/*."$tool".o -o "$tmp/all.o"
-    "$cc" -Wl,--fatal-warnings "$tmp/ref.o" "$tmp"/{i8g_tiles,gdp_wy,reflect,quant32,tiles}.S."$tool".o -lm -o "$tmp/parity"
+    "$cc" -Wl,--fatal-warnings "$tmp/ref.o" "$tmp"/{i8g_tiles,gdp_wy,reflect,quant32,tiles,qsa_decode}.S."$tool".o -lm -o "$tmp/parity"
     "${QEMU:-qemu-aarch64}" -cpu max -L "$sysroot" "$tmp/parity"
 done

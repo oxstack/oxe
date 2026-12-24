@@ -189,12 +189,52 @@ static void gemm(void) {
                 assert(!memcmp(ref, got, sizeof(ref)));
             }
 }
+typedef void scan(const void *, const void *, float *, int64_t, float);
+extern scan fg_qsa_decode_f32, fg_qsa_decode_f16;
+
+static float pair_sum(const float x[4]) { return (x[0] + x[1]) + (x[2] + x[3]); }
+
+static void qsa(void) {
+    static _Float16 keys[2048][128], half[4][128];
+    float query[4][128], scores[2049];
+    const float scale = 1.f / sqrtf(128.f);
+    for (int h = 0; h < 4; ++h)
+        for (int i = 0; i < 128; ++i)
+            half[h][i] = query[h][i] = sample();
+    for (int k = 0; k < 2048; ++k)
+        for (int i = 0; i < 128; ++i)
+            keys[k][i] = sample();
+    for (int fp16 = 0; fp16 <= 1; ++fp16)
+        for (int n = 4; n <= 2048; n *= 2) {
+            scores[n] = -1.f;
+            if (fp16)
+                fg_qsa_decode_f16(keys, half, scores, n, scale);
+            else
+                fg_qsa_decode_f32(keys, query, scores, n, scale);
+            assert(scores[n] == -1.f);
+            for (int k = 0; k < n; ++k) {
+                float heads[4];
+                for (int h = 0; h < 4; ++h) {
+                    float lanes[4] = {0};
+                    for (int i = 0; i < 128; ++i) {
+                        float x = fp16 ? half[h][i] : query[h][i];
+                        lanes[i % 4] = fmaf(keys[k][i], x, lanes[i % 4]);
+                    }
+                    heads[h] = fmaxf(pair_sum(lanes), 0.f) * scale;
+                }
+                float want = pair_sum(heads);
+                assert(!memcmp(scores + k, &want, sizeof(want)));
+            }
+        }
+}
+
 int main(void) {
     graph();
     quant();
     peaks();
     gemm();
     q5();
+    qsa();
     puts("128 solves, 256 reflections, 65536 quant blocks, 65282 BF16 peaks x 7 widths, 1 integer and 30 "
-         "scaled tiles, 32 Q5 prefixes passed");
+         "scaled tiles, 32 Q5 prefixes, 20 QSA scans passed");
 }
