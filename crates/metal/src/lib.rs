@@ -1068,7 +1068,14 @@ pub struct InferenceActivity(NonNull<c_void>);
 
 impl InferenceActivity {
     pub fn begin() -> Option<Self> {
-        if std::env::var("OXE_METAL_ACTIVITY").as_deref() != Ok("on") {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !ENABLED.get_or_init(|| match std::env::var("OXE_METAL_ACTIVITY") {
+            Ok(value) => value == "on",
+            Err(std::env::VarError::NotPresent) => {
+                cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            }
+            Err(_) => false,
+        }) {
             return None;
         }
         unsafe extern "C" {

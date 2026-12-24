@@ -739,6 +739,31 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
+        (&Method::GET, path @ ("/slots" | "/metrics")) if peer.ip().is_loopback() => {
+            // Only inspect the current child. A scrape must never load a model.
+            let Some((pid, endpoint)) = host.throughput_endpoint() else {
+                return busy_response(false);
+            };
+            let read = Host::child_get(&endpoint, path, 1 << 20, None);
+            let Ok(Some(body)) = tokio::time::timeout(Duration::from_secs(1), read).await else {
+                return busy_response(false);
+            };
+            if host
+                .throughput_endpoint()
+                .is_none_or(|(current, _)| current != pid)
+            {
+                return busy_response(false);
+            }
+            let content_type = if path == "/slots" {
+                "application/json"
+            } else {
+                "text/plain; version=0.0.4; charset=utf-8"
+            };
+            Response::builder()
+                .header("Content-Type", content_type)
+                .body(Full::new(body).map_err(|e| match e {}).boxed())
+                .unwrap()
+        }
         (&Method::GET, "/status" | "/v1/status") => {
             host.refresh_child_throughput().await;
             let mut status = host.health_body();
@@ -4295,6 +4320,12 @@ fn prepare_model(
         }
     } else if model.image() {
         arguments.push("--no-image-turbo".into());
+    }
+    if !model.image()
+        && model.audio_kind().is_none()
+        && !arguments.iter().any(|arg| arg == "--slots")
+    {
+        arguments.push("--slots".into());
     }
     let mut child_environment: BTreeMap<OsString, OsString> = environment
         .iter()

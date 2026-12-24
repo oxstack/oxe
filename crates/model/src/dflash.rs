@@ -534,11 +534,15 @@ fn sorted_gguf_files(dir: &Path) -> Vec<PathBuf> {
 /// 2. Sibling directories under `parent/..` and `parent/../..` whose name matches `*DFlash2*`
 ///    (Qwen4 / Nanbeige) or `*DSpark*` (MiniCPM5/other), verified via GGUF header!
 pub fn find_companion_draft(model_path: &Path) -> Option<PathBuf> {
+    discover_companion(model_path, false)
+}
+
+fn discover_companion(model_path: &Path, force_dflash2: bool) -> Option<PathBuf> {
     let g = Gguf::open(model_path).ok()?;
     let (arch, is_qwen4, target_n_embd, target_n_vocab) = target_draft_shape(&g.header)?;
     // Explicit paths are resolved before discovery. A stale sibling must
     // never replace the built-in Qwen4 head on a fresh registration.
-    if is_qwen4 && gguf::qwen4::has_mtp_head(&g.header).ok()? {
+    if is_qwen4 && gguf::qwen4::has_mtp_head(&g.header).ok()? && !force_dflash2 {
         return None;
     }
     let expect_dflash2 = is_qwen4 || arch == "nanbeige";
@@ -620,6 +624,28 @@ pub fn resolve_companion_draft(
         return Some(PathBuf::from(raw));
     }
     find_companion_draft(model_path)
+}
+
+/// Both admission and launch prefer an embedded MTP head. Only an
+/// explicit DFlash2 request may search past it for a matching sibling.
+pub fn resolve_qwen4_draft(
+    model: &Path,
+    explicit: Option<&str>,
+    disabled: bool,
+    force_dflash2: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if disabled || !force_dflash2 {
+        return Ok(resolve_companion_draft(model, explicit, disabled));
+    }
+    let draft = if explicit.is_some() {
+        resolve_companion_draft(model, explicit, false)
+    } else {
+        discover_companion(model, true)
+    };
+    draft
+        .filter(|p| is_dflash2_gguf(p))
+        .map(Some)
+        .ok_or_else(|| "Qwen4 DFlash2 requested but no DFlash2 draft found".into())
 }
 
 /// Resolved Snapdragon Hexagon CDSP runtime paths returned by [`probe_npu_device`].
@@ -23873,7 +23899,7 @@ mod tests {
         b.write(path);
     }
 
-    fn write_stub_qwen4_gguf(path: &Path) {
+    fn write_stub_qwen4_gguf(path: &Path, mtp: u32) {
         let mut b = GgufWriter {
             kv: Vec::new(),
             n_kv: 0,
@@ -23881,7 +23907,8 @@ mod tests {
         };
         b.str("general.architecture", "qwen4exp");
         b.u32("qwen4exp.embedding_length", 2048);
-        b.u32("qwen4exp.block_count", 40);
+        b.u32("qwen4exp.block_count", 40 + mtp);
+        b.u32("qwen4exp.nextn_predict_layers", mtp);
         b.tensors.push((
             "token_embd.weight".into(),
             vec![2048, 64],
@@ -23942,10 +23969,25 @@ mod tests {
         std::fs::create_dir_all(&q4_dir).unwrap();
         std::fs::create_dir_all(&q4_df_dir).unwrap();
         let q4_model = q4_dir.join("qwen4.gguf");
-        write_stub_qwen4_gguf(&q4_model);
+        write_stub_qwen4_gguf(&q4_model, 0);
         let q4_draft = q4_df_dir.join("qwen4-dflash2.gguf");
         write_stub_dflash_gguf(&q4_draft, true, 2048, 64);
-        assert_eq!(find_companion_draft(&q4_model), Some(q4_draft));
+        assert_eq!(find_companion_draft(&q4_model), Some(q4_draft.clone()));
+        write_stub_qwen4_gguf(&q4_model, 1);
+        assert_eq!(
+            resolve_qwen4_draft(&q4_model, None, false, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_qwen4_draft(&q4_model, None, false, true).unwrap(),
+            Some(q4_draft.clone())
+        );
+        assert_eq!(
+            resolve_qwen4_draft(&q4_model, None, true, true).unwrap(),
+            None
+        );
+        std::fs::remove_file(q4_draft).unwrap();
+        assert!(resolve_qwen4_draft(&q4_model, None, false, true).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

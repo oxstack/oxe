@@ -477,6 +477,7 @@ fn main() {
     let mut flash_quota_weights: Option<String> = None;
     // M3.1 speculative decoding: llama-server's --spec-type draft-mtp / --spec-draft-n-max.
     // None = the model's default (server::oxe_engine::default_mtp_depth)
+    let mut force_dflash2 = false;
     let mut spec_mtp: Option<bool> = None;
     let mut draft_n_max: Option<usize> = None;
     let mut repeat_watchdog: usize = 0;
@@ -1007,6 +1008,7 @@ fn main() {
             }
             "--spec-type" => {
                 for t in need(i).split(',') {
+                    force_dflash2 = matches!(t, "draft-dflash" | "draft-dflash2");
                     match t {
                         "mtp" => {
                             spec_mtp = Some(true);
@@ -2362,11 +2364,16 @@ fn main() {
             } else {
                 oxe_npu_prefill
             };
-            let qwen4_draft_owned = model::dflash::resolve_companion_draft(
+            let qwen4_draft_owned = model::dflash::resolve_qwen4_draft(
                 std::path::Path::new(&model),
                 draft_model.as_deref(),
                 spec_mtp == Some(false),
-            );
+                force_dflash2,
+            )
+            .unwrap_or_else(|error| {
+                eprintln!("{error}");
+                std::process::exit(2)
+            });
             if draft_model.is_none() {
                 if let Some(ref p) = qwen4_draft_owned {
                     eprintln!(

@@ -42,7 +42,12 @@ struct ImageQueue {
         win = pipeline(@"win_product");
         kembed = pipeline(@"klein_embed");
         const char *tileMode = std::getenv("OXE_METAL_KLEIN64");
-        if (tileMode && !strcmp(tileMode, "on")) {
+        bool use64 = tileMode && !strcmp(tileMode, "on");
+#if defined(__arm64__)
+        if (!tileMode)
+            use64 = [NSProcessInfo processInfo].physicalMemory >= (36ULL << 30);
+#endif
+        if (use64) {
             kgemm64 = pipeline(@"klein_gemm64");
             if (kgemm64.threadExecutionWidth != 32 || kgemm64.maxTotalThreadsPerThreadgroup < 128) {
                 NSLog(@"Klein 64x64 pipeline unavailable, retaining 32x32");

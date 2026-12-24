@@ -1336,6 +1336,7 @@ pub struct PrefixCache<S> {
     pub prompt_len: usize,
     /// Unified 256-token-block radix tree holding all parked sessions (shared `Arc` CoW KV).
     pub radix: RadixPrefixCache<S>,
+    pub(crate) request_mode: crate::engine::FastMode,
     /// Verified `(block_hash, check64)` of full 256-token blocks currently in the live engine's
     /// KV slots `0..live_blocks.len()*256`, used for fast CoW session fork (skipping shared KV).
     live_blocks: Vec<LiveBlock>,
@@ -1433,6 +1434,7 @@ impl<S> PrefixCache<S> {
             clean: true,
             prompt_len: 0,
             radix: RadixPrefixCache::default(),
+            request_mode: crate::engine::FastMode::Strict,
             live_blocks: Vec::new(),
             recent_prompts: Vec::new(),
             park_budget: 0,
@@ -3150,7 +3152,9 @@ impl<S> PrefixCache<S> {
             self.reset(eng);
             self.radix.approximate_prompt = approximate;
         }
-        eng.prepare_request_mode(mode)
+        eng.prepare_request_mode(mode)?;
+        self.request_mode = mode;
+        Ok(())
     }
 
     pub fn reset<E: Engine<Snapshot = S>>(&mut self, eng: &mut E) {

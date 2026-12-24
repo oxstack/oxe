@@ -339,7 +339,15 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     let bytes = rotation(max_llc).ok_or("rotation exceeds tuning budget")?;
     let model = gguf::Gguf::open(path)?;
     let mut hash = Sha256::new();
-    io::copy(&mut io::BufReader::new(model.file()), &mut hash)?;
+    // This key selects CPU team sizes only. Bound startup I/O even for
+    // unusual GGUF alignments and keep content validation independent.
+    let meta = model.file().metadata()?;
+    let modified = meta.modified()?.duration_since(std::time::UNIX_EPOCH)?;
+    hash.update(b"team-header-v2");
+    hash.update(meta.len().to_le_bytes());
+    hash.update(modified.as_nanos().to_le_bytes());
+    let limit = model.header.data_offset.min(16 << 20);
+    io::copy(&mut model.file().take(limit), &mut hash)?;
     let digest = hash.finalize_reset();
     hash.update(digest);
     hash.update([
@@ -349,6 +357,7 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
     ]);
     // Hash device identifiers only. No paths or free-form hardware data
     // are persisted in a profile.
+    #[cfg(target_os = "linux")]
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
         let mut devices: Vec<_> = entries.flatten().map(|e| e.path()).collect();
         devices.sort();
@@ -457,6 +466,33 @@ pub fn install_forge(on: bool) {
     kernels_sys::forge::use_tuned_q4(on)
 }
 
+// Lossy overlays can change rounding and weights. Reject a projection
+// whose RMS error exceeds a quarter of the reference RMS, including
+// degenerate or nonfinite witnesses. CPU team trials still use exact().
+fn overlay_agrees(reference: &[f32], output: &[f32]) -> bool {
+    if reference.len() != output.len() {
+        return false;
+    }
+    let (mut energy, mut error) = (0., 0.);
+    for (&x, &y) in reference.iter().zip(output) {
+        energy += f64::from(x).powi(2);
+        error += (f64::from(x) - f64::from(y)).powi(2);
+    }
+    energy.is_finite() && energy > 0. && error * 16. <= energy
+}
+
+#[test]
+fn lossy_overlay_has_a_separate_error_budget() {
+    let y = [1., -2.];
+    assert!(overlay_agrees(&y, &[0.9, -2.1]));
+    assert!(!exact(&y, &[0.9, -2.1]));
+    for bad in [[0., 0.], [1., f32::NAN], [f32::INFINITY, 1.], [-1., 2.]] {
+        assert!(!overlay_agrees(&y, &bad));
+    }
+    assert!(!overlay_agrees(&y, &[]));
+    assert!(!overlay_agrees(&[0.], &[0.]));
+}
+
 /// Probe only dense, GGUF-bound overlays with enough distinct mapped
 /// weights for a cold pass. Strict prefill and decode never use overlays.
 pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Result<bool> {
@@ -545,7 +581,7 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
         let start = Instant::now();
         let got = scratch.project(&projection, 0, n, std::iter::once(x.as_slice()))?;
         candidate += start.elapsed();
-        if !exact(&y, got) {
+        if !overlay_agrees(&y, got) {
             return Ok(false);
         }
     }

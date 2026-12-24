@@ -205,6 +205,10 @@ fn measure(data: &[u64], workers: usize) -> io::Result<Sample> {
     })
 }
 pub fn calibrate() -> io::Result<CalibrationReport> {
+    if !cfg!(target_os = "linux") {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "Linux counters unavailable. On Apple Silicon use calibrate_apple with the system memory and CPU counts."));
+    }
     let online_cpus = online(&fs::read_to_string("/sys/devices/system/cpu/online")?)?;
     let available_cpus = thread::available_parallelism()?.get().min(online_cpus);
     let mem = fs::read_to_string("/proc/meminfo")?;

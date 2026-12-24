@@ -663,6 +663,7 @@ impl<E: Engine> Worker<E> {
 
 /// The local live session and its write bookkeeping, held across one ephemeral request.
 struct HeldLocal<S> {
+    mode: FastMode,
     held: Option<crate::cache::Held<S>>,
     live_blocks: Vec<(String, String)>,
     progress_mark: usize,
@@ -4030,14 +4031,14 @@ impl<E: Engine> Worker<E> {
                 .collect();
         }
         let _qos = sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US);
-        self.cache
-            .prepare_mode(&mut self.engine, FastMode::Strict)?;
-        self.admit_elastic(prompt.len(), p.n_predict)?;
-        self.engine.set_cancel(p.cancel.clone());
-        self.engine.set_fast_mode(FastMode::Strict);
-        self.engine.set_sam_scope(None);
         let local = self.enter_ephemeral();
         let result = (|| {
+            self.cache
+                .prepare_mode(&mut self.engine, FastMode::Strict)?;
+            self.admit_elastic(prompt.len(), p.n_predict)?;
+            self.engine.set_cancel(p.cancel.clone());
+            self.engine.set_fast_mode(FastMode::Strict);
+            self.engine.set_sam_scope(None);
             let mut first = self.gen_begin(prompt, &params[0])?;
             if let Some(results) = quantum::try_batch(
                 self,
@@ -4198,16 +4199,30 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        self.admit_elastic(prompt.len(), p.n_predict)?;
+        let isolated = p.ephemeral || p.verify || p.token_heal;
+        let local = if isolated {
+            self.enter_ephemeral()
+        } else {
+            None
+        };
+        if let Err(error) = self
+            .cache
+            .prepare_mode(&mut self.engine, p.fast_mode)
+            .and_then(|()| self.admit_elastic(prompt.len(), p.n_predict))
+            .map_err(GenError::Engine)
+        {
+            if isolated {
+                self.leave_ephemeral(local);
+            }
+            return Err(error);
+        }
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
         // Prompt controls stay strict. Optional fast experts taint their own KV.
         self.engine.set_fast_mode(FastMode::Strict);
-        if p.ephemeral || p.verify || p.token_heal {
+        if isolated {
             self.engine.set_sam_scope(None);
-            let local = self.enter_ephemeral();
             // nothing of the request may name or find a stored conversation
             let q = GenParams {
                 ephemeral: true,
@@ -4564,6 +4579,7 @@ impl<E: Engine> Worker<E> {
         self.cache.reserved = self.held_bytes;
         self.cache.make_room();
         let local = HeldLocal {
+            mode: self.cache.request_mode,
             held: Some(held),
             live_blocks: std::mem::take(&mut self.live_blocks),
             progress_mark: self.progress_mark,
@@ -4688,6 +4704,8 @@ impl<E: Engine> Worker<E> {
         if self.cache.tokens.is_empty() {
             return None;
         }
+        // A held snapshot is a copy. Clear the original before prepare_mode
+        // can park it under a different prompt policy.
         let held = self.cache.hold_live(&mut self.engine);
         if held.is_none() {
             let local = GenParams {
@@ -4695,9 +4713,11 @@ impl<E: Engine> Worker<E> {
                 ..Default::default()
             };
             let _ = self.park_to_states(&[], &local);
-            return None;
         }
+        self.cache.reset(&mut self.engine);
+        held.as_ref()?;
         Some(HeldLocal {
+            mode: self.cache.request_mode,
             held,
             live_blocks: std::mem::take(&mut self.live_blocks),
             progress_mark: self.progress_mark,
@@ -4720,7 +4740,11 @@ impl<E: Engine> Worker<E> {
         self.last_first_user = None;
         let Some(mut l) = local else { return };
         let Some(h) = l.held.take() else { return };
-        match self.cache.restore_held(&mut self.engine, h) {
+        let restored = self
+            .cache
+            .prepare_mode(&mut self.engine, l.mode)
+            .and_then(|()| self.cache.restore_held(&mut self.engine, h));
+        match restored {
             Ok(n) if n > 0 => {
                 self.live_blocks = l.live_blocks;
                 self.progress_mark = l.progress_mark;
