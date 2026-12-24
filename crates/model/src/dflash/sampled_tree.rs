@@ -72,11 +72,10 @@ impl DsparkDriver {
 
         out.clear();
         out.extend_from_slice(path.output());
-        self.commit_taps.clear();
-        for &lane in lanes {
-            self.commit_taps.extend_from_slice(eng.tapped_lane(lane));
+        for (i, &lane) in lanes.iter().enumerate() {
+            self.model
+                .queue_target_features(eng.tapped_lane(lane), p + i, 1);
         }
-        self.model.queue_target_features(&self.commit_taps, p, m);
         if self.sam.len() == p {
             let hist = self.sam.tokens();
             self.episodic.observe_verify_tree(

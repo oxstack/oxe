@@ -262,6 +262,25 @@ LINEAR_OP(4)
 LINEAR_OP(6)
 #undef LINEAR_OP
 
+// Separate pipelines avoid padding irregular verification blocks to
+// eight rows without increasing register pressure in the common kernel.
+template<uint Q, uint W>
+kernel void mini_verify_linear(device const uchar *w, device const float4 *x, device float *y,
+                               constant uint *shape, uint2 p [[thread_position_in_grid]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    uint slot[W];
+    for (uint i=0;i<W;++i) slot[i]=i;
+    dual_dot<Q,W,false>(w,w,x,y,slot,W,0,p.x/32,lane,shape[0],shape[1]);
+}
+#define VERIFY_LINEAR(Q,W) template [[host_name("mini_verify_" #Q "_" #W)]] kernel void mini_verify_linear<Q,W>(device const uchar *,device const float4 *,device float *,constant uint *,uint2,uint);
+VERIFY_LINEAR(4,5)
+VERIFY_LINEAR(4,6)
+VERIFY_LINEAR(4,7)
+VERIFY_LINEAR(6,5)
+VERIFY_LINEAR(6,6)
+VERIFY_LINEAR(6,7)
+#undef VERIFY_LINEAR
+
 // Raw GGUF Q4_K embedding rows, unlike the packed projection stripes.
 kernel void mini_embed(device const uchar *matrix, constant uint *ids, device float *x,
                        uint2 p [[thread_position_in_grid]]) {
@@ -520,8 +539,10 @@ kernel void mini_flash_decode(device const float4 *query, device const half *kv,
     auto dst=partials+p.y*4*pitch+p.x;
     float4 q[4];
     for (uint h=0;h<4;++h) q[h]=query[(p.y*4+h)*32+lane];
+    bool prefix=start+256<=b.base;
     for (uint i=group;i<len;i+=8) {
-        float4 k=float4(keys[b.physical(t,start+i)*32+lane]);
+        uint pos=prefix ? start+i : b.physical(t,start+i);
+        float4 k=float4(keys[pos*32+lane]);
         float4 s=simd_sum(float4(dot(q[0],k),dot(q[1],k),dot(q[2],k),dot(q[3],k)));
         if (!lane) scores[i]=s*rsqrt(128.f);
     }
@@ -546,18 +567,21 @@ kernel void mini_flash_decode(device const float4 *query, device const half *kv,
         }
     }
     // Each lane owns eight positions across sixteen transposed channels.
-    float4 sum[16]={};
-    for (uint i=lane;i<len;i+=32) {
-        uint pos=b.physical(t,start+i);
-        float4 prob=scores[i];
-        #pragma unroll
-        for (uint d=0;d<16;++d)
-            sum[d]=fma(prob,float4(v[(group*16+d)*b.stride+pos]),sum[d]);
-    }
+    // Four channels at a time keep the partial sums in registers and
+    // let the writer store full vectors. The lane and FMA order are fixed.
     #pragma unroll
-    for (uint d=0;d<16;++d) {
-        float4 s=simd_sum(sum[d]);
-        if (!lane) for (uint h=0;h<4;++h) dst[h*pitch].value[group*4+d/4][d%4]=s[h];
+    for (uint d=0;d<16;d+=4) {
+        float4 sum[4]={};
+        for (uint i=lane;i<len;i+=32) {
+            uint pos=prefix ? start+i : b.physical(t,start+i);
+            float4 prob=scores[i];
+            #pragma unroll
+            for (uint c=0;c<4;++c)
+                sum[c]=fma(prob,float4(v[(group*16+d+c)*b.stride+pos]),sum[c]);
+        }
+        for (uint c=0;c<4;++c) sum[c]=simd_sum(sum[c]);
+        if (!lane) for (uint h=0;h<4;++h)
+            dst[h*pitch].value[group*4+d/4]=float4(sum[0][h],sum[1][h],sum[2][h],sum[3][h]);
     }
 }
 
