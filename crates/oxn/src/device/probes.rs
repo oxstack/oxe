@@ -538,13 +538,13 @@ fn async_stream_overlap_and_stress() {
         ref_stats.dsp_us
     );
 
-    // Clear Y, run one async op, verify 0-ULP bit-identical output + single-flight refusal.
+    // Clear Y, run one async op, verify 0-ULP bit-identical output + overlapping output refusal.
     unsafe { std::ptr::write_bytes(y.ptr, 0, y_bytes) };
     d.stream_submit_gemm(0, &args).unwrap();
     assert!(!d.stream_ready(0), "ready must be false while in flight");
     assert!(
         d.stream_submit_gemm(0, &args).is_err(),
-        "single-flight must refuse concurrent second submit"
+        "overlapping output must be refused until completion"
     );
     let _ = d.stream_wait_stats(0).unwrap();
     assert!(d.stream_ready(0));

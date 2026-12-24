@@ -1785,6 +1785,8 @@ pub trait Backend: Send + std::any::Any {
         false
     }
     /// Non-blocking submit of an FP16/W8/native `OXN_OP_GEMM` over the async doorbell ring.
+    /// Plain FP16 GEMMs may share immutable inputs and queue independent outputs.
+    /// Keep buffers untouched until the last dependent FIFO completion.
     fn stream_submit_gemm(&mut self, _session: usize, _g: &GemmArgs) -> Result<(), String> {
         Err("oxn: async stream unsupported by backend".into())
     }

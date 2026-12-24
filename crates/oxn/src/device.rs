@@ -2391,6 +2391,66 @@ mod attn_device_tests {
         ((m % 32) >> 1) * 64 + 2 * (k % 32) + ((m % 32) & 1)
     }
 
+    #[test]
+    #[ignore = "attended Hexagon v73 FIFO and wraparound ABBA"]
+    fn independent_gemm_fifo() {
+        let mut d = Device::open(1).unwrap();
+        d.prefill_stream(true);
+        assert!(d.stream_ready(0));
+        let x = d.alloc(0, 65536).unwrap();
+        let w = d.alloc(0, 524288).unwrap();
+        write_u16_buf(&x, 0, &vec![0x3000; 32768]);
+        write_u16_buf(&w, 0, &vec![0x3000; 262144]);
+        let ys: Vec<_> = (0..8).map(|_| d.alloc(0, 65536).unwrap()).collect();
+        let args = |i: usize| crate::GemmArgs {
+            x_slot: x.slot,
+            w_slot: w.slot,
+            y_slot: ys[i].slot,
+            t: 64,
+            k: 512,
+            o: 512,
+            flags: crate::GF_YCOL,
+            ..Default::default()
+        };
+        d.gemm(0, &args(0)).unwrap();
+        let reference = read_u16_buf(&ys[0], 0, 32768);
+        assert!(reference.iter().all(|&x| x == 0x4800));
+        d.stream_submit_gemm(0, &args(0)).unwrap();
+        assert!(d.stream_submit_gemm(0, &args(0)).is_err());
+        let mut reads_pending = args(1);
+        reads_pending.x_slot = ys[0].slot;
+        assert!(d.stream_submit_gemm(0, &reads_pending).is_err());
+        let mut overwrites_input = args(1);
+        overwrites_input.y_slot = x.slot;
+        overwrites_input.x_slot = ys[1].slot;
+        assert!(d.stream_submit_gemm(0, &overwrites_input).is_err());
+        d.stream_submit_gemm(0, &args(1)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        d.stream_wait_stats(0).unwrap();
+        assert!(!d.stream_ready(0));
+        d.stream_wait_stats(0).unwrap();
+        for depth in [1, 8, 8, 1] {
+            for y in &ys {
+                write_u16_buf(y, 0, &vec![0; 32768]);
+            }
+            let start = std::time::Instant::now();
+            for i in (0..512).step_by(depth) {
+                for j in 0..depth {
+                    d.stream_submit_gemm(0, &args((i + j) % 8)).unwrap();
+                }
+                for _ in 0..depth {
+                    d.stream_wait_stats(0).unwrap();
+                }
+            }
+            println!("depth={depth} us={}", start.elapsed().as_micros());
+            assert!(d.stream_ready(0));
+            for y in &ys {
+                assert_eq!(read_u16_buf(y, 0, 32768), reference);
+            }
+        }
+        d.prefill_stream(false);
+    }
+
     fn write_u16_buf(buf: &Buf, off: usize, src: &[u16]) {
         unsafe {
             std::ptr::copy_nonoverlapping(
