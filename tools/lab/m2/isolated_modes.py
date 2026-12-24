@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import subprocess
 import time
+import threading
 import urllib.request
 
 
@@ -36,9 +37,9 @@ def run(args, arm):
     env = dict(os.environ, OXE_FORGE_DISPATCH="off", OXE_WEIGHTS="file", OXE_THERMAL_PACE="auto")
     env.pop("OXE_FORGE_PROFILE", None)
 
-    def request(case, prompt):
+    def request(case, prompt, *, cool=True):
         deadline = time.monotonic() + 180
-        while temperature() > (64500 if case == "4K" else 68500):
+        while cool and temperature() > (64500 if case == "4K" else 68500):
             if time.monotonic() > deadline:
                 raise TimeoutError("cooldown")
             time.sleep(0.1)
@@ -48,12 +49,34 @@ def run(args, arm):
                     stream=False, chat_template_kwargs=dict(enable_thinking=False))
         req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "X-Oxe-Session": "wave7"})
-        with urllib.request.urlopen(req, timeout=1200) as response:
-            result = json.load(response)
+        peak = temperature()
+        done = threading.Event()
+
+        def sample():
+            nonlocal peak
+            while not done.wait(0.25):
+                peak = max(peak, temperature())
+
+        monitor = threading.Thread(target=sample)
+        monitor.start()
+        start = time.monotonic()
+        try:
+            with urllib.request.urlopen(req, timeout=1200) as response:
+                result = json.load(response)
+        finally:
+            elapsed = time.monotonic() - start
+            done.set()
+            monitor.join()
+        status = Path(f"/proc/{server.pid}/status").read_text().splitlines()
+        memory = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in status
+                  if line.startswith(("VmRSS:", "VmHWM:", "VmSwap:", "RssAnon:", "RssFile:"))}
+        with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
+            shadow = json.load(response)["shadow_strict"]
         choice = result["choices"][0]
         answer = choice["message"]["content"]
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(model=args.model, arm=arm, case=case, answer=answer,
+        record = dict(memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
+                      model=args.model, arm=arm, case=case, answer=answer,
                       finish=choice["finish_reason"], sha256=digest)
         for key in ("prompt_n", "cache_n", "predicted_n", "prompt_per_second",
                     "predicted_per_second", "draft_n", "draft_n_accepted"):
@@ -72,7 +95,7 @@ def run(args, arm):
         else:
             raise RuntimeError("server unavailable")
         request("prime", "Return only the word Ready.")
-        if not args.long:
+        if not args.long and not args.sweep:
             request("prose", "Explain in one short sentence why ice is slippery.")
             request("code", "Write a Rust function double that doubles an i32. Return only the function, no markdown.")
             edit = "Rename inc to add_one. Output only the updated Rust function.\nfn inc(x: i32) -> i32 { x + 1 }"
@@ -97,7 +120,14 @@ def run(args, arm):
                     lo = mid
                 else:
                     hi = mid
-            request("4K", inventory(lo))
+            if args.sweep:
+                # No cooldown or cache reuse within or between passes. Record
+                # actual token counts including model-specific chat templates.
+                for cycle in range(2):
+                    for length in (128, 512, 1024, 2048, 4096):
+                        request(f"sweep-{cycle}-{length}", inventory(lo * length // 4096), cool=False)
+            else:
+                request("4K", inventory(lo))
     finally:
         if server.poll() is None:
             server.terminate()
@@ -113,6 +143,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--short", action="store_true")
     group.add_argument("--long", action="store_true")
+    group.add_argument("--sweep", action="store_true",
+                       help="two uninterrupted variable-length inventory passes per arm")
     parser.add_argument("--arms", nargs="+", choices=["plain", "strict", "fast", "turbo"],
                         default="plain strict fast turbo turbo fast strict".split())
     options = parser.parse_args()

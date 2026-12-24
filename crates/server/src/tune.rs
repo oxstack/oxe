@@ -2,9 +2,30 @@
 use crate::cpu_pools::default_oxe_cpu_pools;
 use std::path::Path;
 pub type Pools = (Vec<usize>, Option<Vec<usize>>);
+// Team trials truncate the ordered pool. Linux can enumerate efficiency
+// CPUs first, so put the high-capacity decode team at the front.
+#[cfg(any(target_os = "linux", test))]
+fn order_prefill(pre: &mut [usize], decode: &[usize]) {
+    pre.sort_by_key(|cpu| decode.iter().position(|d| d == cpu).unwrap_or(usize::MAX));
+}
+
+#[test]
+fn apple_team_prefixes() {
+    let mut pre = [0, 1, 2, 3, 4, 5, 6, 7];
+    order_prefill(&mut pre, &[4, 5, 6, 7]);
+    assert_eq!(pre, [4, 5, 6, 7, 0, 1, 2, 3]);
+    let mut restricted = [2, 4, 7];
+    order_prefill(&mut restricted, &[7, 4, 5]);
+    assert_eq!(restricted, [7, 4, 2]);
+}
+
 pub fn tune(path: &Path) -> Result<(Pools, usize, bool), Box<dyn std::error::Error>> {
     let (mut decode, pre) = default_oxe_cpu_pools();
     let mut pre = pre.unwrap_or_else(|| decode.clone());
+    #[cfg(target_os = "linux")]
+    if sched::is_apple_silicon() {
+        order_prefill(&mut pre, &decode);
+    }
     let [a, b, cap, forge] = model::tune::pools(path, &decode, &pre)?;
     decode.truncate(a);
     pre.truncate(b);

@@ -443,6 +443,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_NEMO_DECODE_THREADS", Kind::Uint(1, 64)),
     ("OXE_THERMAL_PACE", Kind::Word(&["auto", "on", "off"])),
+    ("OXE_THERMAL_PI_TARGET_C", Kind::Uint(55, 78)),
     ("OXE_PF_TILES", Kind::Mask(PF_TILES_KNOWN)),
     ("OXE_VL", Kind::Mask(VL_KNOWN)),
     ("OXE_PF_GROUP", Kind::Uint(0, 16)),

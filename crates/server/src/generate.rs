@@ -4877,6 +4877,7 @@ impl<E: Engine> Worker<E> {
         let receipt = p.exactness || p.verify;
         let fast = fast && !audit && !receipt;
         Ok(GenRun {
+            thermal: Default::default(),
             telemetry: turn,
             oracle: None,
             receipt: receipt.then(Box::default),
@@ -5329,6 +5330,9 @@ impl<E: Engine> Worker<E> {
         loop {
             if run.prefill_only {
                 return Ok(true);
+            }
+            if run.spec_q.is_empty() {
+                run.thermal.before_decode(|| p.cancelled());
             }
             // Fast-forward any leading forced JSON structural envelope (e.g. `{"tool":"` at Token #1).
             if let Some(done) = self.run_json_ff_batch(tok, p, run, None, on_partial)? {
@@ -6352,6 +6356,7 @@ fn sse_throughput() {
 /// One generation between its prefill and its end: every local of the decode loop, so the loop can
 /// stop at a token boundary and go on later with exactly the state an uninterrupted loop has.
 pub struct GenRun {
+    thermal: sched::thermal::PrefillPacer,
     telemetry: Turn<'static>,
     tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
     oracle: Option<Box<crate::compiler_oracle::CompilerOracle>>,
