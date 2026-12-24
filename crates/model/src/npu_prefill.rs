@@ -529,6 +529,11 @@ impl PdUsage {
             .unwrap_or(0)
     }
 
+    fn mirror_remaining(&self, initial_dma: usize, initial_spare: usize, live: usize) -> usize {
+        let mapped = self.total_reserved_bytes().saturating_sub(initial_dma);
+        initial_spare.saturating_sub(mapped).min(live)
+    }
+
     fn total_reserved_bytes(&self) -> usize {
         self.reserved.iter().fold(0usize, |total, bytes| {
             total.saturating_add(bytes.load(Ordering::Acquire))
@@ -4819,8 +4824,9 @@ impl Prefill {
             Err(std::env::VarError::NotPresent) => w4a8,
             _ => return Err("OXE_NPU_FULL_HOT must be 0 or 1".into()),
         };
-        let working = ws.arena.len().saturating_add(cfg.kv_reserve);
-        let free = multipd::available().unwrap_or_default();
+        let working = cfg.kv_reserve;
+        let free =
+            multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
         let spare = multipd::surplus(free, working).unwrap_or_default();
         eprintln!(
             "oxe: prefill admission free={} MiB CPU+KV={} MiB DMA budget={} MiB",
@@ -6316,12 +6322,12 @@ impl Prefill {
         let mut moe_window_banks = 0usize;
 
         #[cfg(feature = "npu-device")]
+        let margins = multipd::weight_margins(ws);
+        #[cfg(feature = "npu-device")]
         let mirror_budget = || {
             if guarded_dma {
-                multipd::available()
-                    .and_then(|free| {
-                        multipd::surplus(free, ws.arena.len().saturating_add(cfg.kv_reserve))
-                    })
+                multipd::available_after_weights(margins)
+                    .and_then(|free| multipd::surplus(free, cfg.kv_reserve))
                     .unwrap_or_default()
             } else {
                 usize::MAX
@@ -6329,17 +6335,19 @@ impl Prefill {
         };
         #[cfg(not(feature = "npu-device"))]
         let mirror_budget = || usize::MAX;
+        let initial_spare = mirror_budget();
+        let initial_dma = pd_usage.total_reserved_bytes();
+        // The cgroup charge can lag FastRPC. Count actual mappings even if
+        // packing stopped early, without charging any unused PD allowance.
+        let remaining = || pd_usage.mirror_remaining(initial_dma, initial_spare, mirror_budget());
         let allocate_mirror = |session, bytes| {
-            if bytes > mirror_budget() {
+            if bytes > remaining() {
                 return Err(String::from(
                     "CPU and KV headroom changed during hot-tier admission",
                 ));
             }
             ctx.alloc_aux_buf(session, bytes)
         };
-        let mut remaining = mirror_budget();
-        let initial_spare = remaining;
-        let initial_dma = pd_usage.total_reserved_bytes();
         let mut allocated_slices: Vec<(usize, Vec<MoeHotSlice>)> = Vec::new();
         if any_moe_staging && moe_slab_supported {
             let max_slots = plan.desc.n_expert + 1;
@@ -6372,12 +6380,10 @@ impl Prefill {
                     HOT_TIER_PD_CAP
                 };
                 let cap = limit.saturating_sub(reserved);
-                remaining = remaining.min(mirror_budget());
-                let avail_bytes = cap.min(remaining / (ns - s));
+                let avail_bytes = cap.min(remaining() / (ns - s));
                 if avail_bytes < cap {
                     eprintln!("oxe: pressure limiting PD {s} hot tier to {} MiB (CPU+KV and 3 GiB reserved)",avail_bytes >> 20);
                 }
-                remaining -= avail_bytes;
                 // Leave one slot available even when a command buffer is already mapped.
                 let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
                 let total_need_bytes = sum_slot.saturating_mul(max_slots);
@@ -6646,8 +6652,7 @@ impl Prefill {
                 >= total_w4a8_needed_slots.saturating_mul(95);
         let w4a8_host_bank = if moe_w4a8_layers > 0 && !skip_w4a8_host_bank {
             // DMA heap pages may not appear immediately in memory.current.
-            let mapped = pd_usage.total_reserved_bytes().saturating_sub(initial_dma);
-            let spare = initial_spare.saturating_sub(mapped).min(mirror_budget());
+            let spare = remaining();
             W4a8HostBank::build(plan, ws, &moe_layers, spare)
         } else {
             None
@@ -18529,8 +18534,8 @@ pub fn host_headroom() -> Option<usize> {
 }
 
 #[cfg(feature = "npu-device")]
-pub fn decode_under_pressure(weights: usize, kv: usize) -> bool {
-    multipd::available()
-        .and_then(|free| multipd::surplus(free, weights.saturating_add(kv)))
+pub fn decode_under_pressure(weights: &WeightStore, kv: usize) -> bool {
+    multipd::available_after_weights(multipd::weight_margins(weights))
+        .and_then(|free| multipd::surplus(free, kv))
         .is_none()
 }

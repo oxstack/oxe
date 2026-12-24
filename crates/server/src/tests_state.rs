@@ -791,3 +791,25 @@ fn thinning_keeps_anchor_head_and_recent_points() {
     assert!(k.contains(&700) && k.contains(&n));
     assert!(k.contains(&198_000), "recent points kept");
 }
+
+#[test]
+fn pressure_fallback_blocks_already_open_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut w = fill(dir.path(), 1 << 26, &[1100]);
+    let mut prompt = w.cache.tokens.clone();
+    prompt.push(7);
+    assert!(!w.plan_restore(&prompt, 0).is_empty());
+    w.engine.prefill(&[7]).unwrap();
+    w.cache.appended(&[7]);
+    let staged = w.stage_persist(None).unwrap();
+    let written = staged.write();
+    assert!(written.is_ok());
+    w.engine.pressure_fallback = true;
+    assert!(w.commit_staged(staged, written, None, None).head.is_none());
+    assert!(w.plan_restore(&prompt, 0).is_empty());
+    assert!(w.stage_persist(None).is_none());
+    assert_eq!(w.persist_states(None, None), 0);
+    w.cache.reset(&mut w.engine);
+    assert_eq!(w.preload(None, &false.into()).0, "off");
+    assert_eq!(w.engine.n_past(), 0);
+}

@@ -400,6 +400,22 @@ fn resolve_w4a8_host_bank_budget(
     requested.min(carvable).min(max_useful)
 }
 
+// Keep at least one quarter of each layer hot. Below this floor most
+// routed weights require conversion during prefill on broad expert unions.
+#[cfg(feature = "npu-prefill")]
+fn enough_hot_slots(slots: usize) -> bool {
+    slots >= EXPERTS / 4
+}
+
+#[cfg(all(feature = "npu-prefill", test))]
+#[test]
+fn w4a8_admission_floor() {
+    assert!(!enough_hot_slots(0));
+    assert!(!enough_hot_slots(63));
+    assert!(enough_hot_slots(64));
+    assert!(enough_hot_slots(EXPERTS));
+}
+
 /// Pre-arena budget split for `W4a8HostBank` and `cpu_arena` (`(bank_budget, quota, cache_bytes)`).
 ///
 /// - When `any_layer_w4a8` is `false` (`OXN_W4A8_MOE=off`, default `:strict`): reserves `0 B` for
@@ -3628,7 +3644,7 @@ impl Qwen4Experts {
         #[cfg(feature = "npu-prefill")]
         let npu_opt = npu_opt.filter(|_| !stq.stream_r4);
         #[cfg(feature = "npu-prefill")]
-        let layer_w4a8: Vec<bool> = {
+        let mut layer_w4a8: Vec<bool> = {
             let active = npu_opt.is_some_and(|npu| npu.moe_w4a8_active());
             geom.iter()
                 .map(|g| {
@@ -3640,20 +3656,10 @@ impl Qwen4Experts {
         };
         #[cfg(not(feature = "npu-prefill"))]
         let layer_w4a8: Vec<bool> = vec![false; LAYERS];
-        let any_layer_w4a8 = layer_w4a8.iter().any(|&b| b);
-
-        // When Wave 12 W4A8 MoE is active, allocate dedicated `1.52 MiB/expert` W4A8 `rpcmem` hot
-        // slabs FIRST (keeping `LayerPool` CPU arena 100% native for CPU decode/verify/tail) and
-        // deduct those bytes from `free_for_experts` before sizing `quota` so RSS stays bounded.
-        // When W4A8 is off (default `:strict`), keep the exact existing unified hot-tier path.
         #[cfg(feature = "npu-prefill")]
-        let w4a8_bank_env = if any_layer_w4a8 {
-            std::env::var("OXE_W4A8_HOST_BANK_MB").ok()
-        } else {
-            None
-        };
+        let before = npu_opt.map_or(0, |n| n.mapped_bytes());
         #[cfg(feature = "npu-prefill")]
-        let (hot_slices, quota, cache_bytes, main_n, w4a8_host_bank_budget) = if any_layer_w4a8 {
+        let slices = if layer_w4a8.iter().any(|&b| b) {
             let hot_req_slots: Vec<usize> = geom
                 .iter()
                 .enumerate()
@@ -3673,15 +3679,14 @@ impl Qwen4Experts {
             } else {
                 0
             };
-            let before = npu_opt.map_or(0, |n| n.mapped_bytes());
-            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
-                if npu.supports_moe_ffn_slab() && max_w4a8_slots > 0 {
+            if let Some(npu) = npu_opt {
+                if npu.supports_moe_ffn_slab() && enough_hot_slots(max_w4a8_slots) {
                     match npu.alloc_duplicate_tier(&hot_req_slots, max_w4a8_slots, avail_for_hot) {
                         Ok(s) if s.len() == LAYERS => s,
                         Ok(_) => Vec::new(),
                         Err(e) => {
                             eprintln!(
-                                "qwen4-r4: W4A8 hot-expert rpcmem tier skipped ({e}); using CPU arena + W4A8 staging"
+                                "qwen4-r4: W4A8 hot-expert rpcmem tier skipped ({e}); using native MoE"
                             );
                             Vec::new()
                         }
@@ -3691,7 +3696,36 @@ impl Qwen4Experts {
                 }
             } else {
                 Vec::new()
-            };
+            }
+        } else {
+            Vec::new()
+        };
+        #[cfg(feature = "npu-prefill")]
+        if layer_w4a8.iter().any(|&b| b)
+            && (slices.len() != LAYERS || slices.iter().any(|s| !enough_hot_slots(s.slots)))
+        {
+            // Never reinterpret a partially allocated W4A8 slab as native.
+            // Its DMA remains charged to the surplus until session teardown.
+            if let Some(npu) = npu_opt {
+                npu.use_native_moe();
+            }
+            layer_w4a8.fill(false);
+            eprintln!("qwen4-r4: insufficient W4A8 coverage, using native MoE");
+        }
+        let any_layer_w4a8 = layer_w4a8.iter().any(|&b| b);
+
+        // When Wave 12 W4A8 MoE is active, allocate dedicated `1.52 MiB/expert` W4A8 `rpcmem` hot
+        // slabs FIRST (keeping `LayerPool` CPU arena 100% native for CPU decode/verify/tail) and
+        // deduct those bytes from `free_for_experts` before sizing `quota` so RSS stays bounded.
+        // When W4A8 is off (default `:strict`), keep the exact existing unified hot-tier path.
+        #[cfg(feature = "npu-prefill")]
+        let w4a8_bank_env = if any_layer_w4a8 {
+            std::env::var("OXE_W4A8_HOST_BANK_MB").ok()
+        } else {
+            None
+        };
+        #[cfg(feature = "npu-prefill")]
+        let (hot_slices, quota, cache_bytes, main_n, w4a8_host_bank_budget) = if any_layer_w4a8 {
             // Charge slab rounding too, including partially filled buffers.
             let w4a8_alloc_bytes = npu_opt
                 .map_or(0, |n| n.mapped_bytes())

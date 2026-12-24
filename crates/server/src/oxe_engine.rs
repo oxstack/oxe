@@ -1065,7 +1065,7 @@ impl OxeEngine {
             .is_some_and(|s| s.calls > 0 && (s.moe_hot_slabs > 0 || s.host_bank_bytes > 0))
         {
             self.release_mirrors_if(model::npu_prefill::decode_under_pressure(
-                self.eng.weights().arena.len(),
+                self.eng.weights(),
                 self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
             ));
         }
@@ -4020,7 +4020,7 @@ impl Engine for OxeEngine {
     }
     fn state_id(&self) -> Option<String> {
         #[cfg(feature = "npu-device")]
-        if self.handoff.pressure_fallback && !self.handoff.decoding {
+        if self.handoff.pressure_fallback {
             return None;
         }
         // Both disk stores and parked sessions derive their keys from this

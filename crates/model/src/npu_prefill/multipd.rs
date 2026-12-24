@@ -59,8 +59,103 @@ fn headroom(host: usize, max: &str, current: &str) -> Option<usize> {
 
 #[cfg(feature = "npu-device")]
 pub(super) fn available() -> Option<usize> {
+    available_after_weights((0, 0))
+}
+
+// MemAvailable includes clean file cache. A cgroup's memory.current already
+// includes faulted pages, so only missing pages need space below memory.max.
+#[cfg(any(feature = "npu-device", test))]
+fn margins(backing: crate::weights::Backing, bytes: usize, resident: usize) -> (usize, usize) {
+    match backing {
+        crate::weights::Backing::Anon => (0, 0),
+        crate::weights::Backing::File => (bytes, bytes.saturating_sub(resident)),
+    }
+}
+
+#[cfg(feature = "npu-device")]
+pub(super) fn weight_margins(ws: &super::WeightStore) -> (usize, usize) {
+    use crate::weights::Backing;
+    if ws.info.backing.starts_with("anon") || ws.info.backing.ends_with("+mlock") {
+        return margins(Backing::Anon, ws.arena.len(), 0);
+    }
+    // Read-only cache mapping. Fail closed if smaps isn't available.
+    let base = ws.arena.base() as usize;
+    let resident = std::fs::File::open("/proc/self/smaps")
+        .ok()
+        .and_then(|file| mapping_rss(std::io::BufReader::new(file), base, ws.arena.len()))
+        .unwrap_or(0);
+    margins(Backing::File, ws.arena.len(), resident)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+fn mapping_rss(reader: impl std::io::BufRead, base: usize, bytes: usize) -> Option<usize> {
+    let prefix = format!("{base:x}-");
+    let mut lines = reader.lines().map_while(Result::ok);
+    let header = lines.find(|line| line.starts_with(&prefix))?;
+    let end =
+        usize::from_str_radix(header.strip_prefix(&prefix)?.split_whitespace().next()?, 16).ok()?;
+    if end.checked_sub(base)? < bytes {
+        return None;
+    }
+    for line in lines {
+        if let Some(value) = line.strip_prefix("Rss:") {
+            return value
+                .split_whitespace()
+                .next()?
+                .parse::<usize>()
+                .ok()?
+                .checked_mul(1024);
+        }
+        if line.split_whitespace().next()?.contains('-') {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn read_only_mapping_rss_is_scoped() {
+    let data = b"1000-3000 r--p
+Rss: 4 kB
+3000-4000 r--p
+Rss: 0 kB
+";
+    assert_eq!(mapping_rss(&data[..], 0x1000, 8192), Some(4096));
+    assert_eq!(mapping_rss(&data[..], 0x1000, 8193), None);
+    assert_eq!(mapping_rss(&data[..], 0x3000, 4096), Some(0));
+}
+
+#[cfg(test)]
+#[test]
+fn resident_weights_count_once() {
+    use crate::weights::Backing;
+    let g = 1usize << 30;
+    for limit in [18, 21, 26] {
+        for (backing, resident) in [
+            (Backing::Anon, 9),
+            (Backing::File, 0),
+            (Backing::File, 4),
+            (Backing::File, 9),
+        ] {
+            let (host, missing) = margins(backing, 9 * g, resident * g);
+            // Host cache and cgroup charges are independent limits.
+            let group = headroom(
+                usize::MAX,
+                &(limit * g).to_string(),
+                &(resident * g).to_string(),
+            )
+            .unwrap();
+            let free = (32 * g - host).min(group.checked_sub(missing).unwrap());
+            assert_eq!(surplus(free, g), Some((limit - 13) * g));
+        }
+    }
+}
+
+#[cfg(feature = "npu-device")]
+pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option<usize> {
     use std::{fs::read_to_string, path::Path};
-    let mut free = super::read_mem_available_bytes()?;
+    let mut free = super::read_mem_available_bytes()?.checked_sub(host)?;
     let groups = read_to_string("/proc/self/cgroup").ok()?;
     if let Some(path) = groups.lines().find_map(|l| l.strip_prefix("0::/")) {
         let root = Path::new("/sys/fs/cgroup");
@@ -75,11 +170,14 @@ pub(super) fn available() -> Option<usize> {
                 Err(_) => return None,
             };
             if max.trim() != "max" {
-                free = headroom(
-                    free,
-                    &max,
-                    &read_to_string(dir.join("memory.current")).ok()?,
-                )?;
+                free = free.min(
+                    headroom(
+                        usize::MAX,
+                        &max,
+                        &read_to_string(dir.join("memory.current")).ok()?,
+                    )?
+                    .checked_sub(missing)?,
+                );
             }
         }
     }
@@ -226,6 +324,23 @@ mod tests {
         assert_eq!(dense_blob_limit(3, true), 128 << 20);
         assert_eq!(dense_blob_limit(4, true), 128 << 20);
         assert_eq!(dense_blob_limit(4, false), 64 << 20);
+    }
+
+    #[test]
+    fn partial_pd_spends_only_actual_dma() {
+        use std::sync::atomic::Ordering;
+        let usage = super::super::PdUsage::new(2);
+        usage.reserved[0].store(100, Ordering::Release);
+        let start = usage.total_reserved_bytes();
+        // First PD uses 20 of its 50 byte share. The second gets 80 even
+        // if the charge is already reflected in the live reading.
+        usage.reserved[0].store(120, Ordering::Release);
+        for live in [80, 100] {
+            assert_eq!(usage.mirror_remaining(start, 100, live), 80);
+        }
+        assert_eq!(usage.mirror_remaining(start, 100, 70), 70);
+        usage.reserved[1].store(80, Ordering::Release);
+        assert_eq!(usage.mirror_remaining(start, 100, 100), 0);
     }
 
     #[test]

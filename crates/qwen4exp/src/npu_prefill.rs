@@ -1786,7 +1786,7 @@ pub struct Qwen4NpuPrefill {
     moe_slab_supported: bool,
     moe_gather_rows_supported: bool,
     moe_w4a8_supported: bool,
-    moe_w4a8_active: bool,
+    moe_w4a8_active: AtomicBool,
     hc_chain_supported: bool,
     hc_pre_gated_supported: bool,
     hc_swiglu_supported: bool,
@@ -1969,7 +1969,11 @@ impl Qwen4NpuPrefill {
                                 // Auto quantization must not force another CDSP session.
                                 eprintln!("qwen4-npu: W8A8 layout exhausted, retrying W8 on {nsess} PD(s)");
                                 config.mode = oxn::wfmt::W8a8Mode::Off;
-                                build(open_device_backend_sessions(nsess)?, config)?
+                                // Preserve the original capacity error so the outer
+                                // plan advances even if reopening fails.
+                                let retry = open_device_backend_sessions(nsess)
+                                    .map_err(|open| format!("{e}; W8 reopen failed: {open}"))?;
+                                build(retry, config)?
                             }
                             result => result?,
                         };
@@ -2779,7 +2783,7 @@ impl Qwen4NpuPrefill {
             moe_slab_supported,
             moe_gather_rows_supported,
             moe_w4a8_supported,
-            moe_w4a8_active,
+            moe_w4a8_active: moe_w4a8_active.into(),
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -3402,7 +3406,12 @@ impl Qwen4NpuPrefill {
     pub fn moe_w4a8_active(&self) -> bool {
         !self.failed.load(Ordering::Acquire)
             && self.moe.iter().any(Option::is_some)
-            && self.moe_w4a8_active
+            && self.moe_w4a8_active.load(Ordering::Acquire)
+    }
+
+    /// Called only during expert admission, before publishing the executor.
+    pub(crate) fn use_native_moe(&self) {
+        self.moe_w4a8_active.store(false, Ordering::Release);
     }
 
     /// Stable arithmetic identity tag for Wave 12 W4A8 MoE (`"w4a8"` when active, `"strict"`
@@ -4427,7 +4436,7 @@ impl Qwen4NpuPrefill {
             moe_slab_supported,
             moe_gather_rows_supported,
             moe_w4a8_supported,
-            moe_w4a8_active,
+            moe_w4a8_active: moe_w4a8_active.into(),
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -4545,7 +4554,7 @@ impl Qwen4NpuPrefill {
             moe_slab_supported,
             moe_gather_rows_supported,
             moe_w4a8_supported,
-            moe_w4a8_active,
+            moe_w4a8_active: moe_w4a8_active.into(),
             hc_chain_supported,
             hc_pre_gated_supported,
             hc_swiglu_supported,
@@ -7963,7 +7972,7 @@ mod tests {
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -8259,7 +8268,7 @@ mod tests {
                 moe_slab_supported,
                 moe_gather_rows_supported,
                 moe_w4a8_supported,
-                moe_w4a8_active: moe_w4a8_active && moe.is_some(),
+                moe_w4a8_active: (moe_w4a8_active && moe.is_some()).into(),
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -8464,7 +8473,7 @@ mod tests {
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -8732,7 +8741,7 @@ mod tests {
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
                 moe_w4a8_supported: false,
-                moe_w4a8_active: false,
+                moe_w4a8_active: false.into(),
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -9117,7 +9126,7 @@ mod tests {
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
                 moe_w4a8_supported: false,
-                moe_w4a8_active: false,
+                moe_w4a8_active: false.into(),
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -10155,7 +10164,7 @@ mod tests {
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
                 moe_w4a8_supported: false,
-                moe_w4a8_active: false,
+                moe_w4a8_active: false.into(),
                 hc_chain_supported,
                 hc_pre_gated_supported,
                 hc_swiglu_supported,
@@ -10662,7 +10671,7 @@ mod tests {
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -10985,7 +10994,7 @@ mod tests {
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -11497,7 +11506,7 @@ mod tests {
                 moe_slab_supported: false,
                 moe_gather_rows_supported: false,
                 moe_w4a8_supported: false,
-                moe_w4a8_active: false,
+                moe_w4a8_active: false.into(),
                 hc_chain_supported: true,
                 hc_pre_gated_supported: true,
                 hc_swiglu_supported: true,
@@ -11789,7 +11798,7 @@ mod tests {
                 moe_slab_supported: true,
                 moe_gather_rows_supported: true,
                 moe_w4a8_supported: false,
-                moe_w4a8_active: false,
+                moe_w4a8_active: false.into(),
                 hc_chain_supported: true,
                 hc_pre_gated_supported: true,
                 hc_swiglu_supported: true,
@@ -12018,7 +12027,7 @@ mod tests {
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -12306,7 +12315,7 @@ mod tests {
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -12585,7 +12594,7 @@ mod tests {
             moe_slab_supported: true,
             moe_gather_rows_supported: true,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: true,
             hc_pre_gated_supported: true,
             hc_swiglu_supported: true,
@@ -12915,7 +12924,7 @@ mod tests {
             moe_slab_supported: false,
             moe_gather_rows_supported: false,
             moe_w4a8_supported: false,
-            moe_w4a8_active: false,
+            moe_w4a8_active: false.into(),
             hc_chain_supported: false,
             hc_pre_gated_supported: false,
             hc_swiglu_supported: false,
@@ -13143,7 +13152,7 @@ mod tests {
                 moe_slab_supported: true,
                 moe_gather_rows_supported: true,
                 moe_w4a8_supported: false,
-                moe_w4a8_active: false,
+                moe_w4a8_active: false.into(),
                 hc_chain_supported: true,
                 hc_pre_gated_supported: true,
                 hc_swiglu_supported: true,
