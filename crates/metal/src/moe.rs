@@ -54,6 +54,7 @@ unsafe extern "C" {
         n: u32,
         input: *const f32,
         output: *mut f32,
+        draft: bool,
     ) -> bool;
     fn oxe_mini_new(
         source: *const u8,
@@ -1011,6 +1012,7 @@ pub fn probe_linear(path: &Path) -> Result<(), String> {
                 n as u32,
                 x.as_ptr(),
                 y.as_mut_ptr(),
+                false,
             )
         } || !y.iter().all(|v| v.is_finite())
         {
@@ -1150,6 +1152,41 @@ mod narrow_tests {
 
     #[test]
     #[ignore = "requires a Metal device with a 16 GiB recommended working set"]
+    fn draft_wide_matches_two_register_tiles() {
+        // Distinct channels and lanes expose a transposition or plane offset error.
+        let mut weights = vec![0u8; 2 * 8 * 1152];
+        for (i, byte) in weights.iter_mut().enumerate() {
+            *byte = (i * 131 + i / 103) as u8;
+        }
+        for block in weights.as_chunks_mut::<1152>().0 {
+            for (i, scale) in block[..32].as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                scale.copy_from_slice(&(0x1800u16 + i as u16).to_le_bytes());
+            }
+        }
+        let input: Vec<_> = (0..16 * 512)
+            .map(|i| ((i * 43 % 191) as f32 - 95.) / 95.)
+            .collect();
+        let mut output = [0f32; 16 * 64];
+        // SAFETY: the synchronous probe consumes a packed Q4_K 64x512
+        // matrix and 16 input rows, and writes at most 16 rows of 64 floats.
+        assert!(unsafe {
+            oxe_mini_linear_probe(
+                source(true).as_ptr(),
+                weights.as_ptr(),
+                weights.len(),
+                4,
+                512,
+                64,
+                input.as_ptr(),
+                output.as_mut_ptr(),
+                true,
+            )
+        });
+        assert!(output.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    #[ignore = "requires a Metal device with a 16 GiB recommended working set"]
     fn packed_stripes_and_panels() {
         // Two K blocks, eight output channels. Unit codes and integral
         // activations give an exactly representable independent oracle.
@@ -1189,6 +1226,7 @@ mod narrow_tests {
                     8,
                     x.as_ptr(),
                     y.as_mut_ptr(),
+                    false,
                 )
             });
             for (i, &v) in y.iter().enumerate() {
