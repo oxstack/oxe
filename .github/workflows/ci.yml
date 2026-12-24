@@ -215,6 +215,12 @@ jobs:
       # The numerics golden is recorded for the qualified reference platforms, not for this hosted
       # runner's kernel path: print its hash instead of failing.
       OXE_NUMERICS_GOLDEN_UNLISTED: print
+      # Bound parallel release-test linking RAM on 16 GiB hosted ARM runners (release build job
+      # keeps full fat LTO + codegen-units=1 from Cargo.toml).
+      CARGO_BUILD_JOBS: "2"
+      CARGO_PROFILE_RELEASE_LTO: "thin"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       # The fedora image ships no git, so actions/checkout would fall back to the REST source
       # archive without .git and every later `git ls-files` would fail. Install it first.
