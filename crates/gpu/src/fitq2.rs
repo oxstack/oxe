@@ -309,7 +309,7 @@ impl From<bool> for PackedOutput {
     }
 }
 impl OwnedResidentPlan {
-    #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+    #[cfg(all(test, feature = "jit", target_arch = "aarch64", target_os = "linux"))]
     pub(crate) fn stack_projection(
         previous: Option<&Self>,
         shape: Shape,
