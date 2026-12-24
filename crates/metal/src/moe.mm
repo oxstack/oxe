@@ -179,7 +179,7 @@ struct Mini {
     uint32_t *top;
     MiniPath path;
     const MiniSpan *spans;
-    uint32_t relaxed;
+    uint32_t relaxed, routed_k;
 };
 
 // Encode one routed probe, cold prompt or resident target burst using checked offsets.
@@ -400,10 +400,15 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     [enc setBufferOffset:off[0] atIndex:1];
                     send(session ? 224 : 160,rows);
                     const bool direct=rows==1;
+                    // Protect both ends of the model. A packed slot or prompt always uses all routes.
+                    const unsigned keep=session && model->relaxed && !model->spans &&
+                        layer>=3 && layer<26 && (model->routed_k==8 || model->routed_k==10)
+                        ? model->routed_k : 16;
                     if (direct) {
                         bind(base+MiniProgram::DirectRoutes,{prob,arena,routes});
                         [enc setBufferOffset:off[1] atIndex:1];
                         [enc setBytes:&scale length:4 atIndex:3];
+                        [enc setBytes:&keep length:4 atIndex:4];
                         send(1);
                     } else {
                         bind(base+MiniProgram::Routes,{prob,arena,routes,counts,starts,experts,tokens});
@@ -411,6 +416,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         [enc setBytes:&scale length:4 atIndex:7];
                         [enc setBytes:&rows length:4 atIndex:8];
                         [enc setBytes:&sharedCount length:4 atIndex:9];
+                        [enc setBytes:&keep length:4 atIndex:10];
                         send(1,1,256);
                     }
                     auto projectExpert = [&](unsigned op, Buffer src, Buffer dst) {
@@ -423,7 +429,10 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     auto dispatchExperts = [&](unsigned n, unsigned args) {
                         // Two SIMD groups per threadgroup, eight outputs each.
                         // Keep the indirect grids in narrow_routes in sync.
-                        if (direct) send(n/16,16+(session && n==2048),64);
+                        if (direct) {
+                            [enc setBytes:&keep length:4 atIndex:5];
+                            send(n/16,keep+(session && n==2048),64);
+                        }
                         else [enc dispatchThreadgroupsWithIndirectBuffer:starts indirectBufferOffset:args*4
                                   threadsPerThreadgroup:MTLSizeMake(64,1,1)];
                     };

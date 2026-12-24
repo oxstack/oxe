@@ -82,6 +82,98 @@ fn main() -> Result<(), String> {
         );
         return Ok(());
     }
+    unsafe extern "C" {
+        fn oxe_mlx_allocated_bytes() -> usize;
+    }
+    // SAFETY: process-wide read-only Metal counter with no arguments.
+    let allocated = || unsafe { oxe_mlx_allocated_bytes() };
+    if args.peek().is_some_and(|arg| arg == "--route-abba") {
+        use model::engine::FastModeV2Config;
+        use std::time::Instant;
+        if std::env::var("OXE_MINI_METAL_PRUNE").as_deref() != Ok("on") {
+            return Err("set OXE_MINI_METAL_PRUNE=on for the routing experiment".into());
+        }
+        let tok = tokenizer::Tokenizer::from_gguf(&target).map_err(|e| e.to_string())?;
+        let edit = (0..32)
+            .map(|i| format!("fn offset_{i}(x: i32) -> i32 {{ x + {i} }}\n"))
+            .collect::<String>();
+        let mut prefix = tok.encode(
+            &format!("Refactor to use checked addition.\n{edit}"),
+            true,
+            true,
+        );
+        prefix.truncate(512);
+        assert_eq!(prefix.len(), 512);
+        let mut anchor = Vec::new();
+        let rust = concat!(
+            "/// Return the index of the first duplicate value.\n",
+            "pub fn first_duplicate(values: &[u32]) -> Option<usize> {\n    "
+        );
+        let prose = "A small boat drifted through the morning fog. At the far end of the lake,";
+        let cases = [
+            ("prose", prose),
+            ("rust", rust),
+            ("cold", "\nRewrite offset_3."),
+            ("warm", "\nRewrite offset_7."),
+            (
+                "json",
+                "Return JSON only for the three primary colors.\n{\"colors\":",
+            ),
+        ];
+        for (label, prompt) in cases {
+            let editing = matches!(label, "cold" | "warm");
+            let suffix = tok.encode(prompt, !editing, true);
+            for (mode, cfg) in [
+                ("fast", FastModeV2Config::fast()),
+                ("turbo", FastModeV2Config::turbo()),
+            ] {
+                let mut reference = [None, None];
+                for relaxed in [false, true, true, false] {
+                    eng.set_fast_config_v2(FastModeV2Config::strict());
+                    eng.reset();
+                    let start = Instant::now();
+                    if label == "warm" {
+                        eng.read_state(&mut anchor.as_slice(), prefix.len())
+                            .map_err(|e| e.to_string())?;
+                    } else if editing {
+                        for block in prefix.chunks(16) {
+                            eng.verify(&pool, block);
+                            eng.commit(block.len());
+                        }
+                        if anchor.is_empty() {
+                            eng.write_state(&mut anchor).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    let mut token = 0;
+                    for block in suffix.chunks(16) {
+                        token = eng.verify(&pool, block)[block.len() - 1];
+                        eng.commit(block.len());
+                    }
+                    let prefill = start.elapsed();
+                    if relaxed {
+                        eng.set_fast_config_v2(cfg);
+                    }
+                    let mut out = vec![token];
+                    let before = allocated();
+                    let begin = Instant::now();
+                    for _ in 0..64 {
+                        token = eng.step(&pool, token);
+                        out.push(token);
+                    }
+                    let ms = begin.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(before, allocated());
+                    let slot = &mut reference[usize::from(relaxed)];
+                    if let Some(prev) = slot {
+                        assert_eq!(*prev, out);
+                    } else {
+                        *slot = Some(out.clone());
+                    }
+                    println!("{label} {mode} relaxed={relaxed} prefill_ms={:.3} decode_ms={ms:.3} growth=0 {:?}",prefill.as_secs_f64()*1000.,tok.decode(&out,true));
+                }
+            }
+        }
+        return Ok(());
+    }
     let mut reference = Vec::new();
     let state = |engine: &Engine| {
         let mut bytes = Vec::new();
@@ -116,11 +208,6 @@ fn main() -> Result<(), String> {
     if args.len() == 0 {
         use model::engine::MultiSlotSeq;
         assert!(eng.mini_metal_active());
-        unsafe extern "C" {
-            fn oxe_mlx_allocated_bytes() -> usize;
-        }
-        // SAFETY: process-wide read-only Metal counter with no arguments.
-        let allocated = || unsafe { oxe_mlx_allocated_bytes() };
         for n in [1, 2, 3, 4, 5, 6, 7, 8, 16] {
             let expected = eng.verify(&pool, &ids[..n]);
             let before = allocated();
@@ -185,6 +272,19 @@ fn main() -> Result<(), String> {
         use model::engine::FastModeV2Config;
         for config in [FastModeV2Config::fast(), FastModeV2Config::turbo()] {
             eng.set_fast_config_v2(config);
+            // Below the relaxed MMA cutoff, the grouped router must
+            // reproduce each direct step with the same routing policy.
+            let pruned = std::env::var("OXE_MINI_METAL_PRUNE").as_deref() == Ok("on");
+            let mut direct = Vec::new();
+            if pruned {
+                eng.reset();
+                for &id in &ids[..5] {
+                    let winner = eng.step(&pool, id);
+                    direct.push((winner, eng.logits().to_vec(), eng.tapped_lane(0).to_vec()));
+                }
+                eng.reset();
+                assert!(direct.iter().zip(&reference).any(|(a, b)| a.1 != b.1));
+            }
             let mut max_kl = 0.0_f64;
             let mut matched = 0;
             for n in 1..=16 {
@@ -192,7 +292,19 @@ fn main() -> Result<(), String> {
                 for (i, &winner) in out[..n].iter().enumerate() {
                     let row = eng.logits_lane(i);
                     if n < 6 {
-                        check(&eng, i, i, winner);
+                        if pruned {
+                            let (id, logits, taps) = &direct[i];
+                            assert_eq!(winner, *id);
+                            for (actual, expected) in [(row, logits), (eng.tapped_lane(i), taps)] {
+                                assert_eq!(actual.len(), expected.len());
+                                assert!(actual
+                                    .iter()
+                                    .zip(expected)
+                                    .all(|(x, y)| x.to_bits() == y.to_bits()));
+                            }
+                        } else {
+                            check(&eng, i, i, winner);
+                        }
                     }
                     assert!(row.iter().all(|v| v.is_finite()));
                     assert!(eng.tapped_lane(i).iter().all(|v| v.is_finite()));

@@ -190,10 +190,8 @@ kernel void image_tile(device const Storage *x, device const float *w, device St
 
 // One workgroup per channel group. A second centered pass keeps small
 // variances accurate when a group has a large common offset.
-kernel void image_norm(device const Storage *x, device const float *gain, device Storage *y,
-                       constant uint4 &d, device const float *bias,
-                       device atomic_uint *bad, constant uint &plain, uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float partial[8];
+inline float2 norm_moments(device const Storage *x, uint4 d, uint group, uint tid,
+                           threadgroup float *partial) {
     uint k=d.z, width=k/d.w,count=d.x*d.y*width;
     float mean=0,inv=0;
     for (uint pass=0;pass<2;++pass) {
@@ -210,6 +208,41 @@ kernel void image_norm(device const Storage *x, device const float *gain, device
         if (pass) inv=rsqrt(avg+1e-6f);
         else mean=avg;
     }
+    return float2(mean,inv);
+}
+
+// Keep the reduction order identical to the fused kernel. Large VAE
+// activations can then distribute the output pass across the entire GPU.
+kernel void image_norm_stats(device const Storage *x, device float2 *stats,
+                             constant uint4 &d, uint group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    float2 moments=norm_moments(x,d,group,tid,partial);
+    if (!tid) stats[group]=moments;
+}
+
+// Each group spans a whole number of four-channel vectors.
+kernel void image_norm_apply(device const half4 *x, device const float4 *gain,
+                             device half4 *y, constant uint4 &d, device const float4 *bias,
+                             device atomic_uint *bad, constant uint &plain,
+                             device const float2 *stats, uint i [[thread_position_in_grid]]) {
+    uint channels=d.z/4;
+    if (i>=d.x*d.y*channels) return;
+    uint c=i%channels;
+    float2 moments=stats[c/(channels/d.w)];
+    float4 v=(float4(x[i])-moments.x)*moments.y*gain[c]+bias[c];
+    half4 value=half4(plain ? v : v/(1.f+exp(-v)));
+    if (!all(isfinite(value))) atomic_store_explicit(bad,1u,memory_order_relaxed);
+    y[i]=value;
+}
+
+kernel void image_norm(device const Storage *x, device const float *gain, device Storage *y,
+                       constant uint4 &d, device const float *bias,
+                       device atomic_uint *bad, constant uint &plain, uint group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    float2 moments=norm_moments(x,d,group,tid,partial);
+    float mean=moments.x,inv=moments.y;
+    uint k=d.z, width=k/d.w,count=d.x*d.y*width;
     for (uint i=tid;i<count;i+=256) {
         uint c=group*width+i%width,j=i/width*k+c;
         float v=(x[j]-mean)*inv*gain[c]+bias[c];

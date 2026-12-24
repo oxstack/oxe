@@ -712,6 +712,8 @@ pub struct FastModeV2Config {
     /// Permit the optional planar sidecar only in the fast preset.
     pub allow_oxq3p: bool,
     pub adaptive_verify: bool,
+    /// Candidate width for opt-in MiniCPM5 Metal routing. Zero keeps all experts.
+    pub mini_metal_k: u8,
     /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
     pub relax_delta: f32,
     /// Logit gap threshold (`pred_val - second_val >= gap_lock`) above which target tokens lock
@@ -762,6 +764,7 @@ impl FastModeV2Config {
             moe_min_k: 0,
             moe_edge_first: 0,
             moe_edge_last: 0,
+            mini_metal_k: 0,
             moe_k_mid: 0,
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -787,6 +790,7 @@ impl FastModeV2Config {
             moe_min_k: 8,
             moe_edge_first: 3,
             moe_edge_last: 2,
+            mini_metal_k: 10,
             moe_k_mid: 8,
             moe_union_budget: 20,
             moe_budget_lane_floor: 4,
@@ -812,6 +816,7 @@ impl FastModeV2Config {
             moe_min_k: 6,
             moe_edge_first: 3,
             moe_edge_last: 2,
+            mini_metal_k: 8,
             moe_k_mid: 6,
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -1771,6 +1776,8 @@ pub struct MiniSlot<'b> {
 pub struct MiniBurst<'b> {
     /// Request-local permission for approximate verification. Packed slots stay strict.
     pub relaxed: bool,
+    /// Only single-sequence relaxed decode/verify can request a narrower router.
+    pub routed_k: u8,
     /// Empty for a single sequence. Otherwise masks restart at each slot
     /// and these mappings replace the single base and KV fields.
     pub slots: &'b mut [MiniSlot<'b>],
@@ -2012,6 +2019,7 @@ pub struct Engine<'a> {
     /// kept at full `k`.
     moe_edge_first: usize,
     moe_edge_last: usize,
+    mini_metal_k: u8,
     /// v0.5.11 target active experts on middle MoE layers (`0` = disabled; `8` `:fast`, `6` `:turbo`).
     moe_k_mid: usize,
     moe_union_budget: usize,
@@ -3278,6 +3286,7 @@ impl<'a> Engine<'a> {
             moe_edge_first: 0,
             moe_edge_last: 0,
             moe_k_mid: 0,
+            mini_metal_k: 0,
             cpm_store: None,
             cpm_decode: false,
             cpm_panel: true,
@@ -3389,6 +3398,12 @@ impl<'a> Engine<'a> {
         self.moe_edge_first = cfg.moe_edge_first;
         self.moe_edge_last = cfg.moe_edge_last;
         self.moe_k_mid = cfg.moe_k_mid;
+        self.mini_metal_k =
+            if self.relax_delta > 0.0 && cfg.moe_edge_first <= 3 && cfg.moe_edge_last <= 2 {
+                cfg.mini_metal_k
+            } else {
+                0
+            };
         self.finish_tq4();
         self.cpm_decode = false;
         self.moe_union_budget = 0;
@@ -5738,6 +5753,7 @@ impl<'a> Engine<'a> {
         backend
             .run(MiniBurst {
                 relaxed: self.is_fast_mode(),
+                routed_k: self.mini_metal_k,
                 slots: &mut [],
                 top: greedy.then_some(&mut top[..n]),
                 tokens,
@@ -7983,6 +7999,7 @@ impl<'a> Engine<'a> {
                 .unwrap()
                 .run(MiniBurst {
                     relaxed: false,
+                    routed_k: 0,
                     slots: &mut slots,
                     top: None,
                     tokens: &toks_buf[..n],
@@ -18270,6 +18287,24 @@ mod w5c_tests {
         e.set_attn_fused(false);
         e.attn_tiled = true;
         e.attn_fused_ch = 512;
+        // Reconfiguration must clear eligibility for the optional Metal
+        // router before a strict replay or an exact-copy request.
+        for (mut candidate, width) in [
+            (FastModeV2Config::fast(), 10),
+            (FastModeV2Config::turbo(), 8),
+        ] {
+            e.set_fast_config_v2(candidate);
+            assert_eq!(e.mini_metal_k, width);
+            e.set_fast_config_v2(FastModeV2Config::strict());
+            assert_eq!(e.mini_metal_k, 0);
+            candidate.moe_edge_first = 4;
+            e.set_fast_config_v2(candidate);
+            assert_eq!(e.mini_metal_k, 0);
+            candidate.moe_edge_first = 3;
+            candidate.relax_delta = 0.;
+            e.set_fast_config_v2(candidate);
+            assert_eq!(e.mini_metal_k, 0);
+        }
         let mut cfg = FastModeV2Config::fast();
         cfg.moe_k_mid = 14;
         cfg.moe_k_floor = 14;

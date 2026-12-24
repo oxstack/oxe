@@ -348,6 +348,7 @@ struct Mini {
     path: MiniPath,
     spans: *const MiniSpan,
     relaxed: u32,
+    routed_k: u32,
 }
 
 pub(super) type Inject<'a> = &'a mut dyn FnMut(&[f32]);
@@ -432,6 +433,7 @@ fn layout(plan: &model::plan::Plan, ws: &model::weights::WeightStore) -> Option<
         path: MiniPath::default(),
         spans: std::ptr::null(),
         relaxed: 0,
+        routed_k: 16,
     };
     let q4 = Some(QType::Q4K);
     for (l, layer) in plan.layers.iter().enumerate() {
@@ -662,6 +664,7 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
     }
     let session = MiniMetalSession {
         draft: DraftLease::default(),
+        prune: std::env::var("OXE_MINI_METAL_PRUNE").as_deref() == Ok("on"),
         model,
         _weights: ws,
         flash,
@@ -703,6 +706,7 @@ impl Drop for DraftLease {
 
 struct MiniMetalSession<'a> {
     draft: DraftLease,
+    prune: bool,
     flash: bool,
     model: Mini,
     _weights: &'a model::weights::WeightStore,
@@ -868,6 +872,11 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             return Err("invalid MiniCPM5 Metal burst".into());
         }
         m.relaxed = u32::from(b.relaxed && !packed);
+        m.routed_k = if self.prune && m.relaxed != 0 && n <= 16 && matches!(b.routed_k, 8 | 10) {
+            u32::from(b.routed_k)
+        } else {
+            16
+        };
         m.stride = b.stride as u32;
         m.kv = b.kv.as_mut_ptr();
         let width = if self.batch || packed { 16 } else { 1 };
