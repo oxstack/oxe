@@ -57,7 +57,9 @@ fn fitq_abba() {
             let stride = ty.act().bytes(K);
             let mut other = vec![0; m * stride];
             for (input, packed) in x
-                .chunks_exact(4 * K)
+                .as_chunks::<{ 4 * K }>()
+                .0
+                .iter()
                 .zip(other.chunks_exact_mut(4 * stride))
             {
                 let rows: [Vec<u8>; 4] = std::array::from_fn(|i| {
@@ -78,7 +80,9 @@ fn fitq_abba() {
                         proj.project(&a, &mut out, Backend::Sdot).unwrap();
                     } else {
                         for (y, b) in out
-                            .chunks_exact_mut(4 * N)
+                            .as_chunks_mut::<{ 4 * N }>()
+                            .0
+                            .iter_mut()
                             .zip(other.chunks_exact(4 * stride))
                         {
                             // SAFETY: N complete repacked weight rows, four interleaved
