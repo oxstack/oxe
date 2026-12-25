@@ -5237,6 +5237,40 @@ pub struct DsparkTreeDraft {
 }
 
 impl DsparkTreeDraft {
+    // A single unused lane on a short linear block can shift the next
+    // anchor onto an expensive miss. Reuse only an existing proposal on
+    // the same path. Branches retain the ordinary cost-based selection.
+    fn fill_last_lane(&mut self, cand: &CandidateTree, budget: usize) {
+        let n = self.len;
+        if n < 2 || n >= MAX_LANES || n + 1 != budget {
+            return;
+        }
+        let mut parent = 0;
+        for i in 1..n {
+            if self.parents[i] != (i - 1) as i32 {
+                return;
+            }
+            let Some(next) = (1..cand.len)
+                .find(|&j| cand.parents[j] == parent && cand.tokens[j] == self.tokens[i])
+            else {
+                return;
+            };
+            parent = next as i32;
+        }
+        let Some(child) = (1..cand.len)
+            .filter(|&i| cand.parents[i] == parent && cand.raw_survivals[i] > 0.)
+            .max_by(|&i, &j| cand.raw_survivals[i].total_cmp(&cand.raw_survivals[j]))
+        else {
+            return;
+        };
+        self.tokens[n] = cand.tokens[child];
+        self.parents[n] = (n - 1) as i32;
+        self.depth[n] = cand.depth[child];
+        self.raw_survivals[n] = cand.raw_survivals[child];
+        self.survivals[n] = self.survivals[n - 1].min(self.raw_survivals[n]);
+        self.len += 1;
+    }
+
     // Parents precede children. Keep the anchor and a closed prefix
     // through the control row so the verifier can finish the block.
     // The normal exact match still governs acceptance of that token.
@@ -5245,6 +5279,33 @@ impl DsparkTreeDraft {
             self.len = end + 1;
         }
     }
+}
+
+#[test]
+fn short_linear_extension_respects_path_and_budget() {
+    let mut tree = DsparkTreeDraft {
+        len: 2,
+        ..Default::default()
+    };
+    tree.tokens[1] = 1;
+    tree.parents[1] = 0;
+    tree.depth[1] = 1;
+    tree.survivals[1] = 0.8;
+    let mut cand = CandidateTree::root_only(0);
+    let other = cand.push(0, 2, 0.9).unwrap();
+    cand.push(other, 3, 0.9).unwrap();
+    tree.fill_last_lane(&cand, 3);
+    assert_eq!(tree.len, 2);
+    let parent = cand.push(0, 1, 0.8).unwrap();
+    cand.push(parent, 4, 0.2).unwrap();
+    cand.push(parent, 5, 0.7).unwrap();
+    tree.fill_last_lane(&cand, 2);
+    assert_eq!(tree.len, 2);
+    tree.fill_last_lane(&cand, 3);
+    assert_eq!(tree.len, 3);
+    assert_eq!(tree.tokens[2], 5);
+    assert_eq!(tree.parents[2], 1);
+    assert_eq!(tree.survivals[2], 0.7);
 }
 
 #[test]
@@ -21634,13 +21695,13 @@ impl DFlash2Driver {
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
-        self.step_with_control_boundary(eng, pool, verify_pool, x, extra_hints, out, false);
+        self.step_with_short_turbo(eng, pool, verify_pool, x, extra_hints, out, false);
     }
 
-    /// Optionally stop the proposal at a predicted control token.
+    /// Apply short turbo lane selection and control boundaries when requested.
     #[expect(clippy::needless_range_loop)]
     #[allow(clippy::too_many_arguments)]
-    pub fn step_with_control_boundary<P: Team + ?Sized>(
+    pub fn step_with_short_turbo<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
         pool: &P,
@@ -21648,7 +21709,7 @@ impl DFlash2Driver {
         x: u32,
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
-        stop_at_control: bool,
+        short_turbo: bool,
     ) {
         out.clear();
         let p = eng.pos();
@@ -22024,7 +22085,10 @@ impl DFlash2Driver {
             )
         };
         let mut tree = sel.to_dspark_tree();
-        if stop_at_control && !adaptive {
+        if short_turbo && !adaptive && !fusion {
+            if budget == 6 {
+                tree.fill_last_lane(&cand, budget);
+            }
             tree.limit_at_control(|id| eng.is_strict_token(id));
         }
 

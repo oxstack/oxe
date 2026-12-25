@@ -78,7 +78,6 @@ pub(crate) struct Controller {
     copy: bool,
     short_dspark: bool,
     relaxed: bool,
-    turbo: bool,
     full_hit: bool,
     planner: crate::spec_cost::Planner,
 }
@@ -100,7 +99,6 @@ impl Controller {
         .then(|| {
             Box::new(Self {
                 relaxed: params.fast_mode.is_fast(),
-                turbo: params.fast_mode.is_turbo(),
                 short_dspark: allow_relaxed && engine.relaxed_ev_depth(),
                 ..Self::default()
             })
@@ -125,9 +123,9 @@ impl Controller {
         if cap == 0 {
             return 0;
         }
-        // Keep productive turbo blocks below the wide tree threshold.
+        // Keep productive relaxed blocks below the wide tree threshold.
         // A miss immediately returns control to the measured cost curve.
-        if self.short_dspark && self.turbo && self.full_hit && past < 256 {
+        if self.short_dspark && self.relaxed && self.full_hit && past < 256 {
             return cap.min(4);
         }
         if self.planner.probe() {
@@ -200,12 +198,11 @@ mod tests {
         }
     }
     #[test]
-    fn short_turbo_retains_productive_depth_until_a_miss() {
+    fn short_relaxed_retains_productive_depth_until_a_miss() {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
         let mut c = Controller {
             short_dspark: true,
             relaxed: true,
-            turbo: true,
             ..Controller::default()
         };
         c.plain(10.);

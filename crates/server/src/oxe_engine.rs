@@ -4953,7 +4953,7 @@ impl Engine for OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
-            d.step_with_control_boundary(
+            d.step_with_short_turbo(
                 &self.eng,
                 &self.pool,
                 verify_pool(&self.prefill_pool),
