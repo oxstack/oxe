@@ -116,7 +116,16 @@ margin_bytes = 536870912
                    XDG_STATE_HOME=tmp, XDG_RUNTIME_DIR=tmp)
         proc = subprocess.Popen(["target/release/oxe", "serve", "--config", config], env=env)
         try:
-            exercise("http://" + address)
+            endpoint = "http://" + address
+            exercise(endpoint)
+            for command in (["status", "--json"], ["chat", "lab", "Return only the number 42."]):
+                reply = subprocess.check_output(["target/release/oxe", *command, "--endpoint", endpoint],
+                                                env=env, timeout=180)
+                if command[0] == "status":
+                    assert json.loads(reply)
+                else:
+                    assert b"42" in reply
+                print(command[0], "ok")
         except urllib.error.HTTPError as error:
             print(error.read()[:512])
             raise

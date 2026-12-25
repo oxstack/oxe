@@ -1780,13 +1780,12 @@ fn prefer_workspace_replay(
     replay && dense && pos < 256 && m2()
 }
 
-// The longer fast probe preserves productive short edit drafts. Restore
+// Give fast a longer observation window than turbo. Restore
 // full width when cumulative acceptance recovers or a copy takes over.
 fn short_draft_budget(offered: u64, accepted: u64, turbo: bool) -> usize {
-    if turbo && offered >= 8 && accepted <= offered / 2 {
+    let window = if turbo { 8 } else { 12 };
+    if offered >= window && accepted <= offered / 2 {
         3
-    } else if !turbo && offered >= 12 && accepted <= offered / 3 {
-        4
     } else {
         usize::MAX
     }
@@ -2105,7 +2104,7 @@ impl OxeEngine {
                 // An adjacent live match can point at a different occurrence.
                 // Require evidence for the wider continuation on short edits.
                 let min_match = if locked && p < 256 && is_linux_m2() {
-                    live_min_match.max(rows.min(16))
+                    live_min_match.max(if rows > 8 { 32 } else { rows })
                 } else {
                     live_min_match
                 };
@@ -4954,13 +4953,23 @@ impl Engine for OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
-            d.step_with_hints_and_verify_pool(
+            let turbo_misses = self
+                .short_draft_start
+                .filter(|_| self.turbo_copy.is_some() && self.eng.pos() < 256)
+                .map(|(offered, accepted, _)| {
+                    d.stats
+                        .drafted
+                        .saturating_sub(offered)
+                        .saturating_sub(d.stats.accepted.saturating_sub(accepted))
+                });
+            d.step_with_short_turbo(
                 &self.eng,
                 &self.pool,
                 verify_pool(&self.prefill_pool),
                 token,
                 &hint_refs,
                 &mut out,
+                turbo_misses,
             );
             if d.horizon {
                 if let Some(scope) = &self.sam_scope {
@@ -5762,8 +5771,9 @@ HugePages_Total:       0
         assert_eq!(short_draft_budget(8, 4, true), 3);
         assert_eq!(short_draft_budget(8, 4, false), usize::MAX);
         assert_eq!(short_draft_budget(11, 2, false), usize::MAX);
-        assert_eq!(short_draft_budget(12, 4, false), 4);
-        assert_eq!(short_draft_budget(15, 7, false), usize::MAX);
+        assert_eq!(short_draft_budget(12, 4, false), 3);
+        assert_eq!(short_draft_budget(15, 7, false), 3);
+        assert_eq!(short_draft_budget(15, 8, false), usize::MAX);
         assert_eq!(short_draft_budget(11, 7, false), usize::MAX);
     }
 
