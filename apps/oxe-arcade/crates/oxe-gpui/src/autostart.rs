@@ -360,6 +360,14 @@ pub fn start_background(addr: SocketAddr) -> Result<()> {
     run(Command::new("systemctl").args(["--user", "start", "oxe.service"]))
 }
 
+// Called on the desktop background executor, after validating the unit.
+fn handoff(child: &mut Option<OwnedChild>, start: impl FnOnce() -> Result<()>) -> Result<()> {
+    if let Some(waiter) = child.take().and_then(OwnedChild::shutdown) {
+        waiter.wait();
+    }
+    start()
+}
+
 pub fn change(
     item: Item,
     enable: bool,
@@ -388,8 +396,7 @@ pub fn change(
         let current = true;
         if current && configured(addr) {
             if !item.enabled() {
-                drop(child.take());
-                return service(true, &path);
+                return handoff(child, || service(true, &path));
             }
             return Ok(());
         }
@@ -427,12 +434,11 @@ pub fn change(
     let body = linux_entry(item, &exe, addr)?;
     write_new(&path, &body)?;
     // RunAtLoad for the GUI takes effect at next login, avoiding a second window now.
-    if item == Engine {
-        drop(child.take());
-        if let Err(e) = service(true, &path) {
-            fs::remove_file(path)?;
-            return Err(e);
-        }
+    if item == Engine
+        && let Err(e) = handoff(child, || service(true, &path))
+    {
+        fs::remove_file(path)?;
+        return Err(e);
     }
     Ok(())
 }
@@ -440,6 +446,38 @@ pub fn change(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn handoff_waits_for_foreground_port_release() {
+        use std::{
+            io::{BufRead, BufReader},
+            net::TcpListener,
+            os::fd::OwnedFd,
+            process::Stdio,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'sleep 0.3; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            ])
+            .stdin(Stdio::from(OwnedFd::from(listener)))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        assert!(TcpListener::bind(addr).is_err());
+        let mut owned = Some(OwnedChild::new(child, &format!("http://{addr}")));
+        let mut replacement = None;
+        handoff(&mut owned, || {
+            replacement = Some(TcpListener::bind(addr)?);
+            Ok(())
+        })
+        .unwrap();
+        assert!(owned.is_none() && replacement.is_some());
+    }
+
     #[test]
     fn only_enabled_and_static_units_are_enabled() {
         assert!(systemd_enabled(b"enabled\n"));

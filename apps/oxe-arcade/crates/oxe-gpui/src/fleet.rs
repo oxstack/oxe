@@ -209,7 +209,7 @@ pub fn start(
         .spawn()
         .map_err(|_| "Could not start oxe. Check the app bundle or PATH.")?;
     let stderr = child.stderr.take();
-    let child = Engine(Some(child));
+    let child = Engine::new(child, local);
     let stderr = stderr.ok_or("No agent status stream.")?;
     let (tx, rx) = async_channel::bounded(8);
     let host = worker.is_none();

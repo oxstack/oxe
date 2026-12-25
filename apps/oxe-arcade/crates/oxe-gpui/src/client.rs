@@ -3,6 +3,7 @@ use crate::fleet::Master;
 use async_channel::Sender;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use oxe_control::advertise::{AdvertiseApplyResponse, AdvertiseConfigResponse, AdvertisePatch};
+pub(crate) use oxe_control::local_auth;
 use serde_json::Value as Json;
 #[cfg(test)]
 use serde_json::json;
@@ -83,8 +84,12 @@ pub fn save_advertise(
     if !addr.ip().is_loopback() {
         return Err("Choose a loopback engine".into());
     }
-    let mut response = agent(25)
-        .put(format!("http://{addr}/_control/v1/advertise"))
+    let url = format!("http://{addr}/_control/v1/advertise");
+    let mut request = agent(25).put(&url);
+    if let Some(auth) = local_auth(&url)? {
+        request = request.header("Authorization", auth);
+    }
+    let mut response = request
         .header("Content-Type", "application/json")
         .send(serde_json::to_vec(patch)?)?;
     oxe_control::check_response(&mut response)?;
@@ -151,35 +156,6 @@ fn get_json(http: &ureq::Agent, url: &str) -> Result<Json> {
     get_json_until(http, url, None)
 }
 
-// Never forward local engine credentials to a remote endpoint.
-pub(crate) fn local_auth(url: &str) -> Result<Option<String>> {
-    let uri = url.parse::<ureq::http::Uri>()?;
-    if !uri.host().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    }) {
-        return Ok(None);
-    }
-    let Some(path) = std::env::var_os("OXE_API_KEY_FILE").filter(|p| !p.is_empty()) else {
-        return Ok(None);
-    };
-    let mut keys = String::new();
-    std::fs::File::open(path)?
-        .take(65537)
-        .read_to_string(&mut keys)?;
-    if keys.len() > 65536 {
-        return Err("Oversized key file".into());
-    }
-    let key = keys
-        .lines()
-        .map(str::trim)
-        .find(|s| !s.is_empty() && !s.starts_with('#'))
-        .ok_or("Empty key file")?;
-    Ok(Some(format!("Bearer {key}")))
-}
 fn get_json_until(http: &ureq::Agent, url: &str, deadline: Option<Instant>) -> Result<Json> {
     let timeout = deadline
         .map(|end| {
@@ -836,6 +812,59 @@ mod http_tests {
         (base, worker)
     }
     #[test]
+    fn keyed_advertise_and_unload() {
+        // Isolate the key file from concurrent tests without mutating process env.
+        if std::env::var_os("ARCADE_KEY_TEST_CHILD").is_none() {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            writeln!(file, "# ignored\n\n test-master \nsecond").unwrap();
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env("ARCADE_KEY_TEST_CHILD", "1")
+                    .env("OXE_API_KEY_FILE", file.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        assert!(local_auth("https://example.org").unwrap().is_none());
+        let patch = serde_json::from_value(json!({"revision":"1","models":[]})).unwrap();
+        for status in ["200 OK", "401 Unauthorized"] {
+            let ok = status == "200 OK";
+            let error = r#"{"error":{"message":"managed-test denied"}}"#;
+            let applied = r#"{"saved":true,"reloaded":true,"restarted_active":false,"needs_reload":false,"models":["managed-test"]}"#;
+            let released = r#"{"unloaded":"managed-test"}"#;
+            let (base, worker) = server_with_status(
+                vec![
+                    (
+                        "PUT /_control/v1/advertise",
+                        if ok { applied } else { error }.into(),
+                    ),
+                    (
+                        "POST /_control/v1/unload",
+                        if ok { released } else { error }.into(),
+                    ),
+                ],
+                status,
+            );
+            let addr = crate::control::address(&base).unwrap();
+            let saved = save_advertise(addr, &patch);
+            let unloaded = unload(addr);
+            worker.join().unwrap();
+            if ok {
+                assert!(saved.unwrap().saved);
+                assert_eq!(unloaded.unwrap()["unloaded"], "managed-test");
+            } else {
+                for e in [saved.unwrap_err(), unloaded.unwrap_err()] {
+                    assert!(e.to_string().contains("401"));
+                    assert!(!e.to_string().contains("test-master"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn submission_preserves_image_errors() {
         for (status, message) in [
             ("400 Bad Request", "insufficient image memory"),
@@ -945,7 +974,7 @@ mod http_tests {
         use crate::control::{Update, subscribe};
         let sub = subscribe(snap.control.unwrap());
         assert!(
-            matches!(sub.updates.recv_blocking(),Ok(Update::Snapshot(s,_)) if s["state"]=="Ready")
+            matches!(sub.updates.recv_blocking(),Ok(Update::Snapshot(s,_,0)) if s["state"]=="Ready")
         );
         assert!(matches!(sub.updates.recv_blocking(),Ok(Update::Jobs(j)) if j[0]["id"]==2));
         assert!(matches!(sub.updates.recv_blocking(),Ok(Update::Status(s)) if s["state"]=="Empty"));
