@@ -255,10 +255,13 @@ def run(args, arm, resident_arms=None):
             request("shadow", "Return only the word Ready.")
             return
         arms = resident_arms or [arm]
-        if args.condition:
-            arms = [arms[0], *arms]
-        for index, arm in enumerate(arms):
-            conditioning = args.condition and index == 0
+        # Distinct relaxed routes can touch different experts. Warm each
+        # short arm once and retain the labelled responses in the receipt.
+        warm = list(dict.fromkeys(arms)) if args.short else arms[:1]
+        if not args.condition:
+            warm = []
+        for index, arm in enumerate([*warm, *arms]):
+            conditioning = index < len(warm)
             # Independent workspace SAM history per arm on one resident engine.
             if resident_arms or args.condition:
                 session = f"resident-{index}"
@@ -344,7 +347,7 @@ if __name__ == "__main__":
     draft.add_argument("--dspark", action="store_true",
                        help="force DSpark-7 even for long MiniCPM5 prompts")
     parser.add_argument("--condition", action="store_true",
-                        help="run and label a separate untimed workload before measurement")
+                        help="label one warmup per short alias or one archived prompt before measurement")
     parser.add_argument("--no-warm", action="store_true", help="skip file-cache warmup")
     parser.add_argument("--archive", action="store_true", help="replay v0.9.9 completion bodies")
     parser.add_argument("--rows", type=int, choices=(512, 1024, 2048, 4096), default=4096,

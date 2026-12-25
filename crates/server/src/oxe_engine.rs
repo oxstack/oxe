@@ -2090,11 +2090,15 @@ impl OxeEngine {
             let live_min_match = model::dflash::SAM_MIN_MATCH;
             // Grow after complete hits. A position gap resets the window.
             let locked = self.copy_end.take() == Some(p);
-            let ramp = greedy
-                && self.copy_rows > 0
-                && d.short_dense_verify
-                && !adaptive
-                && triple.is_none();
+            // A short strict edit can use the same exact, bounded SAM probe.
+            // Keep it inside the normal verifier and leave replay unchanged.
+            let copy_rows = if self.copy_rows == 0 && self.short_draft_start.is_some() && p < 256 {
+                16
+            } else {
+                self.copy_rows
+            };
+            let ramp =
+                greedy && copy_rows > 0 && d.short_dense_verify && !adaptive && triple.is_none();
             if !locked {
                 self.copy_horizon = Default::default();
                 if let Some(r) = &mut self.turbo_copy {
@@ -2113,10 +2117,7 @@ impl OxeEngine {
                     width
                 },
             );
-            let rows = self
-                .copy_rows
-                .min(self.eng.n_ctx.saturating_sub(p))
-                .min(width);
+            let rows = copy_rows.min(self.eng.n_ctx.saturating_sub(p)).min(width);
             let sam_k_max = if ramp {
                 sam_k_max.min(rows.saturating_sub(1))
             } else {
@@ -4996,9 +4997,11 @@ impl Engine for OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
-            let turbo_misses = self
+            // Both relaxed aliases stop at the first control row. Only an
+            // unbroken linear path can use the last vacant verification lane.
+            let short_misses = self
                 .short_draft_start
-                .filter(|_| self.turbo_copy.is_some() && self.eng.pos() < 256)
+                .filter(|_| self.copy_rows > 0 && self.eng.pos() < 256)
                 .map(|(offered, accepted, _)| {
                     d.stats
                         .drafted
@@ -5012,7 +5015,7 @@ impl Engine for OxeEngine {
                 token,
                 &hint_refs,
                 &mut out,
-                turbo_misses,
+                short_misses,
             );
             if d.horizon {
                 if let Some(scope) = &self.sam_scope {

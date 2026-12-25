@@ -415,7 +415,8 @@ remaining budget after the context charge and 2 GiB reserve. This is
 reclaimable file cache and does not guarantee continued residency.
 
 For short greedy MiniCPM5 DSpark requests, turbo uses the request-local
-depth controller unless the prompt is fully cached. On full prompt hits
+depth controller unless the prompt is fully cached. Strict and fast limit
+the next neural probe after a copy on those same short requests. On full prompt hits
 fast can use the 14-expert replay router. Both choices are limited to fewer
 than 256 positions on this chip. See [the environment reference](ENVIRONMENT.md)
 for overrides. Strict verification and the memory-pressure SAM policy stay
