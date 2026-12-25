@@ -11262,10 +11262,15 @@ mod tests {
                 alternate && only.is_some(),
             );
         } else {
+            let threads: usize = std::env::var("OXE_TEST_THREADS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(8);
+            let cpus: Vec<usize> = (0..threads.clamp(1, 8)).collect();
             let engine = crate::oxe_engine::OxeEngine::open_head(
                 path,
                 head,
-                &[0, 1, 2, 3, 4, 5, 6, 7],
+                &cpus,
                 None,
                 512,
                 5120,

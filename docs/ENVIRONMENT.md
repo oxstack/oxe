@@ -633,7 +633,7 @@ Read only by tests, ignored tests and benches, never by a serving process.
 | `OXE_TEST_CTX` | server/src/qwen4_engine.rs | tokens, default 4096 | Qwen4 test context window | test |
 | `OXE_TEST_NGEN` | server/src/qwen4_engine.rs | tokens, default 64 | Qwen4 test generation length | test |
 | `OXE_SKIP_PLAIN` | server/src/qwen4_engine.rs | `1` to skip, unset by default | skip the plain comparison in the Qwen4 test | test |
-| `OXE_TEST_THREADS` | server/src/qwen4_engine.rs, model/src/dflash.rs | integer, default 8 | worker count for Qwen4 and DSpark tests | test |
+| `OXE_TEST_THREADS` | server/src/qwen4_engine.rs, model/src/dflash.rs | integer, default 8 | worker count for Qwen4 tests, the ignored Metal mode comparison on native GGUF targets (1–8) and DSpark tests | test |
 | `OXE_TEST_TARGET_GGUF` | model/src/dflash.rs | path, default MiniCPM5 Q4_K_M fixture | target weights for the DSpark test | test |
 | `OXE_TEST_DSPARK_GGUF` | model/src/dflash.rs | path, default MiniCPM5 DSpark fixture | draft weights for the DSpark test | test |
 | `OXE_TEST_N_GEN` | model/src/dflash.rs | tokens, default 96 | DSpark test generation length | test |

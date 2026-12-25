@@ -6161,6 +6161,13 @@ impl OxeEngine {
                     cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
                     cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
                 }
+                if cfg.turbo && self.fixed_dspark_target() {
+                    // Relaxed acceptance moves the stream away from what the
+                    // DSpark drafter predicts. On this target it lost more
+                    // proposals than it saved verification passes, so :turbo
+                    // fell below :fast. Keep the other turbo knobs.
+                    cfg.relax_delta = 0.;
+                }
                 let mut v2 = if cfg.turbo {
                     model::engine::FastModeV2Config::turbo()
                 } else {
