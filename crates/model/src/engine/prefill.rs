@@ -598,6 +598,7 @@ struct PfThread {
     #[cfg(feature = "npu-prefill")]
     moe_acc: Vec<f32>,
     step: usize,
+    m2_weight: usize,
 }
 
 /// Prefill scratch (allocated on first use, ~60-80 MB at ubatch 256).
@@ -1283,6 +1284,7 @@ impl Pf {
                             Vec::new()
                         },
                         step: 0,
+                        m2_weight: 0,
                     })
                 })
                 .collect(),
@@ -2152,6 +2154,25 @@ fn d_qkv_units_ok(op: &Dense) -> bool {
 #[expect(clippy::manual_is_multiple_of)]
 fn d_qkv_units_ok_w(w: &WeightRef) -> bool {
     !w.is_f32() && CU % 16 == 0
+}
+
+fn m2_team(cpus: &[usize], nth: usize) -> bool {
+    matches!(nth, 6 | 8) && cpus == &[4, 5, 6, 7, 0, 1, 2, 3][..nth]
+}
+
+// Keep big tiles in the body. The load is only a size hint. fetch_add
+// assigns each group of eight packed rows to exactly one worker.
+fn m2_columns(ctr: &AtomicUsize, rows: usize, weight: usize) -> Option<Range<usize>> {
+    let remaining = rows.saturating_sub(ctr.load(Relaxed));
+    let width = weight
+        * match remaining {
+            0 => return None,
+            1..=128 => 8,
+            129..=512 => 16,
+            _ => 32,
+        };
+    let start = ctr.fetch_add(width, Relaxed);
+    (start < rows).then(|| start..(start + width).min(rows))
 }
 
 impl Dense {
@@ -3057,9 +3078,15 @@ impl<'a> Engine<'a> {
         for c in &pf.ctrs {
             c.store(0, Relaxed);
         }
-        for t in &pf.th {
+        let mixed = n >= 128
+            && d.arch == "nanbeige"
+            && sched::is_linux_m2()
+            && m2_team(pool.pinned_cpus(), pf.nth);
+        for (tid, t) in pf.th.iter().enumerate() {
             // SAFETY: no run in flight.
-            unsafe { (*t.get()).step = 0 };
+            let thread = unsafe { &mut *t.get() };
+            thread.step = 0;
+            thread.m2_weight = if mixed { 1 + usize::from(tid < 4) } else { 0 };
         }
         #[cfg(any(test, feature = "f32-reference"))]
         self.pf_count_pass(n);
@@ -4217,6 +4244,36 @@ impl<'a> Engine<'a> {
         };
         #[cfg(not(feature = "hyperdrive"))]
         let reserved = 0;
+        // All peers agree on the row grid even if the pool was reused
+        // with a different CPU mask. Restrict this to CPU tile projections.
+        if ts.m2_weight != 0
+            && reserved == 0
+            && n >= 128
+            && ops.iter().all(|op| {
+                #[cfg(feature = "npu-prefill")]
+                if op.npu {
+                    return false;
+                }
+                op.tile && op.w.rows.is_multiple_of(8)
+            })
+        {
+            let rows: usize = ops.iter().map(|op| op.w.rows).sum();
+            while let Some(range) = m2_columns(ctr, rows, ts.m2_weight) {
+                let mut base = 0;
+                for op in ops {
+                    let start = range.start.saturating_sub(base);
+                    let end = range.end.saturating_sub(base).min(op.w.rows);
+                    if start < end {
+                        self.dense_unit(op, n, start, end);
+                    }
+                    base += op.w.rows;
+                    if base >= range.end {
+                        break;
+                    }
+                }
+            }
+            return;
+        }
         let drain = |mut u: usize| {
             while u < total {
                 if u >= reserved {
@@ -6774,6 +6831,13 @@ impl<'a> Engine<'a> {
             && !d.has_attn_gate
             && d.arch == "nanbeige"
             && sched::is_linux_m2();
+        let softmax = ffi::oxe_attn_softmax_row_f16;
+        #[cfg(target_os = "linux")]
+        let softmax = if contiguous_pv {
+            ffi::oxe_m2_softmax_row_f16
+        } else {
+            softmax
+        };
         let mut nf = [0i32; 64];
         // moe-prefill switches (same bits either way): scratch column stride, V^T . p blocking.
         // The stride is the scratch capacity (n_ctx, or PFA_MIN_KV under fa2: tiled units then
@@ -6893,7 +6957,7 @@ impl<'a> Engine<'a> {
                 for col in 0..ncol {
                     let t = t0 + col / group;
                     nf[col] = n_kv_of(t) as i32;
-                    ffi::oxe_attn_softmax_row_f16(
+                    softmax(
                         ts.akq.as_ptr().add(col * cs),
                         (p0 + t) as i32,
                         nf[col],
@@ -17304,6 +17368,40 @@ mod tests {
         (plan, ws, pool)
     }
 
+    #[test]
+    fn m2_mixed_team_claims_cover_each_tile_once() {
+        assert!(m2_team(&[4, 5, 6, 7, 0, 1], 6));
+        assert!(m2_team(&[4, 5, 6, 7, 0, 1, 2, 3], 8));
+        assert!(!m2_team(&[0, 1, 2, 3, 4, 5, 6, 7], 8));
+        assert!(!m2_team(&[4, 5, 6, 7], 4));
+        assert!(!m2_team(&[4, 5, 6, 7, 0, 1], 8));
+        for rows in [8, 120, 128, 136, 504, 512, 520, 3072, 10752, 21504] {
+            let ctr = AtomicUsize::new(0);
+            let mut covered = vec![0; rows / 8];
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = (0..8)
+                    .map(|tid| {
+                        let ctr = &ctr;
+                        scope.spawn(move || {
+                            std::iter::from_fn(|| m2_columns(ctr, rows, 1 + usize::from(tid < 4)))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                for worker in workers {
+                    for range in worker.join().unwrap() {
+                        assert!(range.start < range.end && range.end <= rows);
+                        assert_eq!((range.start % 8, range.end % 8), (0, 0));
+                        for n in &mut covered[range.start / 8..range.end / 8] {
+                            *n += 1;
+                        }
+                    }
+                }
+            });
+            assert!(covered.iter().all(|&n| n == 1));
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
     #[ignore = "requires Apple M2 with all eight CPUs available"]
@@ -17315,6 +17413,9 @@ mod tests {
         write_nanbeige_gqa6_1l(&path);
         let run = |nth| {
             let (plan, ws, pool) = load_prefill_test_parts(&path, nth);
+            drop(pool);
+            let pool =
+                Pool::new(&[4, 5, 6, 7, 0, 1, 2, 3][..nth], Duration::from_micros(50)).unwrap();
             let eng = Engine::with_options(
                 &plan,
                 &ws,

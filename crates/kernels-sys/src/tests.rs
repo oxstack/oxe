@@ -707,6 +707,53 @@ fn tile_x(nact: usize, k: usize, rng: &mut Rng) -> Vec<f32> {
     x
 }
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m2_softmax_row_matches_masked_reference() {
+    if !sched::is_linux_m2() {
+        return;
+    }
+    for len in [1usize, 2, 3, 4, 5, 15, 16, 31, 64, 257, 4095, 4096] {
+        for pos in len.saturating_sub(5)..len {
+            // Poison masked scores to catch any dependence on future positions.
+            let mut scores = vec![f32::NAN; len];
+            for (i, x) in scores[..=pos].iter_mut().enumerate() {
+                *x = ((i * 71 % 245) as f32 - 124.0) * 0.75;
+            }
+            for out in [len, len.next_multiple_of(16), pos + 1] {
+                let mut want = vec![0xffffu16; out + 1];
+                let mut got = want.clone();
+                for (func, dest) in [
+                    (
+                        ffi::oxe_attn_softmax_row_f16
+                            as unsafe extern "C" fn(_, _, _, _, _, _, _, _),
+                        &mut want,
+                    ),
+                    (ffi::oxe_m2_softmax_row_f16, &mut got),
+                ] {
+                    let mut w = vec![0f32; len];
+                    let mut d = vec![0f32; len];
+                    // SAFETY: Both scratch rows cover len and the output holds out elements.
+                    unsafe {
+                        func(
+                            scores.as_ptr(),
+                            pos as i32,
+                            len as i32,
+                            0.088388346,
+                            w.as_mut_ptr(),
+                            d.as_mut_ptr(),
+                            dest.as_mut_ptr(),
+                            out as i32,
+                        );
+                    }
+                }
+                assert_eq!(got, want, "len={len} pos={pos} out={out}");
+                assert_eq!(got[out], 0xffff);
+            }
+        }
+    }
+}
+
 /// The multi-token tile GEMM must equal the vendored reference GEMM bit for bit, for token
 /// counts and row counts that cross the kernel's token block / row chunk and leave an odd
 /// 4-token group.
@@ -723,6 +770,8 @@ fn pf_tile_dense_bitwise() {
             (136, 2048, 132),
             (64, 1024, 64),
             (64, 2048, 256),
+            (72, 3072, 260),
+            (16, 10_752, 264),
             (200, 768, 60),
         ] {
             seed += 1;
@@ -3012,6 +3061,7 @@ fn v0511_q6k_vl_nlanes_1_to_16_bit_exact_vs_scalar() {
         (8usize, 256usize),
         (24, 512),
         (32, 2048),
+        (72, 10_752), // M2 lane panels spanning multiple row slabs
         (16, 10_752), // Nanbeige ffn_down nb = 42 (<= MAX_PRE_NB)
         (16, 13_312), // nb = 52 (> MAX_PRE_NB -> exercises !use_pre fallback)
         (8, 16 * 256),

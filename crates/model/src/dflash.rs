@@ -15588,8 +15588,30 @@ fn sample_residual(probs: &[f32], exclude: usize, u: f32) -> u32 {
 pub const DFLASH2_MAX_DRAFT: usize = 7;
 /// Maximum block width for DFlash2 (`anchor + 7 masks = 8`).
 pub const DFLASH2_MAX_BLOCK: usize = 8;
+/// Bound a short M2 suffix match to three four-row target tiles, including the anchor.
+pub const M2_COPY_ROWS: usize = 12;
 /// Fixed capacity of [`DFlash2TreeDraft`] (matches [`DFLASH2_MAX_BLOCK`]).
 pub const DFLASH2_MAX_TREE: usize = DFLASH2_MAX_BLOCK;
+
+fn dflash2_verify_widths(lanes: usize, short: bool, m2_short: bool) -> (usize, usize) {
+    if !short {
+        (lanes, lanes)
+    } else if m2_short {
+        (lanes.min(DFLASH2_MAX_BLOCK), lanes.min(M2_COPY_ROWS))
+    } else {
+        (lanes.min(6), lanes.min(6))
+    }
+}
+
+#[test]
+fn short_dflash2_respects_available_lanes() {
+    assert_eq!(dflash2_verify_widths(32, false, false), (32, 32));
+    assert_eq!(dflash2_verify_widths(32, true, false), (6, 6));
+    assert_eq!(dflash2_verify_widths(32, true, true), (8, 12));
+    assert_eq!(dflash2_verify_widths(10, true, true), (8, 10));
+    assert_eq!(dflash2_verify_widths(3, true, true), (3, 3));
+}
+
 /// Maximum selector top-K candidates per draft slot.
 const DFLASH2_MAX_TOPK: usize = 32;
 /// Default static core size for `DFlash2VocabHead` (`16,384` ASCII-first + `2,048` dynamic):
@@ -21780,20 +21802,15 @@ impl DFlash2Driver {
         out.clear();
         let p = eng.pos();
         let max_verify = eng.speculative_lanes().min(MAX_LANES);
-        // A short dense prompt provides little copy history. Avoid paying
-        // for wide, mostly rejected trees until the history has grown.
-        let max_verify = if self.short_dense_verify
-            && p < 512
-            && !self.horizon
-            && !self.spec_tree.enabled(false)
-        {
-            max_verify.min(6)
-        } else {
-            max_verify
-        };
+        // Keep short neural probes narrow. Exact suffix matches can
+        // amortize the target pass over a longer contiguous span.
+        let short =
+            self.short_dense_verify && p < 512 && !self.horizon && !self.spec_tree.enabled(false);
+        let m2_short = short && p < 256 && sched::is_linux_m2();
+        let (max_verify, copy_width) = dflash2_verify_widths(max_verify, short, m2_short);
         let single_cap = self.model.cfg.max_draft_tokens();
         let sam_k_max = if self.depth >= single_cap {
-            max_verify.saturating_sub(1)
+            copy_width.saturating_sub(1)
         } else {
             self.depth.min(max_verify.saturating_sub(1))
         };
@@ -22155,7 +22172,7 @@ impl DFlash2Driver {
         if let Some(misses) = turbo_misses.filter(|_| !adaptive && !fusion) {
             // Once the request has a miss, respect the narrower cost-based
             // choice rather than extending a low-acceptance continuation.
-            if misses == 0 && budget == 6 {
+            if misses == 0 && (budget == 6 || (m2_short && budget == DFLASH2_MAX_BLOCK)) {
                 tree.fill_last_lane(&cand, budget);
             }
             tree.limit_at_control(|id| eng.is_strict_token(id));

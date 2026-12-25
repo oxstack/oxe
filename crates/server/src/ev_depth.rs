@@ -103,7 +103,14 @@ impl Controller {
             && engine.neural_copy_rounds().is_some())
         .then(|| {
             Box::new(Self {
-                relaxed: params.fast_mode.is_fast(),
+                // On the short Linux M2 DSpark path, fast uses a fixed
+                // router and requires exact token matches. Price its
+                // proposals like strict. Only turbo relaxes acceptance.
+                relaxed: if short_dspark && sched::is_linux_m2() {
+                    params.fast_mode.is_turbo()
+                } else {
+                    params.fast_mode.is_fast()
+                },
                 short_dspark,
                 ..Self::default()
             })
@@ -118,9 +125,10 @@ impl Controller {
         past: usize,
         engine: &E,
     ) -> usize {
-        // A depth of six unlocks a full-width DSpark tree. Bound short
-        // relaxed probes and the first strict probe after a local copy.
-        let cap = if self.short_dspark && (self.copy || self.relaxed) && past < 256 {
+        // A copy tells us little about the next neural block. Keep the
+        // first probe after a copy below the six-proposal tree threshold.
+        // Otherwise the cost curve may explore the whole block.
+        let cap = if self.short_dspark && self.copy && past < 256 {
             cap.min(5)
         } else {
             cap.min(MAX)
@@ -224,7 +232,12 @@ mod tests {
         assert_eq!(c.priced(7, 54, &engine), 4);
         assert_eq!(c.priced(2, 54, &engine), 2);
         c.observe(54, false, 5, 5, 4, 10.);
-        assert_eq!(c.priced(7, 59, &engine), 1);
+        // A neural miss reopens the unobserved full-width probe.
+        assert_eq!(c.priced(7, 59, &engine), 7);
+        // The copy curve is capped at five. After observing that
+        // width, the next unexplored probe in its own curve is three.
+        c.observe(59, true, 5, 5, 4, 10.);
+        assert_eq!(c.priced(7, 64, &engine), 3);
     }
 
     #[test]

@@ -60,7 +60,7 @@
     stp q16, q17, [\ptr, #\off]
 .endm
 
-.macro dense name,q4
+.macro dense name,q4,expanded=0
 .p2align 5
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
@@ -79,7 +79,11 @@ OXE_SYM(\name):
     ldp q0, q1, [x0], #32
     ldp q2, q3, [x1], #32
     ldp q4, q5, [x2], #32
+.if \expanded
+    ldp q6, q7, [x6], #32
+.else
     ldr d6, [x8], #8
+.endif
     movi v16.4s, #0
     movi v17.4s, #0
     movi v18.4s, #0
@@ -89,6 +93,7 @@ OXE_SYM(\name):
     movi v22.4s, #0
     movi v23.4s, #0
     step 1
+.if !\expanded
     sshll v6.4s, v6.4h, #0
 .if \q4
     step 1
@@ -96,6 +101,7 @@ OXE_SYM(\name):
 .endif
     dup v7.2d, v6.d[1]
     dup v6.2d, v6.d[0]
+.endif
     step 0
     mla v24.4s, v16.4s, v6.4s
     mla v25.4s, v17.4s, v7.4s
@@ -113,6 +119,9 @@ OXE_SYM(\name):
     ldr q4, [x8,#16]
     dup v5.2d, v4.d[1]
     dup v4.2d, v4.d[0]
+.endif
+.if \expanded
+    add x8, x8, #128
 .endif
     ldr q2, [x8]
     dup v3.2d, v2.d[1]
@@ -132,6 +141,11 @@ OXE_FUNC_END(\name)
 .endm
 dense oxe_wave11_q4k,1
 dense oxe_wave11_q6k,0
+#ifdef __linux__
+// Linux M2 dense Q6_K only. x6 streams pairs of replicated scales,
+// one 32-byte pair per sub-block. The FP32 fold stays identical.
+dense oxe_m2_q6k,0,1
+#endif
 
 // Q8_0: retain all 32 FP32 outputs over K. x0,x1,x2 point to
 // 136-byte quads (4 half scales followed by 4 steps of 32 bytes).

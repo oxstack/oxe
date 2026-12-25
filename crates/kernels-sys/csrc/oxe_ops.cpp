@@ -1407,6 +1407,41 @@ void oxe_attn_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, 
 }
 
 
+#ifdef __linux__
+// Same 4-position exponent groups and ordered double sum as the normal
+// tiled attention row. Merge the max with scaling and the half store with
+// normalization. The last group must never read masked scores.
+void oxe_m2_softmax_row_f16(const float * kq, int pos, int n_kv, float scale, float * wp, float * dp,
+                           ggml_fp16_t * p16, int n_out) {
+    const int n4 = std::min(n_kv, (pos + 4) & ~3);
+    const int valid = std::min(pos + 1, n4);
+    const auto zero = vdupq_n_f32(0.0f);
+    auto best = vdupq_n_f32(-INFINITY);
+    int i = 0;
+    for (; i + 4 <= valid; i += 4) {
+        const auto v = vaddq_f32(vmulq_n_f32(vld1q_f32(kq + i), scale), zero);
+        vst1q_f32(wp + i, v);
+        best = vmaxq_f32(best, v);
+    }
+    float peak = vmaxvq_f32(best);
+    for (; i < valid; ++i) {
+        wp[i] = kq[i] * scale + 0.0f;
+        peak = std::isnan(wp[i]) ? wp[i] : std::max(peak, wp[i]);
+    }
+    for (; i < n4; ++i) wp[i] = -INFINITY;
+    if (!std::isfinite(peak)) ggml_vec_max_f32(n4, &peak, wp);
+    const float inv = (float) (1.0 / ggml_vec_soft_max_f32(n4, dp, wp, peak));
+    const int end = std::min(n4, n_out);
+    i = 0;
+    for (; i + 4 <= end; i += 4) {
+        const auto half = vcvt_f16_f32(vmulq_n_f32(vld1q_f32(dp + i), inv));
+        vst1_u16(p16 + i, vreinterpret_u16_f16(half));
+    }
+    for (; i < end; ++i) p16[i] = GGML_CPU_FP32_TO_FP16(dp[i] * inv);
+    std::fill(p16 + end, p16 + n_out, 0);
+}
+#endif
+
 // ---------------------------------------------------------------------------------------------
 // O-70: fused single-pass decode / verify attention (flash-decoding style). NOT bitwise to the
 // ggml FA-off path above: the scores are the same bits (oxe_dot_f16_tile per K row), but the

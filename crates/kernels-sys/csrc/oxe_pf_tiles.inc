@@ -831,12 +831,19 @@ static void oxe_pf_mmid_run(int n, float * const * orow, const void * vx, const 
     }
 }
 
+// The two Q6_K variants never run concurrently on one worker. Share
+// the same scratch allocation across short and long prompt chunks.
+template <class T> static thread_local oxe_pf_scratch oxe_pf_dense_scratch;
+
 // Dense driver: s[t * bs + c] = W[c] . a[t] for t < nr (multiple of 4), c < nc (multiple of 8), tokens
 // in 4-row interleaved q8_K groups (the forward_mul_mat layout). Block-major per (64-row chunk,
 // 64- or 128-token block): one decoded 256-block of the chunk serves all token groups of the block.
-template <class T>
+#if defined(KERNELS_SYS_WAVE11) && defined(__linux__)
+extern "C" void oxe_m2_q6k(const int8_t *, const int8_t *, const void *, const float *, float *, float *, const int32_t *);
+#endif
+template <class T, bool EXPAND = false>
 static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
-    static thread_local oxe_pf_scratch scratch;
+    auto & scratch = oxe_pf_dense_scratch<T>;
     typedef typename T::wblk wblk;
     // Reuse each decoded block across twice as many token groups.
     // At most 16 KiB more F scratch per thread, independent of K.
@@ -850,9 +857,13 @@ static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const
         return;
     }
     const size_t wbytes = (((size_t) (OXE_PF_RC / 4) * sizeof(wblk)) + 63) & ~(size_t) 63;
-    char *       mem    = (char *) scratch.get(wbytes + (size_t) (tb / 8) * (OXE_PF_RC / 4) * 32 * sizeof(float));
+    // One replicated scale pair per 16 weights and row quad. At most
+    // 8 KiB extra thread-local scratch, reused by every activation octet.
+    constexpr size_t scale_bytes = EXPAND ? (OXE_PF_RC / 4) * 16 * 8 * sizeof(int32_t) : 0;
+    char *       mem    = (char *) scratch.get(wbytes + scale_bytes + (size_t) (tb / 8) * (OXE_PF_RC / 4) * 32 * sizeof(float));
     wblk *       wd     = (wblk *) mem;              // [quad] of the current block
-    float *      F      = (float *) (mem + wbytes);  // [token octet][quad][(2p + q) * 4]
+    int32_t * scales = (int32_t *) (mem + wbytes);
+    float *      F      = (float *) (mem + wbytes + scale_bytes);  // [token octet][quad][(2p + q) * 4]
     const typename T::xblock * W = (const typename T::xblock *) vx;
     const block_q8_Kx4 *       A = (const block_q8_Kx4 *) vy;
     for (int c0 = 0; c0 < nc; c0 += OXE_PF_RC) {
@@ -866,6 +877,16 @@ static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const
             for (int b = 0; b < nb; b++) {
                 for (int g = 0; g < ncq / 2; g++) {
                     T::decode(W + (size_t) (c0 / 8 + g) * nb + b, wd + 2 * g, wd + 2 * g + 1);
+                }
+                if constexpr (EXPAND) {
+                    for (int cq = 0; cq < ncq; ++cq) {
+                        for (int sub = 0; sub < 16; ++sub) {
+                            const auto sc = vmovl_s16(vld1_s16(wd[cq].sc + sub * 4));
+                            int32_t * dst = scales + (cq * 16 + sub) * 8;
+                            vst1q_s32(dst, vcombine_s32(vget_low_s32(sc), vget_low_s32(sc)));
+                            vst1q_s32(dst + 4, vcombine_s32(vget_high_s32(sc), vget_high_s32(sc)));
+                        }
+                    }
                 }
                 for (int gi = 0; gi < ngrp; gi++) {
                     const int      np = (2 * gi + 1 < ntq) ? 4 : 2;
@@ -886,6 +907,12 @@ static void oxe_pf_dense_run(int n, float * s, size_t bs, const void * vx, const
                         vst1q_f32(dx + 4, vld1q_f32(xd[2]));
                         for (int cq = 0; cq < ncq; cq++) {
                             float * out = f + cq * 32;
+#ifdef __linux__
+                            if constexpr (EXPAND) {
+                                oxe_m2_q6k(xq[0], xq[2], wd + cq, dx, out, out + 16, scales + cq * 128);
+                                continue;
+                            }
+#endif
                             oxe_wave11_q6k(xq[0], xq[2], wd + cq, dx, out, out + 16);
                         }
                         continue;
@@ -1239,6 +1266,12 @@ int oxe_pf_mmid_tile(int type, int n, float * const * orow, const void * vx, con
 void oxe_pf_gemm_q6_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     oxe_pf_dense_run<oxe_pf_q6k>(n, s, bs, vx, vy, nr, nc);
 }
+
+#if defined(KERNELS_SYS_WAVE11) && defined(__linux__)
+void oxe_pf_gemm_q6_K_m2(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    oxe_pf_dense_run<oxe_pf_q6k, true>(n, s, bs, vx, vy, nr, nc);
+}
+#endif
 
 }  // extern "C"
 
