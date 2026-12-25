@@ -30,7 +30,7 @@ Keep your code on your machine. Run Qwen4 at **62.65×** the warm edit throughpu
 | 48 GiB · Metal · UD-Q4_K_S | llama.cpp v1.2.0 | 528.09 | 43.74 | 43.62 | 43.76 | 43.54 |
 | Snapdragon X Plus · MiniCPM5-15B-A2.5B | oxe :strict | 497.60 (4.69×) | 60.36 (1.40×) | 56.97 (1.21×) | 62.55 (2.28×) | 163.31 (6.64×) |
 | Speed mode | oxe :fast/:turbo | 914.87 (8.63×) :turbo | 73.50 (1.71×) :turbo | 81.01 (1.72×) :fast | 134.76 (4.92×) :fast | 225.89 (9.18×) :turbo |
-| 32 GiB · Linux · Q4_K_M + DSpark | llama.cpp a4b2f3b | 106.0 | 43.1 | 47.0 | 27.4 | 24.6 |
+| 32 GiB · Linux · Q4_K_M + DSpark · 4-PD W4A8 + 2-PD W8 | llama.cpp a4b2f3b | 106.0 | 43.1 | 47.0 | 27.4 | 24.6 |
 | Snapdragon X Plus · Qwen4-35B-A3B | oxe :strict | 236.67 | 34.71 (1.71×) | 38.02 (1.78×) | 74.79 (4.48×) | 116.64 (10.51×) |
 | Speed mode | oxe :fast/:turbo | 245.32 :turbo | 39.34 (1.94×) :fast | 40.48 (1.90×) :turbo | — | 122.99 (11.08×) :turbo |
 | 32 GiB · Linux · UD-Q4_K_S | llama.cpp archived | — | 20.3 | 21.3 | 16.7 | 11.1 |
@@ -45,9 +45,9 @@ Keep your code on your machine. Run Qwen4 at **62.65×** the warm edit throughpu
 | 16 GiB · Linux CPU · Q6_K + DFlash2 | llama.cpp v1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 |
 
 - **X Elite** ran MiniCPM5 at 16K context with 10d/8p Oryon pools and 4-PD W4A8 HMX (`997.73` median / `1,031.65` peak `:turbo`, `984.41` `:fast`; W8 `:turbo` `851.16`; `:turbo` cold edit peaked at `142.36` and warm edit peaked at `263.98`, while `:strict` median `228.08` led overall). Qwen4 held `255/256` experts resident with DFlash2, peaking at `416.39` 4K `:turbo` (`7.29×`) and `168.08` MTP-5 `:turbo` warm edit (`77.1×`).
-- **M4 Pro** ran Qwen4 with default Metal settings across all three modes, reaching `716.47` `:strict` and `727.27` `:turbo` on 16K prefill. Opt-in resident Metal MiniCPM5 reached `1,005.64` 4K prefill and `231.83` `:strict` warm edit while cutting first-draft Metal overhead `>110×` (`106.63 ms → 0.96 ms`).
-- **X Plus** used archived llama.cpp runs (`a4b2f3b` for MiniCPM5; Qwen4 and Nanbeige have no matching 4K baseline). MiniCPM5 4-PD W4A8 reached `914.87` `:turbo` / `898.66` `:fast` 4K prefill, Qwen4 DFlash2 `:turbo` reached `318.35` 4K prefill, and Nanbeige ran on 7/7 quiet Oryon cores.
-- **M2** ran under automatic thermal protection on 16 GiB Omarchy Linux with `0` major faults across all 164 timed requests, `0 B` swap, and wins across all 10/10 strict and speed-mode workloads.
+- **M4 Pro** ran Qwen4 with default Metal settings across all three modes, reaching `716.47` `:strict` and `727.27` `:turbo` on 16K prefill. Opt-in resident Metal MiniCPM5 reached `1,005.64` 4K prefill and `231.83` `:strict` warm edit while cutting first-draft Metal submit overhead `>110×` (`106.63 ms → 0.96 ms` excluding GPU execution; end-to-end first-draft wall time `117.33 ms → 13.88 ms`, `8.45×`).
+- **X Plus** used archived llama.cpp runs (`a4b2f3b` for MiniCPM5; Qwen4 and Nanbeige have no matching 4K baseline). For MiniCPM5, 2-PD W8 supplied `:strict` plus `:fast` cold edit (`134.76`) and `:turbo` warm edit (`225.89`), while lossy 4-PD W4A8 supplied 4K (`914.87` `:turbo` / `898.66` `:fast`), prose (`73.50` `:turbo`), and code (`81.01` `:fast`). Qwen4 MTP-5 rows use the higher-residency (`197–223/256`) X Plus Final receipt (where DFlash2 `:turbo` reached `318.35` 4K prefill), and Nanbeige ran on 7/7 quiet Oryon cores.
+- **M2** ran under automatic thermal protection on 16 GiB Omarchy Linux with `0` major faults across all 164 timed requests of the primary matrix (and `0` on the conditioned repeat; unconditioned `nano-archive` had 2), `0 B` swap, and wins across all 10/10 strict and speed-mode workloads.
 
 ### More flagship workloads
 
@@ -61,13 +61,13 @@ In [v0.9.3](lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md) `:strict`, q45_had + MXF
 
 #### Apple M4 Pro · MiniCPM5-15B on Metal
 
-**1,005.64 tok/s** on 4K prefill with plain Metal in `:strict` (`82.72` prose, `82.01` code). With opt-in resident Metal + DSpark, warm edits hit **231.83 tok/s** in `:strict` (`231.84` `:fast`, `231.94` `:turbo`; `136.80` `:strict` cold edit), and first-draft Metal stall overhead fell from **106.63 ms to 0.96 ms** (`>110×` faster; [Frontier 2 lab note](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md)).
+**1,005.64 tok/s** on 4K prefill with plain Metal in `:strict` (`82.72` prose, `82.01` code). With opt-in resident Metal + DSpark, warm edits hit **231.83 tok/s** in `:strict` (`231.84` `:fast`, `231.94` `:turbo`; `136.80` `:strict` cold edit), and first-draft Metal submit overhead fell from **106.63 ms to 0.96 ms** (`>110×` lower overhead excluding GPU execution; end-to-end first-draft wall time `117.33 ms → 13.88 ms`, `8.45×`; [Frontier 2 lab note](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md)).
 
 Default CPU/SME2 decode (with Metal prefill and adaptive drafter pause) reached **102.50** prose, **102.76** code, and **228.69 tok/s** warm edits in same-day `:strict` A/B (`90.7` / `88.8` / `196.8` pooled; [M4 Pro final lab note](lab-notes/V011-APPLE-M4-PRO-FINAL.md)).
 
 #### Apple M4 Pro · Batched Qwen4
 
-**106.45 tok/s** across eight requests (`B=8`) on Metal. Four requests (`B=4`) reached **104.27 tok/s** (`+6.99%`). Neither batch increased memory use (`0 B` growth).
+**106.45 tok/s** across eight requests (`B=8`) on Metal. Four requests (`B=4`) reached **104.27 tok/s** (`+6.99%`). Neither batch increased memory use (`0 B` growth; [v0.9.9 M4 Pro lab note](lab-notes/V099-APPLE-M4-PRO.md)).
 
 #### FLUX.2 Klein 4B · Snapdragon & Apple M4 Pro
 
@@ -206,7 +206,7 @@ Explore throughput on each platform, including workloads without a baseline.
       "metric": "decode",
       "unit": "tok/s",
       "title": "MiniCPM5 · Metal DSpark",
-      "context": "Opt-in resident Metal decoding (>110× faster first draft)",
+      "context": "Opt-in resident Metal (>110× lower first-draft overhead)",
       "evidence": {
         "label": "Metal lab notes",
         "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md"
@@ -253,7 +253,7 @@ Explore throughput on each platform, including workloads without a baseline.
       "series": [
         {
           "label": "MiniCPM5",
-          "value": 497.6,
+          "value": 498.8,
           "highlight": true
         },
         {
@@ -274,30 +274,30 @@ Explore throughput on each platform, including workloads without a baseline.
       "metric": "prefill",
       "unit": "tok/s",
       "title": "4K prefill · speed mode",
-      "context": "4-PD W4A8 MiniCPM5 & Qwen4 HMX",
+      "context": "4-PD W4A8 vs 2-PD W8 MiniCPM5 HMX",
       "evidence": {
         "label": "X Plus Frontier 1 lab notes",
         "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md"
       },
       "series": [
         {
-          "label": "MiniCPM5 · :turbo",
+          "label": "MiniCPM5 W4A8 · :turbo",
           "value": 914.87,
           "highlight": true
         },
         {
-          "label": "MiniCPM5 · :fast",
+          "label": "MiniCPM5 W4A8 · :fast",
           "value": 898.66,
           "highlight": false
         },
         {
-          "label": "Qwen4 DFlash2 · :turbo",
-          "value": 318.35,
+          "label": "MiniCPM5 W8 · :turbo",
+          "value": 528.04,
           "highlight": false
         },
         {
-          "label": "Qwen4 MTP-5 · :turbo",
-          "value": 245.32,
+          "label": "MiniCPM5 W8 · :strict",
+          "value": 497.6,
           "highlight": false
         }
       ]
@@ -532,7 +532,7 @@ Explore throughput on each platform, including workloads without a baseline.
 ## Methodology
 ### How we measured
 
-The comparison uses 3-pass physical runs of oxe v0.10.0 (`ea7b8f0e`). Each multiplier compares the shown rate with llama.cpp on the same chip, model and workload. X Plus uses archived baselines (`a4b2f3b` for MiniCPM5; archived runs for Qwen4 and Nanbeige). All other comparisons use llama.cpp v1.2.0. Rates and multipliers are rounded separately.
+The comparison draws from 3-pass physical lab-note receipts archived on `main` at `ea7b8f0e` (each linked lab note records its exact measured binary and base commit; post-hardening Snapdragon X Elite verification confirmed zero regressions). Each multiplier compares the shown rate with llama.cpp on the same chip, model and workload. X Plus uses archived baselines (`a4b2f3b` for MiniCPM5; archived runs for Qwen4 and Nanbeige). All other comparisons use llama.cpp v1.2.0. Rates and multipliers are rounded separately.
 
 **4K prefill** measures prompt processing. **Prose** and **Code** measure generation. **Cold edit** starts fresh. **Warm edit** reuses cached tokens.
 
