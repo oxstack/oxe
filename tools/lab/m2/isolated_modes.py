@@ -5,9 +5,12 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 import threading
 import urllib.request
@@ -17,33 +20,76 @@ def temperature():
     return max(int(p.read_text()) for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"))
 
 
+def swap_snapshot():
+    data = {}
+    for path, fields in (("/proc/meminfo", ("SwapTotal", "SwapFree", "MemAvailable")),
+                         ("/proc/vmstat", ("pswpin", "pswpout", "oom_kill"))):
+        for line in Path(path).read_text().splitlines():
+            key, value, *_ = line.split()
+            if key.rstrip(":") in fields:
+                data[key.rstrip(":")] = int(value)
+    if data["SwapTotal"] != 0:
+        raise RuntimeError("qualification requires no configured swap")
+    return data
+
+
+def warm_file(path):
+    # Stream into the reclaimable page cache, never pin weights in anonymous RAM.
+    with open(path, "rb") as file:
+        buf = bytearray(4 << 20)
+        while file.readinto(buf):
+            pass
+
+
 def run(args, arm, resident_arms=None):
+    launch = swap_snapshot()
     session = "wave7"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     url = f"http://127.0.0.1:{port}"
-    prefill = ",".join(map(str, [4, 5, 6, 7] + list(range(args.prefill_e))))
+    prefill_cpus = ",".join(map(str, [4, 5, 6, 7] + list(range(args.prefill_e))))
     cmd = [
         args.server, "--host", "127.0.0.1", "--port", str(port),
         "--alias", "lab", "--fast-alias", "lab:fast", "--turbo-alias", "lab:turbo",
         "--engine", "oxe", "--model", args.target, "--ctx-size", str(args.context),
-        "--ubatch-size", "64", "--no-idle-reprefill",
-        "--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", prefill,
+        "--no-idle-reprefill",
     ]
+    if not args.auto_pools:
+        cmd.extend(["--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", prefill_cpus])
+    if args.ubatch:
+        cmd.extend(["--ubatch-size", str(args.ubatch)])
+    auto_mini = (args.model == "mini" and args.long and not args.dspark
+                 and Path(args.target).parent == Path(args.draft).parent)
     if arm == "plain":
         cmd.extend(["--spec-type", "none"])
-    else:
+    # SAM-15 uses automatic companion selection under memory pressure.
+    # An explicit draft path or depth would suppress that policy.
+    elif not (args.sam or auto_mini):
         spec = "draft-dflash2" if args.model == "nano" else "draft-dspark"
         cmd.extend(["--draft-model", args.draft, "--spec-type", spec, "--spec-draft-n-max", "7"])
-    env = dict(os.environ, OXE_FORGE_DISPATCH="off", OXE_WEIGHTS="file", OXE_THERMAL_PACE="auto")
+    env = dict(os.environ, OXE_FORGE_DISPATCH="off", OXE_WEIGHTS="file", OXE_THERMAL_PACE="auto",
+               OXE_FORBID_FALLBACK="1", OXE_BATCH_MAX_SEQS="1")
     env.pop("OXE_FORGE_PROFILE", None)
     if args.shadow:
         env["OXE_SHADOW_STRICT"] = "on"
 
-    def request(case, prompt, *, cool=True):
+    def metrics():
+        with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
+            return {line.split()[0].decode()[4:-6]: int(line.split()[1]) for line in response
+                    if line.startswith((b"oxe_thermal_", b"oxe_prefill_"))
+                    and line.split()[0].endswith(b"_total")}
+
+    def check_fallbacks():
+        with urllib.request.urlopen(url + "/props", timeout=10) as response:
+            props = json.load(response)
+        if props["speculative"]["fallback"] or props["fitq_scalar_fallbacks"]:
+            raise RuntimeError("backend fallback reported")
+
+    def request(case, prompt, *, cool=True, completion=False):
+        long_prompt = case == "4K" or case.startswith("screen-")
         deadline = time.monotonic() + 180
-        while cool and temperature() > (64500 if case == "4K" else 68500):
+        while cool and temperature() > (args.launch_mc if long_prompt else args.decode_mc):
             if time.monotonic() > deadline:
                 raise TimeoutError("cooldown")
             time.sleep(0.1)
@@ -51,9 +97,14 @@ def run(args, arm, resident_arms=None):
         body = dict(messages=[dict(role="user", content=prompt)], model=alias,
                     cache_prompt=case == "warm", max_tokens=96, temperature=0.,
                     stream=False, chat_template_kwargs=dict(enable_thinking=False))
-        req = urllib.request.Request(url + "/v1/chat/completions", json.dumps(body).encode(),
+        endpoint = "/completion" if completion else "/v1/chat/completions"
+        if completion:
+            body = dict(prompt, model=alias)
+        req = urllib.request.Request(url + endpoint, json.dumps(body).encode(),
                                      {"Content-Type": "application/json", "X-Oxe-Session": session})
-        peak = temperature()
+        before = metrics()
+        start_vm = swap_snapshot()
+        peak = start_mc = temperature()
         done = threading.Event()
 
         # Record busy efficiency CPUs from per-thread execution time. Ignore
@@ -95,29 +146,61 @@ def run(args, arm, resident_arms=None):
             elapsed = time.monotonic() - start
             done.set()
             monitor.join()
+        faults = major_faults() - initial_faults
+        end_vm = swap_snapshot()
+        if any(end_vm[key] != launch[key] for key in ("pswpin", "pswpout", "oom_kill")):
+            raise RuntimeError("swap traffic or OOM during run")
         status = Path(f"/proc/{server.pid}/status").read_text().splitlines()
         memory = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in status
                   if line.startswith(("VmRSS:", "VmHWM:", "VmSwap:", "RssAnon:", "RssFile:"))}
         with urllib.request.urlopen(url + "/status", timeout=10) as response:
             shadow = json.load(response)["shadow_strict"]
-        with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
-            pauses = next(int(line.split()[1]) for line in response
-                          if line.startswith(b"oxe_thermal_pauses_total "))
-        choice = result["choices"][0]
-        answer = choice["message"]["content"]
+        after = metrics()
+        check_fallbacks()
+        delta = {k: v - before[k] for k, v in after.items()}
+        choice = result if completion else result["choices"][0]
+        answer = choice["content"] if completion else choice["message"]["content"]
+        if completion and len(result["tokens"]) != body["n_predict"]:
+            raise RuntimeError("unexpected completion length")
+        if memory.get("VmSwap") != 0 or result["timings"]["mode"] != (
+                "strict" if alias == "lab" else arm):
+            raise RuntimeError("swap or wrong alias")
+        if long_prompt:
+            timing = result["timings"]
+            if timing["cache_n"] or timing["prefill_team_width"] != 4 + args.prefill_e:
+                raise RuntimeError("unexpected prefill reuse or team")
+            if completion and timing["prompt_n"] != args.rows:
+                raise RuntimeError("unexpected prefill length")
+            if not completion and answer.strip().lower().rstrip(".") != "compass":
+                raise RuntimeError("wrong inventory result")
+        if shadow["fallbacks"]:
+            raise RuntimeError("shadow fallback")
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(thermal_pauses=pauses, major_faults=major_faults() - initial_faults,
-                      prefill_cpus=prefill, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
+        record = dict(conditioning=conditioning, server_ubatch=server_ubatch,
+                      file_warmup=not args.no_warm, server_warm_bytes=server_warm_bytes,
+                      thermal_pauses=after["thermal_pauses"], major_faults=faults,
+                      counters=delta, start_mC=start_mc, vm_start=start_vm, vm_end=end_vm,
+                      forbid_fallback=True, auto_pools=args.auto_pools,
+                      ev_depth=env.get("OXE_EV_DEPTH"), replay_k14=env.get("OXE_M2_REPLAY_K14"),
+                      ctx=args.context, ubatch=args.ubatch, pi_c=env.get("OXE_THERMAL_PI_TARGET_C"),
+                      drafter=("none" if arm == "plain" else "SAM-15" if sam else
+                               "DSpark-7" if args.model == "mini" else "DFlash2-7"),
+                      fixture="archive" if completion else "chat",
+                      prefill_cpus=prefill_cpus, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
                       model=args.model, arm=arm, case=case, answer=answer,
-                      finish=choice["finish_reason"], sha256=digest)
-        for key in ("prompt_ms", "predicted_ms", "prompt_n", "cache_n", "predicted_n", "prompt_per_second",
+                      finish=choice.get("finish_reason", choice.get("stop_type")), sha256=digest)
+        if completion:
+            record["tokens"] = result["tokens"]
+        for key in ("prefill_pause_ns", "prefill_chunks", "prefill_team_width",
+                    "wall_prefill_tps", "compute_prefill_tps", "prompt_ms", "predicted_ms", "prompt_n", "cache_n", "predicted_n", "prompt_per_second",
                     "predicted_per_second", "draft_n", "draft_n_accepted"):
             record[key] = result["timings"].get(key)
         print(json.dumps(record), flush=True)
         if args.shadow and not shadow["rows"]:
             raise RuntimeError("empty shadow probe")
 
-    server = subprocess.Popen(cmd, env=env)
+    log = tempfile.TemporaryFile()
+    server = subprocess.Popen(cmd, env=env, stderr=log)
     try:
         deadline = time.monotonic() + 180
         while server.poll() is None and time.monotonic() < deadline:
@@ -128,15 +211,70 @@ def run(args, arm, resident_arms=None):
                 time.sleep(0.3)
         else:
             raise RuntimeError("server unavailable")
+        # /props currently classifies depths above eight as inactive.
+        # Verify the actual driver and depth before collecting any samples.
+        startup = os.pread(log.fileno(), 1 << 20, 0).decode(errors="replace")
+        order = ", ".join(prefill_cpus.split(","))
+        if f"decode 4 threads [4, 5, 6, 7], prefill {4 + args.prefill_e} threads [{order}]" not in startup:
+            raise RuntimeError("unexpected CPU pools")
+        batch = re.search(r"ubatch (\d+)", startup)
+        server_ubatch = int(batch[1]) if batch else args.ubatch
+        if args.ubatch and server_ubatch != args.ubatch:
+            raise RuntimeError("microbatch override ignored")
+        warmed = re.search(r"warmed (\d+) bytes of mapped weights", startup)
+        server_warm_bytes = int(warmed[1]) if warmed else 0
+        sam = args.sam or (auto_mini and "SAM lossless speculation on" in startup)
+        if arm == "plain":
+            expected = "mtp depth=0 "
+        elif sam:
+            expected = "SAM lossless speculation on (sam=true, sam_max 15,"
+        else:
+            expected = "head_cache=" + ("dflash2:" if args.model == "nano" else "dspark:")
+            if "mtp depth=7 " not in startup:
+                raise RuntimeError("unexpected speculative depth")
+        if expected not in startup or "OXE_FORBID_FALLBACK=1" not in startup:
+            raise RuntimeError("unexpected draft driver or missing guard")
+        check_fallbacks()
+        if not args.no_warm:
+            # Warm only the repacked weight caches actually mapped by this
+            # process. The source GGUF can be larger than the remaining RAM.
+            caches = set()
+            for line in Path(f"/proc/{server.pid}/maps").read_text().splitlines():
+                fields = line.split(maxsplit=5)
+                if len(fields) == 6 and fields[5].endswith(".bin") and "-w1-" in fields[5]:
+                    caches.add(fields[5])
+            if not caches:
+                raise RuntimeError("no mapped weight cache")
+            if arm != "plain" and not sam:
+                warm_file(args.draft)
+            for cache in sorted(caches):
+                warm_file(cache)
+        conditioning = False
         if args.shadow:
             # An ordinary strict prime would leave a nonempty cache and skip the probe.
             request("shadow", "Return only the word Ready.")
             return
-        for index, arm in enumerate(resident_arms or [arm]):
+        arms = resident_arms or [arm]
+        if args.condition:
+            arms = [arms[0], *arms]
+        for index, arm in enumerate(arms):
+            conditioning = args.condition and index == 0
             # Independent workspace SAM history per arm on one resident engine.
-            if resident_arms:
+            if resident_arms or args.condition:
                 session = f"resident-{index}"
             request("prime", "Return only the word Ready.")
+            if args.archive:
+                fixtures = Path(__file__).resolve().parents[3] / "docs/lab-notes/V091-APPLE-M2-LINUX-FINAL.json"
+                inputs = json.loads(fixtures.read_text())["inputs"]
+                if not args.short:
+                    prefill = inputs["prefill"]
+                    prefill["prompt"] = prefill["prompt"][:args.rows]
+                    case = "4K" if args.rows == 4096 else f"screen-{args.rows}"
+                    request(case, prefill, completion=True)
+                if not args.long:
+                    for case in ("prose", "code", "cold", "warm"):
+                        request(case, inputs[case], completion=True)
+                continue
             if not (args.long or args.sweep or args.sustained):
                 request("prose", "Explain in one short sentence why ice is slippery.")
                 request("code", "Write a Rust function double that doubles an i32. Return only the function, no markdown.")
@@ -147,7 +285,7 @@ def run(args, arm, resident_arms=None):
                     request("summary", "Summarize in one sentence. The bridge closed on Monday for "
                             "maintenance. Buses used the north road for two days. The bridge "
                             "reopened on Wednesday and buses resumed their usual route.")
-        if not args.short:
+        if not args.short and not args.archive:
             # Keep complete inventory records and leave room for the chat template.
             items = ["cups", "bowls", "plates", "forks", "spoons", "bottles", "mugs"]
             records = [f"Box {i} contains {i * 17 % 89 + 1} {items[i % len(items)]} on shelf {i % 41}."
@@ -179,7 +317,13 @@ def run(args, arm, resident_arms=None):
     finally:
         if server.poll() is None:
             server.terminate()
-        server.wait()
+        status = server.wait()
+        log.seek(0)
+        while chunk := log.read(65536):
+            sys.stderr.buffer.write(chunk)
+        log.close()
+        if status not in (0, -15):
+            raise RuntimeError(f"server exited with status {status}")
 
 
 if __name__ == "__main__":
@@ -188,11 +332,28 @@ if __name__ == "__main__":
     parser.add_argument("target")
     parser.add_argument("draft")
     parser.add_argument("--server", default="target/release/oxe-server")
-    parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=0,
+    parser.add_argument("--ubatch", type=int, choices=(64, 128, 256, 512, 1024),
+                        help="omit to use the server default")
+    parser.add_argument("--auto-pools", action="store_true",
+                        help="exercise automatic server CPU selection and check peak width")
+    parser.add_argument("--launch-mc", type=int, default=55000)
+    parser.add_argument("--decode-mc", type=int, default=68500)
+    draft = parser.add_mutually_exclusive_group()
+    draft.add_argument("--sam", action="store_true",
+                       help="require memory-pressure SAM-15 with a discoverable companion")
+    draft.add_argument("--dspark", action="store_true",
+                       help="force DSpark-7 even for long MiniCPM5 prompts")
+    parser.add_argument("--condition", action="store_true",
+                        help="run and label a separate untimed workload before measurement")
+    parser.add_argument("--no-warm", action="store_true", help="skip file-cache warmup")
+    parser.add_argument("--archive", action="store_true", help="replay v0.9.9 completion bodies")
+    parser.add_argument("--rows", type=int, choices=(512, 1024, 2048, 4096), default=4096,
+                        help="truncate the archived prefill for screening")
+    parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=4,
                         help="add efficiency cores to the four performance cores during prefill")
     parser.add_argument("--resident", action="store_true",
-                        help="share a draft process across short arms with separate sessions")
-    parser.add_argument("--context", type=int, choices=(512, 4352), default=4352,
+                        help="share a draft process across arms with separate sessions")
+    parser.add_argument("--context", type=int, choices=(512, 4352, 16384), default=4352,
                         help="use a smaller KV allocation for short requests")
     parser.add_argument("--summary", action="store_true",
                         help="append a short summary to each set of decode requests")
@@ -208,6 +369,14 @@ if __name__ == "__main__":
     parser.add_argument("--arms", nargs="+", choices=["plain", "strict", "fast", "turbo"],
                         default=None)
     options = parser.parse_args()
+    if options.auto_pools and options.prefill_e != 4:
+        parser.error("--auto-pools expects all four efficiency cores")
+    if (options.sam or options.dspark) and options.model != "mini":
+        parser.error("--sam and --dspark require mini")
+    if options.archive and (options.shadow or options.summary or options.sustained or options.sweep):
+        parser.error("--archive requires standard, short or long requests")
+    if options.rows != 4096 and not (options.archive and options.long):
+        parser.error("--rows requires --archive --long")
     if options.context == 512 and not options.short:
         parser.error("the smaller context requires --short")
     if options.arms is None:
@@ -215,9 +384,11 @@ if __name__ == "__main__":
                         "plain strict fast turbo turbo fast strict").split()
     if options.shadow and any(arm in ("plain", "strict") for arm in options.arms):
         parser.error("--shadow requires relaxed arms")
+    if options.condition and not (options.short or options.archive):
+        parser.error("--condition requires --short or --archive")
     if options.resident:
-        if not options.short or "plain" in options.arms[1:]:
-            parser.error("--resident requires --short and allows plain only as the first arm")
+        if not (options.short or options.archive) or "plain" in options.arms[1:]:
+            parser.error("--resident requires --short or --archive and allows plain first only")
         if options.arms[0] == "plain":
             run(options, "plain")
         arms = [mode for mode in options.arms if mode != "plain"]

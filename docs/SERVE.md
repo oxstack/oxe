@@ -398,6 +398,52 @@ disconnect closes the upstream request. An unknown model is a 404 OpenAI-style e
 queue is a 503 with `Retry-After: 1`. The child is unloaded after `idle_unload_seconds`
 (default 600) without a request.
 
+### Apple M2 on Linux
+
+On the base Apple M2 (`apple,t8112`), automatic CPU placement uses the four
+performance cores for decode. With all eight CPUs available and dynamic
+prefill enabled, it orders the prompt team as `4,5,6,7,0,1,2,3`. Small
+segments still run on the decode pool. The PI controller can step down to
+six and then four workers. Automatic reactive pacing remains enabled.
+
+MiniCPM5 and Nanbeige use a 1,024-token CPU microbatch with this topology
+when the context is at most 16,384 positions and the launch budget has at
+least 8 GiB available. `--ubatch-size` overrides this choice. MiniCPM5
+processes one such microbatch at a time under default grouping to reduce
+expert scratch. File-backed weights are warmed only if the target fits the
+remaining budget after the context charge and 2 GiB reserve. This is
+reclaimable file cache and does not guarantee continued residency.
+
+For short greedy MiniCPM5 DSpark requests, turbo uses the request-local
+depth controller unless the prompt is fully cached. On full prompt hits
+fast can use the 14-expert replay router. Both choices are limited to fewer
+than 256 positions on this chip. See [the environment reference](ENVIRONMENT.md)
+for overrides. Strict verification and the memory-pressure SAM policy stay
+in effect.
+
+### Measuring prefill and thermal pacing
+
+For CPU prompt chunks, `timings.wall_prefill_tps` is the same whole-prompt
+rate as `prompt_per_second`. It counts fresh tokens over `prompt_ms`, including
+thermal waits. Use it for performance comparisons. The diagnostic
+`compute_prefill_tps` subtracts only the measured prompt waits in
+`prefill_pause_ns`. It still includes other prompt work and time with a
+smaller team. Neither rate measures HTTP latency. A full cache hit can
+skip all prompt chunks and omit these fields.
+
+`prefill_chunks` counts completed prompt submissions, including a separately
+evaluated final token. `prefill_team_width` is the widest selected CPU team in
+the request. The corresponding `/metrics` counter `oxe_prefill_team_width_total`
+sums worker counts across chunks. Divide its change by the change in
+`oxe_prefill_chunks_total` for the average scheduled width on a CPU run.
+`oxe_prefill_tokens_total` and `oxe_prefill_compute_ns_total` count fresh tokens
+and pause-adjusted time on completed requests.
+
+`oxe_thermal_pause_count_total` (also exposed as `oxe_thermal_pauses_total`)
+and `oxe_thermal_pause_ns_total` include both prefill and decode across
+workers. `oxe_thermal_team_step_count_total` counts PI team changes in either
+direction. Use request timings to isolate prompt pauses.
+
 ### Strict greedy exactness receipts
 
 On `/v1/chat/completions`, `/v1/completions` and `/completion`, set

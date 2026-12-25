@@ -1797,6 +1797,22 @@ impl WeightStore {
         Ok(store)
     }
 
+    /// Touch the verified cache after sizing the engine and its draft. Skip
+    /// anonymous/locked stores and partial sweeps under memory pressure.
+    pub fn warm_file_cache(&self, budget: usize) -> Result<Option<FaultInReport>, String> {
+        if self.info.backing != "file" || self.arena.len() > budget {
+            return Ok(None);
+        }
+        let file = open_ro_nofollow(Path::new(&self.info.cache_path))?;
+        fault_in_file_mapping(
+            &self.arena,
+            &file,
+            FaultIn::new(2, FAULT_IN_MAX_CHUNK),
+            None,
+        )
+        .map(Some)
+    }
+
     /// Exact CPU-owned DMA bytes. Imported DSP views must NOT add these again.
     pub fn shared_expert_bytes(&self) -> usize {
         self.shared_experts.iter().map(|(_, m)| m.len()).sum()

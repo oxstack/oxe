@@ -2859,7 +2859,20 @@ impl<'a> Engine<'a> {
         let turbo_skip = self.turbo_skip_moe_cfg().is_some();
         let aligned = ubatch % 256 == 0 && (pos0 % 256 == 0 || pf_group_unaligned() || turbo_skip);
         let group = if aligned && self.attn_tiled && self.trace.is_none() {
-            pf_group_for(tokens.len())
+            // With 16 active experts the second 1,024-row microbatch
+            // displaces mapped weights on a 16 GiB M2. Keep the same
+            // cancellation grid and respect fixed groups and tuned thresholds.
+            if ubatch == 1024
+                && nth == 8
+                && self.plan.desc.arch == "minicpm5_moe"
+                && sched::is_linux_m2()
+                && pf_group() == 0
+                && pf_group_thresholds() == (PF_GROUP_T1_DEFAULT, 0)
+            {
+                1
+            } else {
+                pf_group_for(tokens.len())
+            }
         } else {
             1
         };
@@ -4272,6 +4285,19 @@ impl<'a> Engine<'a> {
             8
         } else {
             CU
+        };
+        // Limit the last outstanding unit on a mixed-speed M2 team.
+        // Keep four complete 8-row groups and the same per-row dot order.
+        let cu = if pf.nth > 4
+            && n >= 128
+            && w.rows <= 4096
+            && tile
+            && self.plan.desc.arch == "nanbeige"
+            && sched::is_linux_m2()
+        {
+            32
+        } else {
+            cu
         };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let cu = if w.is_f32()
@@ -6739,6 +6765,15 @@ impl<'a> Engine<'a> {
         let ng = kvh_count * nbg;
         let ctr = step_ctr(pf, ts);
         let mine = tid < pf.attn_nth.load(Relaxed);
+        // Q8 PV produces one contiguous vector per query. Preserve this layout
+        // through the ordered partial sums to avoid transposing every chunk
+        // and then gathering the same columns again for ungated output.
+        let contiguous_pv = pf.nth > 4
+            && self.kv.v8()
+            && self.kv8_fused
+            && !d.has_attn_gate
+            && d.arch == "nanbeige"
+            && sched::is_linux_m2();
         let mut nf = [0i32; 64];
         // moe-prefill switches (same bits either way): scratch column stride, V^T . p blocking.
         // The stride is the scratch capacity (n_ctx, or PFA_MIN_KV under fa2: tiled units then
@@ -6889,9 +6924,15 @@ impl<'a> Engine<'a> {
                             pacc,
                             &mut ts.kv8s,
                         );
-                        for c in 0..ncol {
-                            for dd in 0..hd {
-                                aot[dd * ncol + c] += ts.kv8s.pacc[c * hd + dd];
+                        if contiguous_pv {
+                            for (sum, part) in aot.iter_mut().zip(&ts.kv8s.pacc[..hd * ncol]) {
+                                *sum += part;
+                            }
+                        } else {
+                            for c in 0..ncol {
+                                for dd in 0..hd {
+                                    aot[dd * ncol + c] += ts.kv8s.pacc[c * hd + dd];
+                                }
                             }
                         }
                         q0 = q1;
@@ -6954,6 +6995,8 @@ impl<'a> Engine<'a> {
                         for dd in 0..hd {
                             o[dd] = ts.aot[dd * ncol + col] * ts.gsig[dd];
                         }
+                    } else if contiguous_pv {
+                        o.copy_from_slice(&ts.aot[col * hd..(col + 1) * hd]);
                     } else {
                         for dd in 0..hd {
                             o[dd] = ts.aot[dd * ncol + col];
@@ -17259,6 +17302,49 @@ mod tests {
         let cpus: Vec<usize> = (0..nth).map(|i| avail - 1 - (i % avail)).collect();
         let pool = Pool::new(&cpus, Duration::from_micros(50)).unwrap();
         (plan, ws, pool)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple M2 with all eight CPUs available"]
+    fn m2_mixed_team_q8_prefill_matches_four_workers_bitwise() {
+        assert!(sched::is_linux_m2());
+        assert_eq!(sched::online_allowed_cpus(), (0..8).collect::<Vec<_>>());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nanbeige.gguf");
+        write_nanbeige_gqa6_1l(&path);
+        let run = |nth| {
+            let (plan, ws, pool) = load_prefill_test_parts(&path, nth);
+            let eng = Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 1024,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+            )
+            .unwrap();
+            let mut bits = Vec::new();
+            // Cross multiple 256-position PV chunks and end on a partial tile.
+            for n in [256, 257, 31] {
+                let tokens: Vec<_> = (0..n).map(|i| (i * 19 + 1) % 64).collect();
+                eng.prefill(&pool, &tokens, 256).unwrap();
+                assert!(eng.logits().iter().all(|v| v.is_finite()));
+                bits.extend(eng.logits().iter().map(|v| v.to_bits()));
+            }
+            assert_eq!(bits.len(), 3 * 64);
+            bits
+        };
+        let reference = run(4);
+        assert_eq!(run(6), reference);
+        assert_eq!(run(8), reference);
     }
 
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]

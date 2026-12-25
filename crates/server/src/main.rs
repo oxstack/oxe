@@ -14,7 +14,7 @@ const USAGE: &str = "usage: oxe-server --model PATH [--alias NAME] [--image-stri
   [--fitq-preverified (immutable FITQ2 folders with externally verified payloads only)] [--streamed-experts [--hot-experts-bytes N]]
   [--ctx-size N] [--kv-grow (Linux oxe GGUF 4096-pos chunks; Nano 8192-pos chunks)] [--ctx-checkpoints N (12)] [--chat-template-kwargs JSON] [--reasoning-format none|auto|deepseek]
   [--reasoning on|off] [--slots] [--idle-reprefill [on|off] | --no-idle-reprefill (SX-2, on by default)] [--engine oxe|stub|flash|qwen4|fitq2|nemochonk|image (default oxe: HF/MLX checkpoint directory or GGUF (Llama/Mistral/Mixtral/Qwen2/3/3.5/Gemma2/3/Phi3/MiniCPM5/Nanbeige) and, with feature flash, Qwen4-35B-A3B; stub: tokenizer + template only, no weights, explicit only)] [--stub-reply TEXT] [--stub-prefill-us N (stub only, test aid: wall time per prefilled token, default 0)] [--stub-decode-us N (stub only, test aid: wall time per decoded token, default 0)] [--echo on|off (CACHE-PERFECT ECHO, default on)] [--echo-max-tokens 4194304] [--echo-ttl-secs 604800] [--oxe-cpus 0-7]
-  [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 with NPU)]
+  [--oxe-prefill-cpus LIST (default: --oxe-cpus)] [--ubatch-size N (oxe prefill defaults to 256 on CPU, 1024 on eligible Apple M2 Linux, 1024 on NPU)]
   [--oxe-w4a8-moe off|auto|on] [--oxe-w8a8 off|auto|on|2pass|3pass|nofwht]
   [--oxe-npu-attn auto|hybrid|only|off] [--oxe-placement auto|quiet|all]
   [--oxe-npu-prefill auto|device|emu|none|off --oxe-npu-go-file PATH (auto probes CDSP + skel; falls back to CPU cleanly on init/CMA error unless OXE_NPU_STRICT=1; off by default)]
@@ -1975,9 +1975,13 @@ fn main() {
                 }
                 None => default_pcpus,
             };
+            if !ubatch_set {
+                ubatch =
+                    server::defaults::oxe_cpu_ubatch(model_arch, &cpus, pcpus.as_deref(), n_ctx);
+            }
             if let Some(ref pc) = pcpus {
                 eprintln!(
-                    "oxe-server: CPU pools: decode {} threads {:?}, prefill {} threads {:?}",
+                    "oxe-server: CPU pools: decode {} threads {:?}, prefill {} threads {:?}, ubatch {ubatch}",
                     cpus.len(),
                     cpus,
                     pc.len(),

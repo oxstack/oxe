@@ -350,6 +350,10 @@ pub trait Engine: Send + 'static {
     fn commit_constrained(&mut self, _tree: &crate::json_ff::DecisionTree) -> Result<()> {
         Err(EngineError("unsupported constrained tree".into()))
     }
+    /// CPU workers selected for this segment, or zero if unavailable.
+    fn prefill_team_width(&self, _tokens: usize, _step: u8) -> usize {
+        0
+    }
     fn thermal_teams(&self) -> bool {
         false
     }

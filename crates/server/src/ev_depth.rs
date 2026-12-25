@@ -89,17 +89,19 @@ impl Controller {
         tuned: bool,
         allow_relaxed: bool,
     ) -> Option<Box<Self>> {
+        let short_dspark = allow_relaxed && engine.relaxed_ev_depth();
         (!tuned
-            && (!params.fast_mode.is_fast() || (allow_relaxed && engine.relaxed_ev_depth()))
+            && (!params.fast_mode.is_fast() || short_dspark)
             && params.sampling.temperature <= 0.
             && params.spec_depth.is_none()
             && (2..=MAX).contains(&engine.spec_max_depth())
-            && std::env::var("OXE_EV_DEPTH").as_deref() == Ok("1")
+            && std::env::var_os("OXE_EV_DEPTH")
+                .map_or(short_dspark && params.fast_mode.is_turbo(), |v| v == "1")
             && engine.neural_copy_rounds().is_some())
         .then(|| {
             Box::new(Self {
                 relaxed: params.fast_mode.is_fast(),
-                short_dspark: allow_relaxed && engine.relaxed_ev_depth(),
+                short_dspark,
                 ..Self::default()
             })
         })
