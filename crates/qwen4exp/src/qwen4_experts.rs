@@ -4089,9 +4089,10 @@ impl Qwen4Experts {
         debug_assert_eq!(aoff, arena_bytes);
 
         let io = Arc::new(IoQueue::new());
-        // Reserve I/O cores only after the actual expert quota is known.
+        // Reserve a second I/O core only on low-residency hosts (quota < 160/256);
+        // 32 GiB hosts keep the seventh quiet compute core and dedicate CPU 0 to I/O.
         let compute = match streamed_width {
-            Some(n) if quota < EXPERTS => &compute[..n.min(compute.len())],
+            Some(n) if quota < 160 => &compute[..n.min(compute.len())],
             _ => compute,
         };
         let io_tuning = match std::env::var("OXF_IO") {
@@ -5495,9 +5496,13 @@ impl Qwen4Experts {
         Self::streaming_cap(self.quota_per_layer, self.avg_expert_bytes())
     }
 
+    /// Scale speculative verification width with Zipfian cold-tail miss pressure.
+    /// High-residency 32 GiB hosts (e.g. quota >= 170/256) keep full Burst-24
+    /// width while 16 GiB SSD-streaming hosts stay bounded by cold read bytes.
     fn streaming_cap(quota: usize, bytes: usize) -> usize {
-        let cold = bytes * TOP_K * (EXPERTS - quota) / EXPERTS;
-        (1 + (32 << 20) / cold.max(1)).min(MAX_DECODE_TOKENS)
+        let miss = (EXPERTS - quota) as u64;
+        let cold = (bytes as u64) * (TOP_K as u64) * miss * miss / ((EXPERTS * EXPERTS) as u64);
+        (1 + ((48u64 << 20) / cold.max(1)) as usize).min(MAX_DECODE_TOKENS)
     }
 
     #[inline]
@@ -7067,15 +7072,27 @@ impl Qwen4Experts {
         assigned
     }
 
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    fn sync_moe_banks_enabled() -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() != Ok("0"))
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
     /// Cached rpcmem on Linux Oryon. The caller owns a mapped, 64-byte
     /// aligned range until the device submission or worker barrier.
     #[cfg(feature = "npu-prefill")]
     unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() != Ok("0"))
-            {
+            if Self::sync_moe_banks_enabled() {
                 debug_assert_eq!(ptr.addr() % 64, 0);
                 for offset in (0..bytes).step_by(64) {
                     std::arch::asm!("dc civac, {}", in(reg) ptr.add(offset), options(nostack));
@@ -7085,6 +7102,37 @@ impl Qwen4Experts {
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = (ptr, bytes);
+    }
+
+    /// Invalidate only the active row-pairs of one 32-row HMX output tile in
+    /// parallel across worker threads right before `unpack_expert_y_tile`.
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn sync_expert_y_tile(src_y: *const u16, np: usize, rt: usize) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if !Self::sync_moe_banks_enabled() {
+                return;
+            }
+            const NKT: usize = N_EMBD / 32;
+            let m_base = rt * 32;
+            let p_count = np.saturating_sub(m_base).min(32).div_ceil(2);
+            if p_count == 0 {
+                return;
+            }
+            let tile_rt = src_y.add(rt * NKT * 1024);
+            debug_assert_eq!(tile_rt.addr() % 64, 0);
+            for kt in 0..NKT {
+                let kt_ptr = tile_rt.add(kt * 1024);
+                for p in 0..p_count {
+                    let line = kt_ptr.add(p * 64).cast::<u8>();
+                    std::arch::asm!("dc civac, {}", in(reg) line, options(nostack));
+                    std::arch::asm!("dc civac, {}", in(reg) line.add(64), options(nostack));
+                }
+            }
+            std::arch::asm!("dsb sy", options(nostack));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = (src_y, np, rt);
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -7301,10 +7349,6 @@ impl Qwen4Experts {
             let npu = &*self.npu.unwrap();
             match npu.wait_moe_ffn() {
                 Ok(_) => {
-                    // Wave tiles are consecutive, including after a paired split.
-                    if let Some(&base) = w.y_offs.first() {
-                        Self::sync_moe_bank(st.y.ptr.add(base), w.tiles.len() * N_EMBD * 32 * 2);
-                    }
                     npu.record_moe_experts(w.locals.len() as u64);
                     let staged = if w.is_w4a8 {
                         w.w4a8_packs.len() + w.w4a8_copies.len()
@@ -7337,14 +7381,11 @@ impl Qwen4Experts {
                 }
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
-                if !Self::unpack_expert_y_tile(
-                    st.y.ptr.add(w.y_offs[wi]).cast(),
-                    &sh.b_pairs[start + local],
-                    rt,
-                    c.dst.cast(),
-                    c.dst_nb1,
-                    c.dst_nb2,
-                ) {
+                let pairs = &sh.b_pairs[start + local];
+                let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                Self::sync_expert_y_tile(y_ptr, pairs.len(), rt);
+                if !Self::unpack_expert_y_tile(y_ptr, pairs, rt, c.dst.cast(), c.dst_nb1, c.dst_nb2)
+                {
                     (&*self.npu.unwrap())
                         .moe_unpack_failures
                         .fetch_add(1, Relaxed);

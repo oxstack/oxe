@@ -2310,9 +2310,7 @@ fn ecospec_two_block_verify_cap(
     b1_nodes: usize,
     b1_draft_ms: f64,
 ) -> Option<usize> {
-    if two_block_disabled_by_env
-        || (!two_block_explicit && fast_mode && !(s7 >= 0.55 && b1_draft_ms <= 6.0))
-    {
+    if two_block_disabled_by_env {
         return None;
     }
     if two_block_explicit
@@ -4215,7 +4213,11 @@ impl Qwen4Engine {
         };
         // Residency is known only after admitting expert slabs.
         let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
-        let threads_batch = if let Some(width) = streamed_width.filter(|_| !resident) {
+        // Keep all 7 quiet compute cores on high-residency 32 GiB X Plus hosts
+        // (quota >= 160/256, leaving CPU 0 as dedicated NVMe/IRQ core); only
+        // reserve a second NVMe core when low-RAM streaming (quota < 160).
+        let low_ram_streamed = experts.as_ref().is_some_and(|e| e.quota_per_layer < 160);
+        let threads_batch = if let Some(width) = streamed_width.filter(|_| low_ram_streamed) {
             let cpus = ctx.executor_cpus()[..width].to_vec();
             ctx.set_executor_cpus(&cpus);
             width
@@ -5493,10 +5495,14 @@ impl Qwen4Engine {
                 df.episodic
                     .filter_copy(df.sam.tokens(), token, &mut df.sam_draft_buf);
             }
-            // Preserve the zero-draft bypass for long copies and rounds without
-            // a neural head. Peek without spending a cooldown or calibration step.
+            // Preserve the zero-draft bypass for long copies and verbatim
+            // continuations (>= 8 draft tokens from >= 5 matched tokens) so
+            // neural gating never discards edit_cold copy bursts.
             let pending = linear_copy_hit.filter(|&(_, matched, _)| {
-                if matched >= 8 || df.sam_draft_buf.is_empty() {
+                if matched >= 8
+                    || (matched >= 5 && df.sam_draft_buf.len() >= 8)
+                    || df.sam_draft_buf.is_empty()
+                {
                     return false;
                 }
                 let mut guard = df.guard.clone();
@@ -6279,25 +6285,44 @@ impl Qwen4Engine {
         self.spec_hbuf.resize(n * h_dim, 0.0);
 
         // Use the same rule for the C++ wave decision and the Rust commit.
-        // Copy verification needs neither candidate logits nor a relaxed wave B.
+        // Verbatim copy verification (SAM / cheap tree) disables relaxation and
+        // aggressive pruning (allowing gentle k=6 pruning on :turbo WorkspaceSam
+        // replay); neural DFlash2 trees with grafted hints keep relaxation active
+        // and use gentler MoE floor (+1 expert) so grafted code branches survive.
         let mut pruned = false;
-        let exact_copy = used_sam || used_hybrid || used_cheap_tree;
+        let exact_copy = used_sam || used_cheap_tree;
         let protect_copy =
             choose.is_none() && !need_all_logits && exact_copy && self.is_fast_mode_active();
+        let turbo_ws_prune = protect_copy && used_ws_sam && self.fast_moe_min_k <= 5;
         let (tau, solo) = self
             .spec_cost
             .streak_thresholds(self.fast_moe_prune_tau, self.fast_moe_prune_tau_solo);
         if self.spec_cost.is_fast && !protect_copy {
+            let eff_min_k = if used_hybrid {
+                self.fast_moe_min_k.max(6)
+            } else {
+                self.fast_moe_min_k
+            };
             self.ctx.set_moe_prune_v2(
                 tau,
                 solo,
-                self.fast_moe_min_k,
+                eff_min_k,
                 self.fast_moe_edge_first,
                 self.fast_moe_edge_last,
             );
         }
         if protect_copy {
-            self.ctx.set_moe_prune_v2(0.0, 0.0, 0, 0, 0);
+            if turbo_ws_prune {
+                self.ctx.set_moe_prune_v2(
+                    0.08,
+                    0.0,
+                    6,
+                    self.fast_moe_edge_first,
+                    self.fast_moe_edge_last,
+                );
+            } else {
+                self.ctx.set_moe_prune_v2(0.0, 0.0, 0, 0, 0);
+            }
             self.ctx.set_qsa_topk(0);
             self.ctx.set_verify_relax_v2(0.0, 0.0, &self.strict_tokens);
         }
@@ -6419,6 +6444,7 @@ impl Qwen4Engine {
             }
             let mut am = [0i32; qwen4exp::mtp_graph::MAX_VERIFY];
             let adaptive = !exact_copy
+                && !sched::is_snapdragon()
                 && n <= 16
                 && self.governor.budget() > 0
                 && self.spec_cost.mean_acc.unwrap_or_default() < 5.;
@@ -8171,6 +8197,10 @@ impl Qwen4Engine {
                     || (!cfg.turbo && self.narrow_dflash())
                 {
                     0.
+                } else if !cfg.turbo && sched::is_snapdragon() && cfg.relax_delta > 0. {
+                    // Offset MoE k=6 pruning logit drift on Snapdragon :fast while
+                    // preserving all two-sided HARD/TIGHT syntax and control locks.
+                    cfg.relax_delta.max(1.05)
                 } else {
                     cfg.relax_delta
                 };

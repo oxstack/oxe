@@ -165,9 +165,16 @@ OXE_FUNC_END(\name)
 kernel oxe_oxq3p_sdot,0
 kernel oxe_oxq3p_smmla,1
 
-// Four activations x eight rows. v0..7 hold the current 64-column
-// dots, v8..15 the scaled integers and v16..23 the ordered FP sums.
-// Visit four rows at a time so the sign and low planes fit in v24..27.
+// Wider leaves keep all pair dots live until the 64-column scale boundary.
+// Stack scratch holds the scaled integer sums and FP32 block sums separately.
+.macro wide_dot lo,hi,a,b,c,d
+    ldr d28,[\lo],8
+    ld1 {v28.d}[1],[\hi],8
+    smmla v\a\().4s,v24.16b,v28.16b
+    smmla v\b\().4s,v25.16b,v28.16b
+    smmla v\c\().4s,v26.16b,v28.16b
+    smmla v\d\().4s,v27.16b,v28.16b
+.endm
 .macro unpack dst,sign,low,shift
 .if \shift == 6
     cmtst v\dst\().16b,v\sign\().16b,v31.16b
@@ -182,132 +189,175 @@ kernel oxe_oxq3p_smmla,1
     sli v\dst\().16b,v30.16b,2
 .endif
 .endm
-.macro wide_stripe bit,a,b,c,d
+.macro wide_stripe bit,n
     movi v31.16b,#(1 << \bit)
-    unpack 28,24,26,(2*(\bit%4))
-    unpack 29,25,27,(2*(\bit%4))
-    ldr d30,[x5],8
-    ld1 {v30.d}[1],[x6],8
-    smmla v\a\().4s,v28.16b,v30.16b
-    smmla v\b\().4s,v29.16b,v30.16b
-    ldr d30,[x7],8
-    ld1 {v30.d}[1],[x8],8
-    smmla v\c\().4s,v28.16b,v30.16b
-    smmla v\d\().4s,v29.16b,v30.16b
+    unpack 24,16,20,(2*(\bit%4))
+    unpack 25,17,21,(2*(\bit%4))
+    unpack 26,18,22,(2*(\bit%4))
+    unpack 27,19,23,(2*(\bit%4))
+    wide_dot x5,x6,0,1,2,3
+    wide_dot x7,x8,4,5,6,7
+.if \n == 8
+    wide_dot x9,x10,8,9,10,11
+    wide_dot x11,x12,12,13,14,15
+.endif
 .endm
-.macro wide_half off,a,b,c,d
-    ldnp q24,q25,[x0,\off]
-    ldnp q26,q27,[x0,64+\off]
-    wide_stripe 0,\a,\b,\c,\d
-    wide_stripe 1,\a,\b,\c,\d
-    wide_stripe 2,\a,\b,\c,\d
-    wide_stripe 3,\a,\b,\c,\d
-    ldnp q26,q27,[x0,128+\off]
-    wide_stripe 4,\a,\b,\c,\d
-    wide_stripe 5,\a,\b,\c,\d
-    wide_stripe 6,\a,\b,\c,\d
-    wide_stripe 7,\a,\b,\c,\d
+
+.macro fold a,b,c,d,off
+    ldp q24,q25,[sp,\off]
+    ldp q26,q27,[sp,\off+32]
+    uzp1 v20.4s,v\a\().4s,v\b\().4s
+    uzp1 v21.4s,v\c\().4s,v\d\().4s
+    uzp2 v22.4s,v\a\().4s,v\b\().4s
+    uzp2 v23.4s,v\c\().4s,v\d\().4s
+    mla v24.4s,v20.4s,v18.4s
+    mla v25.4s,v21.4s,v19.4s
+    mla v26.4s,v22.4s,v18.4s
+    mla v27.4s,v23.4s,v19.4s
+    stp q24,q25,[sp,\off]
+    stp q26,q27,[sp,\off+32]
 .endm
-.macro fold a,b,c,d
-    uzp1 v24.4s,v\a\().4s,v\b\().4s
-    uzp2 v25.4s,v\a\().4s,v\b\().4s
-    mla v\c\().4s,v24.4s,v26.4s
-    mla v\d\().4s,v25.4s,v26.4s
-.endm
-.macro finish_lane ptr,a,b,c,d
+.macro finish_lane ptr,i
     sub x15,\ptr,260
     ldr s24,[x15]
-    scvtf v\a\().4s,v\a\().4s
-    scvtf v\b\().4s,v\b\().4s
-    fmul v4.4s,v26.4s,v24.s[0]
-    fmul v5.4s,v27.4s,v24.s[0]
-    fmla v\c\().4s,v\a\().4s,v4.4s
-    fmla v\d\().4s,v\b\().4s,v5.4s
+    ldp q0,q1,[sp,32*\i]
+    ldp q2,q3,[sp,256+32*\i]
+    scvtf v0.4s,v0.4s
+    scvtf v1.4s,v1.4s
+    fmul v4.4s,v18.4s,v24.s[0]
+    fmul v5.4s,v19.4s,v24.s[0]
+    fmla v2.4s,v0.4s,v4.4s
+    fmla v3.4s,v1.4s,v5.4s
+    stp q2,q3,[sp,256+32*\i]
     add \ptr,\ptr,32
 .endm
 .macro wide name,n
 .p2align 6
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
-    stp d8,d9,[sp,-64]!
-    stp d10,d11,[sp,16]
-    stp d12,d13,[sp,32]
-    stp d14,d15,[sp,48]
+    sub sp,sp,576
+    add x15,sp,512
+    stp d8,d9,[x15]
+    stp d10,d11,[x15,16]
+    stp d12,d13,[x15,32]
+    stp d14,d15,[x15,48]
     mov x13,0
 1:
-    mov x9,x0
-    mov x10,0
-4:
-    mov x0,x9
-    add x11,x1,x10
-    ldp x5,x6,[x11]
-    ldp x7,x8,[x11,16]
+    ldp x5,x6,[x1]
+    ldp x7,x8,[x1,16]
+.if \n == 8
+    ldp x9,x10,[x1,32]
+    ldp x11,x12,[x1,48]
+.endif
     mov x14,x4
-    .irp acc,v16.4s,v17.4s,v18.4s,v19.4s,v20.4s,v21.4s,v22.4s,v23.4s
-    movi \acc,0
+    movi v31.4s,0
+    .irp i,0,1,2,3
+    stp q31,q31,[sp,256+32*\i]
     .endr
+.if \n == 8
+    .irp i,4,5,6,7
+    stp q31,q31,[sp,256+32*\i]
+    .endr
+.endif
 2:
     mov x16,x0
     add x17,x0,16
     add x0,x0,48
     mov w15,4
+    movi v31.4s,0
     .irp p,x5,x6,x7,x8
     add \p,\p,4
     .endr
-    .irp acc,v8.4s,v9.4s,v10.4s,v11.4s,v12.4s,v13.4s,v14.4s,v15.4s
-    movi \acc,0
+    .irp i,0,1,2,3
+    stp q31,q31,[sp,32*\i]
     .endr
+.if \n == 8
+    .irp p,x9,x10,x11,x12
+    add \p,\p,4
+    .endr
+    .irp i,4,5,6,7
+    stp q31,q31,[sp,32*\i]
+    .endr
+.endif
 3:
-    prfm pldl1strm,[x0,1632]
-    .irp acc,v0.4s,v1.4s,v2.4s,v3.4s,v4.4s,v5.4s,v6.4s,v7.4s
-    movi \acc,0
-    .endr
-    wide_half 0,0,1,4,5
-    .irp p,x5,x6,x7,x8
-    sub \p,\p,64
-    .endr
-    wide_half 32,2,3,6,7
-    ldr d27,[x17],8
-    sshll v27.8h,v27.8b,0
-    sshll v26.4s,v27.4h,0
-    fold 0,1,8,10
-    fold 4,5,12,14
-    sshll2 v26.4s,v27.8h,0
-    fold 2,3,9,11
-    fold 6,7,13,15
+    prfm pldl1strm,[x0,768]
+    ldnp q16,q17,[x0]
+    ldnp q18,q19,[x0,32]
+    movi v0.4s,0
+    movi v1.4s,0
+    movi v2.4s,0
+    movi v3.4s,0
+    movi v4.4s,0
+    movi v5.4s,0
+    movi v6.4s,0
+    movi v7.4s,0
+.if \n == 8
+    movi v8.4s,0
+    movi v9.4s,0
+    movi v10.4s,0
+    movi v11.4s,0
+    movi v12.4s,0
+    movi v13.4s,0
+    movi v14.4s,0
+    movi v15.4s,0
+.endif
+    ldnp q20,q21,[x0,64]
+    ldnp q22,q23,[x0,96]
+    wide_stripe 0,\n
+    wide_stripe 1,\n
+    wide_stripe 2,\n
+    wide_stripe 3,\n
+    ldnp q20,q21,[x0,128]
+    ldnp q22,q23,[x0,160]
+    wide_stripe 4,\n
+    wide_stripe 5,\n
+    wide_stripe 6,\n
+    wide_stripe 7,\n
+    ldr d16,[x17],8
+    sshll v16.8h,v16.8b,0
+    sshll v18.4s,v16.4h,0
+    sshll2 v19.4s,v16.8h,0
+    fold 0,1,2,3,0
+    fold 4,5,6,7,64
+.if \n == 8
+    fold 8,9,10,11,128
+    fold 12,13,14,15,192
+.endif
     add x0,x0,192
     subs w15,w15,1
     bne 3b
-    ldr q24,[x16]
-    fcvtl v26.4s,v24.4h
-    fcvtl2 v27.4s,v24.8h
-    finish_lane x5,8,9,16,17
-    finish_lane x6,10,11,18,19
-    finish_lane x7,12,13,20,21
-    finish_lane x8,14,15,22,23
+    ldr q16,[x16]
+    fcvtl v18.4s,v16.4h
+    fcvtl2 v19.4s,v16.8h
+    finish_lane x5,0
+    finish_lane x6,1
+    finish_lane x7,2
+    finish_lane x8,3
+.if \n == 8
+    finish_lane x9,4
+    finish_lane x10,5
+    finish_lane x11,6
+    finish_lane x12,7
+.endif
     subs x14,x14,1
     bne 2b
-    add x11,x2,x10
-    ldp x5,x6,[x11]
-    ldp x7,x8,[x11,16]
-    .irp p,x5,x6,x7,x8
-    add \p,\p,x13
+    .irp i,0,1,2,3,4,5,6,7
+    .if \i < \n
+    ldr x5,[x2,8*\i]
+    ldp q0,q1,[sp,256+32*\i]
+    add x5,x5,x13
+    stp q0,q1,[x5]
+    .endif
     .endr
-    stp q16,q17,[x5]
-    stp q18,q19,[x6]
-    stp q20,q21,[x7]
-    stp q22,q23,[x8]
-.if \n == 8
-    eor x10,x10,32
-    cbnz x10,4b
-.endif
     add x13,x13,32
     subs x3,x3,1
     bne 1b
-    ldp d10,d11,[sp,16]
-    ldp d12,d13,[sp,32]
-    ldp d14,d15,[sp,48]
-    ldp d8,d9,[sp],64
+    add x15,sp,512
+    ldp d8,d9,[x15]
+    ldp d10,d11,[x15,16]
+    ldp d12,d13,[x15,32]
+    ldp d14,d15,[x15,48]
+    add sp,sp,576
     ret
 OXE_FUNC_END(\name)
 .endm

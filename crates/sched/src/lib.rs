@@ -72,10 +72,13 @@ const PARKED: u32 = 2;
 // periodic events to reach the futex timeout check without any publisher.
 const ACTIVE_SPINS: u32 = 32;
 // Bound active polling on heterogeneous Apple cores before address waits.
+// On Linux Oryon, short decode phases (e.g. attention/FFN) have 50-200 us
+// inter-thread skew; spinning ~250 us before monitored waits avoids premature
+// futex sleeps across hundreds of barriers per token.
 const SHORT_PHASE_SPINS: u32 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     2048
 } else {
-    16_384
+    262_144
 };
 
 #[inline]
@@ -312,6 +315,18 @@ pub struct Ctx<'a> {
     short_phases: bool,
 }
 
+#[inline]
+fn short_phase_spins() -> u32 {
+    static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("OXE_SPIN_CAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&v| v <= 1_000_000)
+            .unwrap_or(SHORT_PHASE_SPINS)
+    })
+}
+
 impl Ctx<'_> {
     #[inline]
     pub fn barrier(&mut self) {
@@ -333,14 +348,7 @@ impl Ctx<'_> {
     /// before monitored waits on Linux AArch64. Delayed participants still park.
     #[inline]
     pub fn short_phase_barrier(&mut self) {
-        static CAP: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        let spins = *CAP.get_or_init(|| {
-            std::env::var("OXE_SPIN_CAP")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .filter(|&v| v <= 1_000_000)
-                .unwrap_or(SHORT_PHASE_SPINS)
-        });
+        let spins = short_phase_spins();
         self.barrier
             .wait_with_spins(self.sense, spins, spins, false, self.cluster);
     }
@@ -818,7 +826,13 @@ fn run_job(sh: &Shared, tid: usize, sense: &mut u32) {
     };
     // SAFETY: the job pointer is valid until the join barrier completes (see Pool::run).
     unsafe { (*job)(&mut ctx) };
-    sh.barrier.wait(ctx.sense); // join
+    if ctx.short_phases {
+        let spins = short_phase_spins();
+        sh.barrier
+            .wait_with_spins(ctx.sense, spins, spins, false, None);
+    } else {
+        sh.barrier.wait(ctx.sense); // join
+    }
     std::mem::forget(guard); // normal return: disarm
 }
 

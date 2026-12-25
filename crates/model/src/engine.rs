@@ -8599,7 +8599,9 @@ impl<'a> Engine<'a> {
             let slot = usize::from(pool.nthreads() != self.plan.nthreads);
             let p = self.moe_placement[slot]
                 .get_or_init(|| cluster::Placement::probe(pool.pinned_cpus()));
-            p.matches(pool.pinned_cpus()).then_some(p)
+            // Static cluster partitioning helps 3+ cluster topologies, whereas
+            // 2-cluster 7-core hosts run faster with flat dynamic stealing.
+            (p.matches(pool.pinned_cpus()) && p.n_l2_clusters > 2).then_some(p)
         } else {
             None
         };
@@ -8709,12 +8711,10 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")] copy_pf: Option<&prefill::Pf>,
     ) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
-        if self.plan.desc.arch == "minicpm5_moe"
-            && (1..=16).contains(&run.toks.len())
-            && !run.mtp
-            && !self.streams_experts()
-        {
-            // The phase and in-phase barriers share the same wait policy.
+        if (1..=64).contains(&run.toks.len()) && !run.mtp && !self.streams_experts() {
+            // The phase and in-phase barriers share the same wait policy across
+            // both dense looped models (e.g. Nanbeige) and MoE decode/verify
+            // (including 32-row edit replay), avoiding 32-spin futex parking.
             ctx.use_short_phase_barriers();
         }
         let tid = ctx.tid;
@@ -14624,7 +14624,9 @@ impl<'a> Engine<'a> {
             }
             ad[i] = ts.moe_hq.as_ptr();
         }
-        if native {
+        // Dedicated k=512 down_np only beats wide4/wide6 at Q4_K nu == 16 on
+        // Oryon; nu = 3..15 and Q6_K widths are 10-44% faster via mv_lanes.
+        if native && wd.qtype() == QType::Q4K && nu == 16 {
             // SAFETY: packed down shape checked above, two Q8_K blocks per user.
             assert!(unsafe {
                 kernels_sys::minicpm5::down(wd.qtype(), wd.rows_ptr(e, 0), &ad[..nu], &od[..nu])
@@ -14855,7 +14857,7 @@ impl<'a> Engine<'a> {
             && n == 1
             && ((!self.cpm5_expert && placement.is_none())
                 || (self.cpm5_expert
-                    && self.split_wave2.unwrap_or(matches!(nt, 7 | 9..=12))
+                    && self.split_wave2.unwrap_or(matches!(nt, 9..=12))
                     && !self.planar_active
                     && self.expert_arena.is_none()
                     && self.ws.sidecar.is_none()))
