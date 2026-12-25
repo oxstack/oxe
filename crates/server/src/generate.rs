@@ -5011,6 +5011,7 @@ impl<E: Engine> Worker<E> {
             audit: audit.then(Default::default),
             auto_horizon: !prefill_only
                 && (fast || audit)
+                && (!crate::cpu_pools::x1_elite() || !p.fast_mode.is_fast())
                 && max_d >= 7
                 && self
                     .engine
@@ -5046,13 +5047,22 @@ impl<E: Engine> Worker<E> {
             spec0,
             // Keep one block of clean KV while a prompt echo is still
             // too short for SAM. A later mode change cannot repair that KV.
+            // On Snapdragon X Elite, only arm the probe on exact-cached `:fast`
+            // replays (`n_cached == n`) so cold prompts, warm follow-up edits,
+            // and `:turbo` requests do not lock into strict mode before a copy.
             copy_until: if fast
                 && p.fast_mode.is_fast()
                 && n >= 256
                 && max_d > 0
-                && (self.engine.probe_prompt_copy()
-                    || (n_cached == n && self.engine.neural_copy_rounds().is_some()))
-            {
+                && if crate::cpu_pools::x1_elite() {
+                    !p.fast_mode.is_turbo()
+                        && n_cached == n
+                        && (self.engine.probe_prompt_copy()
+                            || self.engine.neural_copy_rounds().is_some())
+                } else {
+                    self.engine.probe_prompt_copy()
+                        || (n_cached == n && self.engine.neural_copy_rounds().is_some())
+                } {
                 COPY_PROBE
             } else {
                 0
@@ -6083,10 +6093,17 @@ impl<E: Engine> Worker<E> {
                             // Keep the same verifier through gaps in a copy (renames,
                             // indentation, etc.). Switching back to a pruned target at
                             // every gap can invalidate the rest of a warm replay.
-                            let verified_copy = copy_before.is_some()
+                            // On Snapdragon X Elite `:turbo`, `verify_copy` / `protect_copy`
+                            // already protects each verbatim copy step without locking
+                            // subsequent non-copy steps into strict mode for 64-256 tokens.
+                            let turbo_lock_bypass =
+                                crate::cpu_pools::x1_elite() && controls.is_turbo();
+                            let verified_copy = !turbo_lock_bypass
+                                && copy_before.is_some()
                                 && result.as_ref().is_some_and(|(extra, _)| extra.len() >= 4)
                                 && copy_before != self.engine.neural_copy_rounds();
-                            let opening_echo = run.copy_until == COPY_PROBE
+                            let opening_echo = !turbo_lock_bypass
+                                && run.copy_until == COPY_PROBE
                                 && run.n_decoded >= COPY_PROBE
                                 && echoes_prompt(&self.cache.tokens, &run.tokens);
                             if verified_copy || opening_echo {

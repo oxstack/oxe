@@ -1018,7 +1018,11 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
                 let ok_bounce = cq.res == f.len as i32;
                 if ok_bounce {
                     // SAFETY: `f.buf` is the completed bounce slot and `dst` is the reserved PENDING slot.
-                    unsafe { std::ptr::copy_nonoverlapping(f.buf, dst, f.len as usize) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(f.buf, dst, f.len as usize);
+                        #[cfg(feature = "npu-prefill")]
+                        crate::qwen4_experts::Qwen4Experts::clean_moe_bank(dst, f.len as usize);
+                    }
                 }
                 if let Some(ref mut bp) = bounce_pool {
                     bp.free.push(bslot);
@@ -1101,7 +1105,11 @@ fn io_loop(q: &IoQueue, wi: usize, cfg: &IoConfig, t: &IoTuning) {
                         }
                         if ok && done == need {
                             // SAFETY: `f.buf` is the caller-reserved PENDING slot of `need` bytes.
-                            unsafe { std::ptr::copy_nonoverlapping(b.ptr, f.buf, need) };
+                            unsafe {
+                                std::ptr::copy_nonoverlapping(b.ptr, f.buf, need);
+                                #[cfg(feature = "npu-prefill")]
+                                crate::qwen4_experts::Qwen4Experts::clean_moe_bank(f.buf, need);
+                            }
                             bounced_ok = true;
                         }
                     }

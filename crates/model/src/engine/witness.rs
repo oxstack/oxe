@@ -1,7 +1,7 @@
 //! One-sided rejection proofs over at most four packed groups per parent.
 use super::*;
 
-use kernels_sys::witness::reachable;
+use kernels_sys::witness::reachable_relaxed;
 
 pub(super) fn beats_draft((score, row): (f32, u32), token: u32, draft: f32) -> bool {
     score > f32::NEG_INFINITY
@@ -10,10 +10,14 @@ pub(super) fn beats_draft((score, row): (f32, u32), token: u32, draft: f32) -> b
 
 impl Engine<'_> {
     pub(super) fn witness_enabled(&self, run: &Run, active: usize) -> bool {
+        // Both exact-argmax and relaxed-acceptance fast/turbo modes use sound one-sided
+        // rejection proofs: tree `witness_mask` kills a child only when `(best - v) > relax_delta`,
+        // and `LinearDrop` kills trailing lanes only when `(best - draft) > relax_delta`.
+        let fast_ok = self.head_rows.is_empty() && !self.fast_loop1_cascade;
         if !self.reject_witness
             || active < 2
             || run.survivals.is_none()
-            || self.is_fast_mode()
+            || (self.is_fast_mode() && !fast_ok)
             || self.argmax_scopes.load(Relaxed) == 0
             || self.trace.is_some()
             || run.mtp
@@ -69,9 +73,15 @@ impl Engine<'_> {
     pub(super) fn witness_mask(&self, run: &Run, tss: &mut [ThreadState], xin_ready: bool) -> u32 {
         let w = self.w(self.plan.output);
         let mut last = None;
-        reachable(
+        let relax_delta = if run.relaxed_head {
+            self.relax_delta
+        } else {
+            0.0
+        };
+        reachable_relaxed(
             &run.toks[..tss.len()],
             run.tree.as_ref().map(|s| s.parents.as_slice()),
+            relax_delta,
             |p, base| {
                 let ts = &mut tss[p];
                 if last != Some(p) {
@@ -86,6 +96,7 @@ impl Engine<'_> {
                 let mut out = [0.; 8];
                 let act = ts.acts.get(w.qtype(), &ts.xn);
                 self.mv(w, 0, base..base + 8, out.as_mut_ptr(), ts.xn.as_ptr(), act);
+                self.plan.desc.cap_logits(&mut out);
                 out
             },
         )

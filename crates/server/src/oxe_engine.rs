@@ -1857,6 +1857,20 @@ impl OxeEngine {
             && self.eng.plan.desc.n_expert_used == 16
     }
 
+    fn elite_dspark_target(&self) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        {
+            self.npu_prefill_identity.is_some()
+                && self.fixed_dspark_target()
+                && self.pool.nthreads() == 8
+                && crate::cpu_pools::x1_elite()
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        {
+            false
+        }
+    }
+
     /// Observe committed prompt or generated tokens into the active tenant-scoped `WorkspaceSam`.
     /// No-op when `self.sam_scope` is `None` (ephemeral requests or `OXE_WORKSPACE_SAM=0`).
     #[inline]
@@ -1905,10 +1919,12 @@ impl OxeEngine {
         if max_verify < 5 {
             return false;
         }
+        let elite_dspark = self.elite_dspark_target();
         let prefer_wide = self.fixed_dspark_target()
             && (!self.eng.is_fast_mode()
                 || self.eng.relax_delta() == 0.
-                || self.eng.pruned_copy_active());
+                || self.eng.pruned_copy_active()
+                || elite_dspark);
         if let Some(d) = &mut self.dspark {
             if !d.sam_enabled || d.model.kv_len() != p {
                 return false;
@@ -1992,10 +2008,14 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = if self.fast_replay
+            let relaxed_copy =
+                greedy && crate::cpu_pools::x1_elite() && self.eng.relaxed_copy_verify_active();
+            let (g, active) = if relaxed_copy {
+                self.eng.verify_copy_relaxed(vteam, &vt[..n], &surv[..n])
+            } else if self.fast_replay
                 && greedy
                 && prefer_wide
-                && copy_src == model::dflash::LinearCopySource::WorkspaceSam
+                && (copy_src == model::dflash::LinearCopySource::WorkspaceSam || elite_dspark)
             {
                 self.eng.verify_fast_replay(vteam, &vt[..n], &surv[..n])
             } else {
@@ -2004,7 +2024,24 @@ impl OxeEngine {
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
-            let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
+            let a = if relaxed_copy {
+                let mut acc = 0usize;
+                while acc + 1 < active {
+                    let (_, pred_val) = self.eng.gather_argmax_val(acc);
+                    if self
+                        .eng
+                        .accepts_child(acc, acc + 1, vt[acc + 1], g[acc], pred_val)
+                        .is_some()
+                    {
+                        acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                acc
+            } else {
+                model::dflash::exact_copy_prefix(&vt[..n], &g[..active])
+            };
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -3827,6 +3864,7 @@ impl Engine for OxeEngine {
     fn probe_prompt_copy(&self) -> bool {
         self.eng.plan.desc.n_expert_used >= 16
             && self.dspark.as_ref().is_some_and(|d| d.sam_enabled)
+            && !self.elite_dspark_target()
     }
     fn set_auto_horizon(&mut self, enabled: bool) {
         if let Some(d) = &mut self.dspark {
@@ -3899,9 +3937,14 @@ impl Engine for OxeEngine {
         } else {
             0
         };
-        let mode = if copy { FastMode::Strict } else { request };
+        let mode = if copy && !self.elite_dspark_target() {
+            FastMode::Strict
+        } else {
+            request
+        };
         self.packed_replay = self.prefer_workspace && mode.is_turbo();
-        self.fast_replay &= mode.is_fast() && !mode.is_turbo();
+        self.fast_replay =
+            (self.fast_replay || self.elite_dspark_target()) && mode.is_fast() && !mode.is_turbo();
         self.set_decode_mode(mode);
         if let Some(a) = &mut self.advisory {
             a.calibrate(mode.is_turbo());
@@ -6229,6 +6272,7 @@ impl OxeEngine {
             FastMode::NearLossless(cfg) => {
                 let caller_moe_min_k = cfg.moe_min_k;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
+                let elite_dspark = self.elite_dspark_target();
                 let fixed = !cfg.turbo
                     && self.fixed_dspark_target()
                     && !(sched::is_snapdragon() && !crate::cpu_pools::x1_elite());
@@ -6244,17 +6288,6 @@ impl OxeEngine {
                         cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.08);
                         cfg.relax_delta = cfg.relax_delta.min(0.85);
                     }
-                }
-                // Preserve the router tail on eight-worker device DSpark.
-                // Aggressive pruning loses edit proposals and can exceed
-                // the per-row shadow KL budget even with matching winners.
-                #[cfg(feature = "npu-prefill")]
-                if self.npu_prefill_identity.is_some()
-                    && self.fixed_dspark_target()
-                    && self.pool.nthreads() == 8
-                    && crate::cpu_pools::x1_elite()
-                {
-                    cfg.moe_min_k = cfg.moe_min_k.max(if cfg.turbo { 13 } else { 16 });
                 }
                 if fixed {
                     // A relaxed edge before the first SAM match would make a
@@ -6287,16 +6320,61 @@ impl OxeEngine {
                     v2.moe_k_mid = cfg.moe_min_k;
                     v2.moe_k_floor = cfg.moe_min_k;
                 }
+                // On 8-worker X Elite device DSpark:
+                // - Keep `moe_tau_solo = 0.0` (100% per-token deterministic routing) and
+                //   keep the full 24,576 static hot-vocab core (`fast_vocab_cap = 0`), while
+                //   using sound one-sided relaxed tree `witness_mask` + `LinearDrop` on the
+                //   130K LM head and `verify_copy_relaxed` + two-sided `accepts_child` across
+                //   `WorkspaceSam`/`LiveSam` copy bursts.
+                // - `:fast` preserves all 16 experts (`0.000000` KL and `0` fallbacks on
+                //   shadow-strict) while Gap12-adaptive relaxed acceptance (`relax_delta = 0.55`,
+                //   `gap_lock = 2.5`) plus `prefer_wide` burst-31 copies (`verify_copy_relaxed`)
+                //   accelerate both neural verify and cold/warm edits beyond `:strict`.
+                // - `:turbo` uses a fixed 11-expert middle-layer budget (`moe_k_mid ==
+                //   moe_k_floor == 11`, `edge = 2/2`, `turbo_decode = true`, `pruned_copy()`)
+                //   with exact greedy argmax (`relax_delta = 0.0`) so full strict `witness_mask`
+                //   tree pruning stays active and `edit_warm` matches `edit_cold` 100% verbatim
+                //   while cutting 31.25% of middle-layer MoE traffic across neural verify and
+                //   `WorkspaceSam` burst-31 copies.
+                let mut elite_vocab_cap = None;
+                if elite_dspark && !cfg.turbo {
+                    v2.moe_min_k = 16;
+                    v2.moe_k_mid = 16;
+                    v2.moe_k_floor = 16;
+                    v2.moe_prune_tau = 0.0;
+                    v2.moe_tau_solo = 0.0;
+                    v2.moe_edge_first = 0;
+                    v2.moe_edge_last = 0;
+                    v2.relax_delta = 0.55;
+                    v2.gap_lock = 2.5;
+                    v2.relaxed_copy_verify = true;
+                    elite_vocab_cap = Some(0);
+                } else if elite_dspark && cfg.turbo {
+                    let floor = caller_moe_min_k.max(11);
+                    v2.moe_min_k = floor;
+                    v2.moe_k_mid = floor;
+                    v2.moe_k_floor = floor;
+                    v2.moe_prune_tau = 0.0;
+                    v2.moe_tau_solo = 0.0;
+                    v2.moe_edge_first = 2;
+                    v2.moe_edge_last = 2;
+                    v2.relax_delta = 0.0;
+                    v2.gap_lock = 0.0;
+                    v2.pruned_copy_exact = true;
+                    elite_vocab_cap = Some(0);
+                }
                 // Opt-in OXE_MINI_METAL_PRUNE=on uses L2-rescaled K=10 (:fast) /
                 // K=8 (:turbo) for default configs, while honoring fixed DSpark
                 // exact-replay mode and any explicit caller moe_min_k floor.
                 v2.mini_metal_k = resolve_mini_metal_k(v2.mini_metal_k, caller_moe_min_k, fixed);
-                v2.moe_edge_first = cfg.moe_edge_first;
-                v2.moe_edge_last = cfg.moe_edge_last;
+                if !elite_dspark {
+                    v2.moe_edge_first = cfg.moe_edge_first;
+                    v2.moe_edge_last = cfg.moe_edge_last;
+                }
                 v2.npu_verify = cfg.npu_verify;
-                v2.fast_loop1_cascade = cfg.loop1_cascade;
+                v2.fast_loop1_cascade = cfg.loop1_cascade && self.eng.plan.desc.num_loops >= 2;
                 v2.fast_max_mid_chunks = cfg.fattn_mid_chunks;
-                v2.fast_vocab_cap = cfg.fast_vocab_cap;
+                v2.fast_vocab_cap = elite_vocab_cap.unwrap_or(cfg.fast_vocab_cap);
                 if fixed {
                     // A SAM match can arrive inside this round. Keep its
                     // attention and weight source exact as well as its router.
