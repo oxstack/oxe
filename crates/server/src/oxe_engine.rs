@@ -5975,7 +5975,7 @@ impl OxeEngine {
                     && self.pool.nthreads() == 8
                     && crate::cpu_pools::x1_elite()
                 {
-                    cfg.moe_min_k = cfg.moe_min_k.max(if cfg.turbo { 13 } else { 15 });
+                    cfg.moe_min_k = cfg.moe_min_k.max(if cfg.turbo { 13 } else { 16 });
                 }
                 if fixed {
                     // A relaxed edge before the first SAM match would make a

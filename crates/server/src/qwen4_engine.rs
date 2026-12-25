@@ -96,9 +96,6 @@ const QWEN4_N_EXPERTS_USED: usize = 8;
 /// Feeds exact Sequoia / OPT-Tree 2D Tree-DP (`select_optimal_subtree_2d`) for DFlash2 and
 /// arbitrates PromptLookup vs `blk.40` MTP trees on measured hardware timings.
 struct Qwen4SpecCost {
-    // Batch-aware pruning makes approximate logits depend on the MTP tree.
-    // Keep wall-clock noise out of native device proposal decisions.
-    fixed_timing: bool,
     inner: model::dflash::SpecCostModel,
     metal_hits: MetalDraftHits,
     chain_obs: [u32; qwen4exp::mtp_graph::MAX_VERIFY + 1],
@@ -168,7 +165,6 @@ impl std::ops::DerefMut for ModeSpecCost {
 impl Qwen4SpecCost {
     fn new() -> Self {
         Self {
-            fixed_timing: false,
             inner: model::dflash::SpecCostModel::for_model(QWEN4_N_EXPERTS, QWEN4_N_EXPERTS_USED),
             metal_hits: MetalDraftHits::default(),
             chain_obs: [0; qwen4exp::mtp_graph::MAX_VERIFY + 1],
@@ -181,10 +177,7 @@ impl Qwen4SpecCost {
 
     fn reset(&mut self) {
         let eb = self.inner.expert_bytes();
-        *self = Self {
-            fixed_timing: self.fixed_timing,
-            ..Self::new()
-        };
+        *self = Self::new();
         self.inner.set_expert_bytes(eb);
     }
 
@@ -289,9 +282,6 @@ impl Qwen4SpecCost {
     }
 
     fn observe_verify_tree(&mut self, width: usize, n_siblings: usize, wall_ms: f64) {
-        if self.fixed_timing {
-            return;
-        }
         if width == 0
             || width > qwen4exp::mtp_graph::MAX_VERIFY
             || !wall_ms.is_finite()
@@ -352,9 +342,6 @@ impl Qwen4SpecCost {
     }
 
     fn observe_draft(&mut self, wall_ms: f64) {
-        if self.fixed_timing {
-            return;
-        }
         if !wall_ms.is_finite() || wall_ms <= 0.0 {
             return;
         }
@@ -4784,9 +4771,7 @@ impl Qwen4Engine {
         }
         m.synced = true;
         let ms = start.elapsed().as_secs_f32() * 1000. / ids.len() as f32;
-        if !self.spec_cost.fixed_timing {
-            self.spec_cost.catchup_per_token = Some(self.spec_cost.catchup_ms() * 0.8 + ms * 0.2);
-        }
+        self.spec_cost.catchup_per_token = Some(self.spec_cost.catchup_ms() * 0.8 + ms * 0.2);
         Ok(())
     }
 
@@ -8101,10 +8086,6 @@ impl Qwen4Engine {
                 self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
             }
             FastMode::NearLossless(cfg) => {
-                self.spec_cost.fast.fixed_timing = self.dflash2.is_none()
-                    && self.npu_active()
-                    && self.threads == 8
-                    && crate::cpu_pools::x1_elite();
                 let min_k = if cfg.moe_min_k > 0 {
                     cfg.moe_min_k
                 } else if cfg.turbo {
@@ -8122,10 +8103,18 @@ impl Qwen4Engine {
                 } else {
                     cfg.fast_vocab_cap
                 };
-                let tau_solo = if self
-                    ._experts
-                    .as_ref()
-                    .is_some_and(|e| e.is_fully_resident())
+                // The singleton pass depends on siblings in the verify tree.
+                // MTP widths vary with timing and copy history. Keep per-token
+                // pruning, so changing the tree cannot change this router mask.
+                let native_elite = self.dflash2.is_none()
+                    && self.npu_active()
+                    && self.threads == 8
+                    && crate::cpu_pools::x1_elite();
+                let tau_solo = if native_elite
+                    || self
+                        ._experts
+                        .as_ref()
+                        .is_some_and(|e| e.is_fully_resident())
                 {
                     0.
                 } else {
@@ -10166,17 +10155,6 @@ mod tests {
         assert_eq!(metal_mtp_plan(1, 3, 4, false, &p), (1, false));
         assert_eq!(metal_mtp_plan(1, 1, 5, false, &p), (1, false));
         assert_eq!(metal_mtp_plan(1, 3, 8, true, &p), (1, false));
-    }
-
-    #[test]
-    fn native_fixed_timing_survives_reset() {
-        let mut cost = Qwen4SpecCost::new();
-        cost.fixed_timing = true;
-        cost.reset();
-        let prior = (cost.mtp_draft_ms(), cost.predict_verify_ms(2));
-        cost.observe_draft(500.);
-        cost.observe_verify(2, 900.);
-        assert_eq!(prior, (cost.mtp_draft_ms(), cost.predict_verify_ms(2)));
     }
 
     #[test]
