@@ -3709,7 +3709,7 @@ impl Qwen4Experts {
         let stq = crate::stq::Sidecar::new(weights, model_path)?;
         let os_floor_for = |available: u64| {
             if sched::calibrated_x_plus() && available >= (14u64 << 30) {
-                1024u64 << 20
+                1536u64 << 20
             } else if available >= (16u64 << 30) {
                 2304u64 << 20
             } else {

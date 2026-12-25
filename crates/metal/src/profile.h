@@ -73,14 +73,27 @@ struct MiniProfile {
     }
     bool begin(id<MTLCommandBuffer> cmd,id<MTLComputeCommandEncoder> __strong &enc,Stage stage) {
         if (!samples || !wall) return true;
-        if (count>=capacity) return false;
+        if (count>=capacity) {
+            if (enc) {
+                [enc endEncoding];
+                enc=nil;
+            }
+            return false;
+        }
         if (count) {
             [enc endEncoding];
+            enc=nil;
             [cmd encodeSignalEvent:fence value:count];
             [cmd encodeWaitForEvent:fence value:count];
         } else {
             fence=[cmd.device newEvent];
-            if (!fence) return false;
+            if (!fence) {
+                if (enc) {
+                    [enc endEncoding];
+                    enc=nil;
+                }
+                return false;
+            }
         }
         auto desc=[MTLComputePassDescriptor computePassDescriptor];
         auto attachment=desc.sampleBufferAttachments[0];

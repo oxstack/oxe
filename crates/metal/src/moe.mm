@@ -147,6 +147,7 @@ struct MiniProgram {
         if (names.count > StageTimer::capacity) return;
         MiniArchive cache;
         if (narrow) cache.open(device,source,panelWidth,gpuChain);
+        const bool openedExisting = cache.archive != nil && !cache.writing;
         NSMutableArray *result = [NSMutableArray array];
         for (unsigned i = 0; i < names.count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
@@ -160,10 +161,21 @@ struct MiniProgram {
                     cache.writing=false;
                 }
                 desc.binaryArchives=@[cache.archive];
+                error=nil;
                 op=[device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
                                                      reflection:nil error:&error];
+                if (!op) {
+                    NSLog(@"Metal: archive pipeline load failed for %@ (%@); falling back to live compile",
+                          names[i], error.localizedDescription);
+                    if (openedExisting && cache.url)
+                        [NSFileManager.defaultManager removeItemAtURL:cache.url error:nil];
+                    cache.archive=nil;
+                    cache.writing=false;
+                    error=nil;
+                    op=[device newComputePipelineStateWithFunction:fn error:&error];
+                }
             } else op=[device newComputePipelineStateWithFunction:fn error:&error];
-            if (op.threadExecutionWidth != 32 || op.maxTotalThreadsPerThreadgroup < 128)
+            if (!op || op.threadExecutionWidth != 32 || op.maxTotalThreadsPerThreadgroup < 128)
                 return;
 #ifdef MINI_SHARED_GQA
             if (i==10 && op.maxTotalThreadsPerThreadgroup<512) return;
@@ -590,6 +602,13 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             if (!stage(MiniProfile::Other)) return false;
             if (!enc) enc=[cmd computeCommandEncoder];
             if (!enc) return false;
+            auto abortEnc=[&]() {
+                if (enc) {
+                    [enc endEncoding];
+                    enc=nil;
+                }
+                return false;
+            };
             StageTimer timer;
             if (session || streaming) timer.enabled=false;
             id<MTLSharedEvent> ready = nil;
@@ -609,7 +628,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     gateWeights=alloc(2048*4096);
                     gateReady=[device newSharedEvent];
                     gateDone=[device newSharedEvent];
-                    if(!gateReady || !gateDone || !gateWeights) return false;
+                    if(!gateReady || !gateDone || !gateWeights) return abortEnc();
                 }
             }
             const unsigned parallelLayers=(gateWeights && gateReady && gateDone) ? 26 : 0;
@@ -807,6 +826,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                             [enc setBufferOffset:w[4] atIndex:0];
                             send(2048*4096/4/128,1,128);
                             [enc endEncoding];
+                            enc=nil;
                             [cmd encodeSignalEvent:gateReady value:l+1];
                             enc=[cmd computeCommandEncoder];
                             if (!enc) return false;
@@ -852,11 +872,11 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                                     n=span.rows;
                                 }
                                 if (@available(macOS 13.0,*)) {
-                                    if (!bank.gpuAddress) return false;
+                                    if (!bank.gpuAddress) return abortEnc();
                                     [enc useResource:bank usage:MTLResourceUsageRead|MTLResourceUsageWrite];
                                     for(unsigned t=0;t<n;++t)
                                         batch[start+t]={bank.gpuAddress,path,path.base+path.first+t};
-                                } else return false;
+                                } else return abortEnc();
                                 limit=std::max(limit,path.base+path.first+n);
                                 start+=n;
                             }
@@ -938,6 +958,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                         auto waitGate=[&]() -> bool {
                             if (l<parallelLayers) {
                                 [enc endEncoding];
+                                enc=nil;
                                 [cmd encodeWaitForEvent:gateDone value:l+1];
                                 enc=[cmd computeCommandEncoder];
                                 if (!enc) return false;
@@ -1023,6 +1044,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
                     }
                     if (!streaming && ready && l == 25) {
                         [enc endEncoding];
+                        enc=nil;
                         [cmd encodeSignalEvent:ready value:1];
                         enc = [cmd computeCommandEncoder];
                         if (!enc) return false;
@@ -1467,7 +1489,13 @@ extern "C" bool oxe_mini_top_probe(const char *source, const float *input, uint3
         auto x=[p.device newBufferWithBytes:input length:16384*4 options:MTLResourceStorageModeShared];
         auto y=[p.device newBufferWithLength:64*8 options:MTLResourceStorageModeShared];
         auto stripes=[p.device newBufferWithLength:32*64*8 options:MTLResourceStorageModePrivate];
-        if (!x || !y || !stripes || !enc) return false;
+        if (!x || !y || !stripes || !enc) {
+            if (enc) {
+                [enc endEncoding];
+                enc=nil;
+            }
+            return false;
+        }
         [enc setComputePipelineState:p.ops[p.gemvBase+MiniProgram::DraftStripes]];
         [enc setBuffer:x offset:0 atIndex:0];
         [enc setBuffer:stripes offset:0 atIndex:1];

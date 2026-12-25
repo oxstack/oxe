@@ -21,7 +21,11 @@ use client::{Event, Snapshot};
 use gpui::{AppContext, Context, Entity, Image, ImageFormat, ScrollHandle, Window};
 use gpui_component::input::{InputEvent, InputState};
 use serde_json::{Value as Json, json};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    Arc, Condvar, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 use theme::{Appearance, Palette, Settings};
 #[path = "../../../../../crates/oxe-cli/src/preferences.rs"]
 mod preferences;
@@ -182,6 +186,142 @@ impl Drop for QuitGuard {
     }
 }
 
+fn endpoints_match(a: &str, b: &str) -> bool {
+    a == b || control::address(a).is_some_and(|addr| Some(addr) == control::address(b))
+}
+
+#[derive(Clone)]
+struct PendingShutdown {
+    endpoint: Option<String>,
+    waiter: ShutdownWaiter,
+}
+
+impl PendingShutdown {
+    fn matches(&self, endpoint: &str) -> bool {
+        self.endpoint
+            .as_deref()
+            .is_some_and(|e| endpoints_match(e, endpoint))
+    }
+}
+
+fn pending_shutdowns_for(
+    shutdowns: &mut Vec<PendingShutdown>,
+    endpoint: &str,
+) -> Vec<ShutdownWaiter> {
+    shutdowns.retain(|p| !p.waiter.is_done());
+    shutdowns
+        .iter()
+        .filter(|p| p.matches(endpoint))
+        .map(|p| p.waiter.clone())
+        .collect()
+}
+
+#[derive(Default)]
+struct HandoffState {
+    quitting: bool,
+    returned: Option<Engine>,
+}
+
+#[derive(Clone, Default)]
+struct QuitCoordinator {
+    quitting: Arc<AtomicBool>,
+    handoff: Arc<Mutex<HandoffState>>,
+}
+
+impl QuitCoordinator {
+    fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::Acquire)
+    }
+
+    fn begin_handoff(
+        &self,
+        endpoint: Option<&str>,
+        child: Option<Engine>,
+        shutdowns: &mut Vec<PendingShutdown>,
+    ) -> HandoffRun {
+        let waiter = ShutdownWaiter::default();
+        let signal = SignalOnDrop(waiter.clone());
+        shutdowns.retain(|p| !p.waiter.is_done());
+        shutdowns.push(PendingShutdown {
+            endpoint: endpoint.map(str::to_owned),
+            waiter,
+        });
+        HandoffRun {
+            child,
+            coordinator: self.clone(),
+            _signal: signal,
+        }
+    }
+
+    fn take_returned(&self) -> Option<Engine> {
+        let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+        if state.quitting {
+            None
+        } else {
+            state.returned.take()
+        }
+    }
+
+    fn begin_quit(
+        &self,
+        shutdowns: &mut Vec<PendingShutdown>,
+        fleet: &mut Fleet,
+        engine: &mut Option<Engine>,
+    ) -> Vec<ShutdownWaiter> {
+        self.quitting.store(true, Ordering::Release);
+        let returned = {
+            let mut state = self.handoff.lock().unwrap_or_else(|e| e.into_inner());
+            state.quitting = true;
+            state.returned.take()
+        };
+        let mut waiters: Vec<ShutdownWaiter> = std::mem::take(shutdowns)
+            .into_iter()
+            .map(|p| p.waiter)
+            .collect();
+        waiters.extend(returned.and_then(Engine::shutdown));
+        waiters.extend(fleet.agent.take().and_then(Engine::shutdown));
+        *fleet = Fleet::default();
+        waiters.extend(engine.take().and_then(Engine::shutdown));
+        waiters
+    }
+}
+
+struct HandoffRun {
+    child: Option<Engine>,
+    coordinator: QuitCoordinator,
+    _signal: SignalOnDrop,
+}
+
+impl HandoffRun {
+    fn parts_mut(&mut self) -> (&mut Option<Engine>, &AtomicBool) {
+        (&mut self.child, &self.coordinator.quitting)
+    }
+
+    fn finish(mut self) {
+        let mut state = self
+            .coordinator
+            .handoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !state.quitting
+            && let Some(child) = self.child.take()
+        {
+            state.returned = Some(child);
+        }
+        drop(state);
+        // If quitting (or if this method is never called due to panic), Drop terminates
+        // any remaining `self.child` before `_signal` notifies `QuitGuard`.
+    }
+}
+
+impl Drop for HandoffRun {
+    fn drop(&mut self) {
+        if let Some(waiter) = self.child.take().and_then(Engine::shutdown) {
+            waiter.wait();
+        }
+    }
+}
+
 struct Engine {
     child: Option<std::process::Child>,
     endpoint: String,
@@ -196,9 +336,7 @@ impl Engine {
     }
 
     fn matches(&self, endpoint: &str) -> bool {
-        self.endpoint == endpoint
-            || control::address(&self.endpoint)
-                .is_some_and(|addr| Some(addr) == control::address(endpoint))
+        endpoints_match(&self.endpoint, endpoint)
     }
 
     fn terminate(mut child: std::process::Child) {
@@ -256,7 +394,7 @@ struct Desktop {
     revision: u64,
     background: bool,
     login: bool,
-    terminal_installed: bool,
+    terminal: cli_path::Status,
     channel_valid: bool,
     checking: bool,
     update: String,
@@ -281,18 +419,67 @@ fn retire_incompatible(
     engine: &mut Option<Engine>,
     fleet: &mut Fleet,
     cockpit: &mut Option<client::Cockpit>,
-    shutdowns: &mut Vec<ShutdownWaiter>,
+    shutdowns: &mut Vec<PendingShutdown>,
 ) -> Option<ShutdownWaiter> {
     *cockpit = None;
-    shutdowns.retain(|w| !w.is_done());
-    if engine.as_ref().is_some_and(|e| !e.matches(endpoint)) {
-        shutdowns.extend(engine.take().and_then(Engine::shutdown));
+    shutdowns.retain(|p| !p.waiter.is_done());
+    if engine.as_ref().is_some_and(|e| !e.matches(endpoint))
+        && let Some(old) = engine.take()
+    {
+        let old_endpoint = old.endpoint.clone();
+        if let Some(waiter) = old.shutdown() {
+            shutdowns.push(PendingShutdown {
+                endpoint: Some(old_endpoint),
+                waiter,
+            });
+        }
     }
     if fleet.agent.as_ref().is_some_and(|a| !a.matches(endpoint)) {
         // Drop both callback tasks and the master credentials before rediscovery.
         return std::mem::take(fleet).agent.and_then(Engine::shutdown);
     }
     None
+}
+
+const MAX_CATALOG_RETRIES: u32 = 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CatalogRetry {
+    applied: u64,
+    pending: Option<u64>,
+    attempts: u32,
+}
+
+impl CatalogRetry {
+    fn note_revision(&mut self, revision: u64) {
+        self.pending = Some(revision);
+        self.attempts = 0;
+    }
+
+    fn record_success(&mut self, revision: u64) {
+        self.applied = revision;
+        if self.pending == Some(revision) {
+            self.pending = None;
+        }
+        self.attempts = 0;
+    }
+
+    fn record_failure(&mut self, revision: u64) -> Option<Duration> {
+        self.pending = Some(revision);
+        if self.attempts < MAX_CATALOG_RETRIES {
+            let delay = Duration::from_millis(250u64 << self.attempts);
+            self.attempts += 1;
+            Some(delay)
+        } else {
+            self.pending = None;
+            None
+        }
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending = None;
+        self.attempts = 0;
+    }
 }
 
 #[derive(Default)]
@@ -451,7 +638,8 @@ pub struct OxeArcadeView {
     peer: Entity<InputState>,
     desktop: Option<Desktop>,
     engine: Option<Engine>,
-    shutdowns: Vec<ShutdownWaiter>,
+    quit: QuitCoordinator,
+    shutdowns: Vec<PendingShutdown>,
     events: Option<gpui::Task<()>>,
     chat: Chat,
     cli_binary: std::path::PathBuf,
@@ -547,6 +735,7 @@ impl OxeArcadeView {
             overlay: None,
             mode: Mode::Chat,
             engine: None,
+            quit: QuitCoordinator::default(),
             shutdowns: Vec::new(),
             events: None,
             chat: Chat::default(),
@@ -644,10 +833,9 @@ impl OxeArcadeView {
         cx.on_app_quit(|v, cx| {
             v.events = None;
             v.transfer = None;
-            let mut waiters = std::mem::take(&mut v.shutdowns);
-            waiters.extend(v.fleet.agent.take().and_then(Engine::shutdown));
-            v.fleet = Fleet::default();
-            waiters.extend(v.engine.take().and_then(Engine::shutdown));
+            let waiters = v
+                .quit
+                .begin_quit(&mut v.shutdowns, &mut v.fleet, &mut v.engine);
             let guard = QuitGuard(waiters.clone());
             let task = cx.background_executor().spawn(async move {
                 for waiter in waiters {
@@ -894,8 +1082,13 @@ impl OxeArcadeView {
     fn finish_disconnect(&mut self, waiter: Option<ShutdownWaiter>, cx: &mut Context<Self>) {
         self.fleet.stopping = true;
         self.fleet.status = "Disconnecting…";
-        self.shutdowns.retain(|w| !w.is_done());
-        self.shutdowns.extend(waiter.clone());
+        self.shutdowns.retain(|p| !p.waiter.is_done());
+        if let Some(waiter) = waiter.clone() {
+            self.shutdowns.push(PendingShutdown {
+                endpoint: None,
+                waiter,
+            });
+        }
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .spawn(async move {
@@ -905,7 +1098,7 @@ impl OxeArcadeView {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                v.shutdowns.retain(|w| !w.is_done());
+                v.shutdowns.retain(|p| !p.waiter.is_done());
                 v.fleet.stopping = false;
                 v.fleet.status = "Disconnected";
                 cx.notify();
@@ -935,6 +1128,40 @@ impl OxeArcadeView {
                 }
             }
         }
+        let url = self.settings.endpoint.clone();
+        let wait = pending_shutdowns_for(&mut self.shutdowns, &url);
+        if !wait.is_empty() {
+            self.busy = Some("Starting");
+            self.events = None;
+            self.note.clear();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        for waiter in wait {
+                            waiter.wait();
+                        }
+                    })
+                    .await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.busy == Some("Starting") {
+                        v.busy = None;
+                    }
+                    v.shutdowns.retain(|p| !p.waiter.is_done());
+                    if v.quit.is_quitting() || v.settings.endpoint != url || v.snapshot.is_some() {
+                        cx.notify();
+                        return;
+                    }
+                    v.launch_foreground_engine(addr, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        self.launch_foreground_engine(addr, cx);
+    }
+
+    fn launch_foreground_engine(&mut self, addr: std::net::SocketAddr, cx: &mut Context<Self>) {
         match std::process::Command::new(terminal::resolve_sibling_oxe())
             .args(autostart::engine_args(addr))
             .spawn()
@@ -947,6 +1174,7 @@ impl OxeArcadeView {
         }
         self.wait_for_engine(addr, false, cx);
     }
+
     fn wait_for_engine(
         &mut self,
         addr: std::net::SocketAddr,
@@ -955,7 +1183,11 @@ impl OxeArcadeView {
     ) {
         self.events = None;
         let url = self.settings.endpoint.clone();
+        let wait = pending_shutdowns_for(&mut self.shutdowns, &url);
         self.work("Starting", cx, move |tx| {
+            for waiter in wait {
+                waiter.wait();
+            }
             if background {
                 autostart::start_background(addr)?;
             }
@@ -969,14 +1201,70 @@ impl OxeArcadeView {
         let sub = control::subscribe(addr);
         self.events = Some(cx.spawn(async move |this, cx| {
             let mut reconnecting = false;
-            let mut catalog_revision = 0;
-            while let Ok(update) = sub.updates.recv().await {
-                let restored = reconnecting && matches!(update, control::Update::Snapshot(..));
-                reconnecting = matches!(update, control::Update::Disconnected(_))
-                    || (reconnecting && !restored);
+            let mut retry = CatalogRetry::default();
+            let mut retry_at: Option<Instant> = None;
+            loop {
+                enum Wake {
+                    Update(control::Update),
+                    Retry,
+                    Closed,
+                }
+                let wake = if let Some(deadline) = retry_at {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        Wake::Retry
+                    } else {
+                        futures_lite::future::or(
+                            async {
+                                match sub.updates.recv().await {
+                                    Ok(update) => Wake::Update(update),
+                                    Err(_) => Wake::Closed,
+                                }
+                            },
+                            async {
+                                cx.background_executor().timer(remaining).await;
+                                Wake::Retry
+                            },
+                        )
+                        .await
+                    }
+                } else {
+                    match sub.updates.recv().await {
+                        Ok(update) => Wake::Update(update),
+                        Err(_) => Wake::Closed,
+                    }
+                };
+
+                let (update, refresh_rev) = match wake {
+                    Wake::Closed => break,
+                    Wake::Retry => {
+                        retry_at = None;
+                        let Some(rev) = retry.pending else {
+                            continue;
+                        };
+                        (None, Some(rev))
+                    }
+                    Wake::Update(update) => {
+                        let restored =
+                            reconnecting && matches!(update, control::Update::Snapshot(..));
+                        reconnecting = matches!(update, control::Update::Disconnected(_))
+                            || (reconnecting && !restored);
+                        if matches!(update, control::Update::Disconnected(_)) {
+                            retry.clear_pending();
+                            retry_at = None;
+                        }
+                        let rev = update.refresh_revision(retry.applied, restored);
+                        if let Some(rev) = rev {
+                            retry.note_revision(rev);
+                            retry_at = None;
+                        }
+                        (Some((update, restored)), rev)
+                    }
+                };
+
                 // Serialize refreshes with this subscription. Switching endpoints
-                // drops the task, so an old response cannot replace the new catalog.
-                if let Some(revision) = update.refresh_revision(catalog_revision, restored) {
+                // drops the task, so an old response or scheduled retry is cancelled.
+                if let Some(revision) = refresh_rev {
                     let refresh = this
                         .read_with(cx, |v, _| {
                             v.snapshot.as_ref().is_some_and(|s| s.advertise_config)
@@ -993,7 +1281,10 @@ impl OxeArcadeView {
                         })
                         .await;
                     if result.is_ok() {
-                        catalog_revision = revision;
+                        retry.record_success(revision);
+                        retry_at = None;
+                    } else {
+                        retry_at = retry.record_failure(revision).map(|d| Instant::now() + d);
                     }
                     if this
                         .update(cx, |v, cx| {
@@ -1001,17 +1292,21 @@ impl OxeArcadeView {
                                 return;
                             };
                             match result {
-                                Ok((models, integrations)) => {
+                                Ok(live) => {
                                     if let Some(p) = &mut v.transfer
                                         && !p.active()
                                     {
-                                        p.catalog_loaded(&models);
+                                        p.catalog_loaded(&live.models);
                                     }
                                     if let Some(editor) = editor {
                                         AdvertiseDraft::refresh(&mut v.advertise, editor);
                                     }
-                                    s.models = models;
-                                    s.integrations = integrations;
+                                    s.models = live.models;
+                                    s.curated = live.curated;
+                                    s.integrations = live.integrations;
+                                    if v.note.starts_with("Catalog refresh failed:") {
+                                        v.note.clear();
+                                    }
                                     v.select_mode(v.mode);
                                 }
                                 Err(e) => v.note = format!("Catalog refresh failed: {e}"),
@@ -1022,9 +1317,12 @@ impl OxeArcadeView {
                     {
                         break;
                     }
-                    if matches!(update, control::Update::Catalog(_)) {
-                        continue;
-                    }
+                }
+                let Some((update, restored)) = update else {
+                    continue;
+                };
+                if matches!(update, control::Update::Catalog(_)) {
+                    continue;
                 }
                 if this
                     .update(cx, |v, cx| {
@@ -1085,7 +1383,11 @@ impl OxeArcadeView {
             return;
         };
         let url = self.settings.endpoint.clone();
+        let wait = pending_shutdowns_for(&mut self.shutdowns, &url);
         self.work("Reloading", cx, move |tx| {
+            for waiter in wait {
+                waiter.wait();
+            }
             if let Err(e) =
                 std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(1))
             {
@@ -1109,7 +1411,11 @@ impl OxeArcadeView {
         }
         self.events = None;
         let url = self.settings.endpoint.clone();
+        let wait = pending_shutdowns_for(&mut self.shutdowns, &url);
         self.work("Connecting", cx, move |tx| {
+            for waiter in wait {
+                waiter.wait();
+            }
             tx.send_blocking(Event::Snapshot(Box::new(client::discover(&url)?)))?;
             Ok(())
         })
@@ -1633,10 +1939,255 @@ fn endpoint_switch_retires_owned_processes_and_fleet_routing() {
     assert!(engine.is_none() && cockpit.is_none());
     assert!(fleet.agent.is_none() && fleet.master.is_none() && !fleet.route_chat);
     assert!(fleet.events.is_none() && fleet.polling.is_none() && fleet.topology.is_null());
-    shutdowns.extend(agent);
+    if let Some(waiter) = agent {
+        shutdowns.push(PendingShutdown {
+            endpoint: None,
+            waiter,
+        });
+    }
     assert_eq!(shutdowns.len(), 2);
-    for waiter in shutdowns {
-        waiter.wait();
+    // Returning to the original endpoint (including localhost alias) sees the retiring engine;
+    // unrelated endpoints do not wait on it.
+    assert_eq!(
+        pending_shutdowns_for(&mut shutdowns, "http://localhost:8090").len(),
+        1
+    );
+    assert!(pending_shutdowns_for(&mut shutdowns, "http://127.0.0.1:8091").is_empty());
+    for pending in shutdowns {
+        pending.waiter.wait();
+    }
+}
+
+#[test]
+fn catalog_retry_backoff_is_bounded_and_superseded_by_newer_revision() {
+    let mut retry = CatalogRetry::default();
+    retry.note_revision(2);
+    let expected = [250, 500, 1000, 2000, 4000];
+    for ms in expected {
+        assert_eq!(retry.record_failure(2), Some(Duration::from_millis(ms)));
+        assert_eq!(retry.pending, Some(2));
+    }
+    // Bounded: after MAX_CATALOG_RETRIES failures, stop scheduling automatic retries.
+    assert_eq!(retry.record_failure(2), None);
+    assert_eq!(retry.pending, None);
+    assert_eq!(retry.applied, 0);
+
+    // Newer revision supersedes an older pending retry and resets backoff.
+    retry.note_revision(3);
+    assert_eq!(retry.record_failure(3), Some(Duration::from_millis(250)));
+    assert_eq!(retry.record_failure(3), Some(Duration::from_millis(500)));
+    retry.note_revision(4);
+    assert_eq!(retry.pending, Some(4));
+    assert_eq!(retry.record_failure(4), Some(Duration::from_millis(250)));
+
+    // Success advances applied revision and clears pending state.
+    retry.record_success(4);
+    assert_eq!(retry.applied, 4);
+    assert_eq!(retry.pending, None);
+
+    // Disconnect clears pending retry until fresh snapshot arrives.
+    retry.note_revision(5);
+    let _ = retry.record_failure(5);
+    retry.clear_pending();
+    assert_eq!(retry.pending, None);
+}
+
+#[test]
+fn quit_during_handoff_supervises_all_stages() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::Barrier,
+    };
+
+    let spawn_slow = || {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'sleep 0.25; exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        (Engine::new(child, "http://127.0.0.1:8090"), pid)
+    };
+    let alive = |pid: u32| {
+        Command::new("/bin/kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+
+    // Stage 1: Quit before termination starts -> child is still terminated before QuitGuard exits,
+    // and replacement service is never started.
+    {
+        let (engine, pid) = spawn_slow();
+        let quit = QuitCoordinator::default();
+        let mut shutdowns = Vec::new();
+        let mut fleet = Fleet::default();
+        let mut slot = Some(engine);
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let started = Arc::new(AtomicBool::new(false));
+        let handoff =
+            quit.begin_handoff(Some("http://127.0.0.1:8090"), slot.take(), &mut shutdowns);
+        let (e2, p2, s2) = (entered.clone(), proceed.clone(), started.clone());
+        let worker = std::thread::spawn(move || {
+            let mut handoff = handoff;
+            e2.wait();
+            p2.wait();
+            {
+                let (child, cancelled) = handoff.parts_mut();
+                let _ = autostart::handoff_with_cancel(child, cancelled, || {
+                    s2.store(true, Ordering::Release);
+                    Ok(())
+                });
+            }
+            handoff.finish();
+        });
+        entered.wait();
+        let waiters = quit.begin_quit(&mut shutdowns, &mut fleet, &mut slot);
+        assert_eq!(waiters.len(), 1);
+        proceed.wait();
+        drop(QuitGuard(waiters));
+        assert!(!alive(pid));
+        assert!(!started.load(Ordering::Acquire));
+        worker.join().unwrap();
+    }
+
+    // Stage 2: Quit while foreground child is draining -> QuitGuard blocks until child exits,
+    // and replacement service is never started.
+    {
+        let (engine, pid) = spawn_slow();
+        let quit = QuitCoordinator::default();
+        let mut shutdowns = Vec::new();
+        let mut fleet = Fleet::default();
+        let mut slot = Some(engine);
+        let started = Arc::new(AtomicBool::new(false));
+        let handoff =
+            quit.begin_handoff(Some("http://127.0.0.1:8090"), slot.take(), &mut shutdowns);
+        let s2 = started.clone();
+        let worker = std::thread::spawn(move || {
+            let mut handoff = handoff;
+            {
+                let (child, cancelled) = handoff.parts_mut();
+                let _ = autostart::handoff_with_cancel(child, cancelled, || {
+                    s2.store(true, Ordering::Release);
+                    Ok(())
+                });
+            }
+            handoff.finish();
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let start = Instant::now();
+        let waiters = quit.begin_quit(&mut shutdowns, &mut fleet, &mut slot);
+        drop(QuitGuard(waiters));
+        assert!(start.elapsed() >= Duration::from_millis(120));
+        assert!(!alive(pid));
+        assert!(!started.load(Ordering::Acquire));
+        worker.join().unwrap();
+    }
+
+    // Stage 3: Quit right before replacement service start (after foreground drained) ->
+    // replacement service is not started and QuitGuard exits cleanly.
+    {
+        let (engine, pid) = spawn_slow();
+        let quit = QuitCoordinator::default();
+        let mut shutdowns = Vec::new();
+        let mut fleet = Fleet::default();
+        let mut slot = Some(engine);
+        let drained = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let started = Arc::new(AtomicBool::new(false));
+        let handoff =
+            quit.begin_handoff(Some("http://127.0.0.1:8090"), slot.take(), &mut shutdowns);
+        let (d2, r2, s2) = (drained.clone(), resume.clone(), started.clone());
+        let worker = std::thread::spawn(move || {
+            let mut handoff = handoff;
+            {
+                let (child, _) = handoff.parts_mut();
+                if let Some(w) = child.take().and_then(Engine::shutdown) {
+                    w.wait();
+                }
+            }
+            d2.wait();
+            r2.wait();
+            {
+                let (child, cancelled) = handoff.parts_mut();
+                let _ = autostart::handoff_with_cancel(child, cancelled, || {
+                    s2.store(true, Ordering::Release);
+                    Ok(())
+                });
+            }
+            handoff.finish();
+        });
+        drained.wait();
+        assert!(!alive(pid));
+        let waiters = quit.begin_quit(&mut shutdowns, &mut fleet, &mut slot);
+        resume.wait();
+        drop(QuitGuard(waiters));
+        assert!(!started.load(Ordering::Acquire));
+        worker.join().unwrap();
+    }
+
+    // Stage 4: Quit after service start failure (and panic safety) -> child is terminated,
+    // waiter always signals on error or panic so QuitGuard never deadlocks.
+    {
+        let (engine, pid) = spawn_slow();
+        let quit = QuitCoordinator::default();
+        let mut shutdowns = Vec::new();
+        let mut fleet = Fleet::default();
+        let mut slot = Some(engine);
+        let failed = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let handoff =
+            quit.begin_handoff(Some("http://127.0.0.1:8090"), slot.take(), &mut shutdowns);
+        let (f2, r2) = (failed.clone(), release.clone());
+        let worker = std::thread::spawn(move || {
+            let mut handoff = handoff;
+            let err = {
+                let (child, cancelled) = handoff.parts_mut();
+                autostart::handoff_with_cancel(child, cancelled, || {
+                    Err("systemctl enable failed".into())
+                })
+                .unwrap_err()
+            };
+            assert!(err.to_string().contains("systemctl enable failed"));
+            f2.wait();
+            r2.wait();
+            handoff.finish();
+        });
+        failed.wait();
+        let waiters = quit.begin_quit(&mut shutdowns, &mut fleet, &mut slot);
+        release.wait();
+        drop(QuitGuard(waiters));
+        assert!(!alive(pid));
+        worker.join().unwrap();
+    }
+
+    // Panic inside handoff worker still terminates unconsumed child and signals QuitGuard.
+    {
+        let (engine, pid) = spawn_slow();
+        let quit = QuitCoordinator::default();
+        let mut shutdowns = Vec::new();
+        let mut fleet = Fleet::default();
+        let mut slot = Some(engine);
+        let handoff =
+            quit.begin_handoff(Some("http://127.0.0.1:8090"), slot.take(), &mut shutdowns);
+        let worker = std::thread::spawn(move || {
+            let _handoff = handoff;
+            panic!("simulated handoff panic");
+        });
+        let waiters = quit.begin_quit(&mut shutdowns, &mut fleet, &mut slot);
+        drop(QuitGuard(waiters));
+        assert!(!alive(pid));
+        assert!(worker.join().is_err());
     }
 }
 

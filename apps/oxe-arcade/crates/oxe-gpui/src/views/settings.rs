@@ -47,31 +47,42 @@ impl OxeArcadeView {
         let p = self.p;
         let tools = col().child(title("Command Line & Tools").text_size(px(18.)));
         let tools = tools.children(self.desktop.as_ref().map(|d| {
-            let installed = d.terminal_installed;
-            col()
-                .child(key(
+            let controls = match d.terminal {
+                cli_path::Status::NotInstalled => row().child(key(
                     p,
-                    if installed {
-                        "Remove from Terminal"
-                    } else {
-                        "Install 'oxe' in Terminal"
-                    },
+                    "Install 'oxe' in Terminal",
                     false,
                     cx,
-                    |v, _, cx| v.toggle_terminal(cx),
-                ))
-                .child(label(
-                    if installed {
-                        if cfg!(target_os = "linux") {
-                            "Installed in ~/.local/bin · include this directory in PATH"
-                        } else {
-                            "Installed · open a new terminal to run oxe"
-                        }
+                    |v, _, cx| v.set_terminal(true, cx),
+                )),
+                cli_path::Status::LinkedNeedsPath => row()
+                    .flex_wrap()
+                    .child(key(p, "Complete PATH setup", true, cx, |v, _, cx| {
+                        v.set_terminal(true, cx)
+                    }))
+                    .child(key(p, "Remove from Terminal", false, cx, |v, _, cx| {
+                        v.set_terminal(false, cx)
+                    })),
+                cli_path::Status::Installed => {
+                    row().child(key(p, "Remove from Terminal", false, cx, |v, _, cx| {
+                        v.set_terminal(false, cx)
+                    }))
+                }
+            };
+            let status_text = match d.terminal {
+                cli_path::Status::NotInstalled => "Not installed",
+                cli_path::Status::LinkedNeedsPath => {
+                    "Linked in ~/.local/bin · shell PATH setup still needed"
+                }
+                cli_path::Status::Installed => {
+                    if cfg!(target_os = "linux") {
+                        "Installed in ~/.local/bin · include this directory in PATH"
                     } else {
-                        "Not installed"
-                    },
-                    p.secondary,
-                ))
+                        "Installed · open a new terminal to run oxe"
+                    }
+                }
+            };
+            col().child(controls).child(label(status_text, p.secondary))
         }));
         let binary = &self.cli_binary;
         let local = self.settings.local_endpoint();

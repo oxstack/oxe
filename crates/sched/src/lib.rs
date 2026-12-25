@@ -427,13 +427,17 @@ fn m2_compatible(dt: &[u8]) -> bool {
     dt.split(|&b| b == 0).any(|id| id == b"apple,t8112")
 }
 
+fn read_device_tree_compatible() -> Option<Vec<u8>> {
+    std::fs::read("/proc/device-tree/compatible")
+        .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
+        .ok()
+}
+
 /// Match the base Apple M2 on Linux by its exact device-tree compatible ID.
 pub fn is_linux_m2() -> bool {
     static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
-        && *M2.get_or_init(|| {
-            std::fs::read("/proc/device-tree/compatible").is_ok_and(|v| m2_compatible(&v))
-        })
+        && *M2.get_or_init(|| read_device_tree_compatible().is_some_and(|v| m2_compatible(&v)))
 }
 
 #[test]
@@ -1336,8 +1340,8 @@ pub fn calibrated_x_plus() -> bool {
     static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MATCH.get_or_init(|| {
         cfg!(all(target_arch = "aarch64", target_os = "linux"))
-            && std::fs::read("/proc/device-tree/compatible")
-                .is_ok_and(|dt| dt.split(|&byte| byte == 0).any(|id| id == b"qcom,x1p42100"))
+            && read_device_tree_compatible()
+                .is_some_and(|dt| dt.split(|&byte| byte == 0).any(|id| id == b"qcom,x1p42100"))
     })
 }
 

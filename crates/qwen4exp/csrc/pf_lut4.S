@@ -106,6 +106,9 @@ OXE_FUNC_BEGIN(pf_lut4_\n)
 OXE_SYM(pf_lut4_\n):
     .cfi_startproc
     bti c
+    cbz x4, 6f
+    cbz x5, 6f
+    cbz w6, 6f
     stp x19, x20, [sp, #-96]!
     .cfi_def_cfa_offset 96
     .cfi_offset x19, -96
@@ -198,6 +201,7 @@ OXE_SYM(pf_lut4_\n):
     ldp x21, x22, [sp, #80]
     ldp x19, x20, [sp], #96
     .cfi_def_cfa_offset 0
+6:
     ret
     .cfi_endproc
     OXE_FUNC_END(pf_lut4_\n)
@@ -254,6 +258,8 @@ OXE_FUNC_BEGIN(pf_lut4_decode)
 OXE_SYM(pf_lut4_decode):
     .cfi_startproc
     bti c
+    cbz x3, 4f
+    cbz x4, 4f
     mul x9, x3, x4
     movi v1.16b, #15
 1:
@@ -290,6 +296,7 @@ OXE_SYM(pf_lut4_decode):
     str q2, [x2], #16
     subs x4, x4, #1
     b.ne 1b
+4:
     ret
     .cfi_endproc
 OXE_FUNC_END(pf_lut4_decode)
@@ -304,6 +311,8 @@ OXE_FUNC_BEGIN(pf_lut4_pack)
 OXE_SYM(pf_lut4_pack):
     .cfi_startproc
     bti c
+    cbz x3, 3f
+    cbz w4, 3f
     mov w7, w4
     lsl x7, x7, #3
 1:
@@ -332,6 +341,7 @@ OXE_SYM(pf_lut4_pack):
     b.ne 2b
     subs w4, w4, #1
     b.ne 1b
+3:
     ret
     .cfi_endproc
 OXE_FUNC_END(pf_lut4_pack)

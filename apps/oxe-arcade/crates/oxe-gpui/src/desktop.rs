@@ -22,7 +22,7 @@ impl OxeArcadeView {
                     (
                         Item::Engine.enabled(),
                         Item::Arcade.enabled(),
-                        cli_path::installed(),
+                        cli_path::status(),
                     )
                 })
                 .await;
@@ -32,7 +32,7 @@ impl OxeArcadeView {
                 {
                     d.background = background;
                     d.login = login;
-                    d.terminal_installed = terminal;
+                    d.terminal = terminal;
                     cx.notify();
                 }
             });
@@ -54,12 +54,11 @@ impl OxeArcadeView {
         }
     }
 
-    pub(super) fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn set_terminal(&mut self, enable: bool, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some("Changing Terminal settings");
-        let enable = !self.desktop.as_ref().is_some_and(|d| d.terminal_installed);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -164,47 +163,369 @@ impl OxeArcadeView {
             Item::Arcade => d.login,
         };
         self.busy = Some("Changing login settings");
-        let mut child = if item == Item::Engine && enable {
+        let endpoint = self.settings.endpoint.clone();
+        let child = if item == Item::Engine && enable {
             self.engine.take()
         } else {
             None
         };
+        let had_child = child.is_some();
+        let handoff = self.quit.begin_handoff(
+            (item == Item::Engine).then_some(endpoint.as_str()),
+            child,
+            &mut self.shutdowns,
+        );
+        let rx = spawn_login_worker(handoff, move |child, cancelled| {
+            autostart::change_with_cancel(item, enable, addr, child, cancelled)
+                .map_err(|e| e.to_string())
+        });
         cx.spawn(async move |this, cx| {
-            let (result, child) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = autostart::change(item, enable, addr, &mut child);
-                    (result, child)
-                })
-                .await;
+            let received = rx.recv().await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = None;
-                if child.is_some() {
-                    v.engine = child;
-                }
-                let Some(d) = &mut v.desktop else { return };
-                match result {
-                    Ok(()) => {
-                        v.note.clear();
-                        match item {
-                            Item::Arcade => d.login = enable,
-                            Item::Engine => {
-                                d.background = enable;
-                                v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
-                                if enable && let Some(addr) = addr {
-                                    v.snapshot = None;
-                                    v.wait_for_engine(addr, false, cx);
-                                } else {
-                                    v.refresh(cx);
-                                }
-                            }
-                        }
+                let follow_up = apply_login_result(
+                    LoginViewState {
+                        busy: &mut v.busy,
+                        shutdowns: &mut v.shutdowns,
+                        quit: &v.quit,
+                        engine: &mut v.engine,
+                        desktop: &mut v.desktop,
+                        events: &mut v.events,
+                        snapshot: &mut v.snapshot,
+                        cockpit: &mut v.cockpit,
+                        advertise: &mut v.advertise,
+                        model: &mut v.model,
+                        note: &mut v.note,
+                    },
+                    item,
+                    enable,
+                    addr,
+                    had_child,
+                    received,
+                );
+                match follow_up {
+                    LoginFollowUp::None => {}
+                    LoginFollowUp::WaitForEngine(addr) => {
+                        v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
+                        v.wait_for_engine(addr, false, cx);
                     }
-                    Err(e) => v.note = format!("Login settings: {e}"),
+                    LoginFollowUp::Refresh => {
+                        v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
+                        v.refresh(cx);
+                    }
+                    LoginFollowUp::SyncDesktop => v.sync_desktop(cx),
                 }
                 cx.notify()
             });
         })
         .detach();
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoginFollowUp {
+    None,
+    WaitForEngine(std::net::SocketAddr),
+    Refresh,
+    SyncDesktop,
+}
+
+struct LoginViewState<'a> {
+    busy: &'a mut Option<&'static str>,
+    shutdowns: &'a mut Vec<PendingShutdown>,
+    quit: &'a QuitCoordinator,
+    engine: &'a mut Option<Engine>,
+    desktop: &'a mut Option<Desktop>,
+    events: &'a mut Option<gpui::Task<()>>,
+    snapshot: &'a mut Option<Snapshot>,
+    cockpit: &'a mut Option<client::Cockpit>,
+    advertise: &'a mut Option<AdvertiseDraft>,
+    model: &'a mut String,
+    note: &'a mut String,
+}
+
+fn spawn_login_worker(
+    handoff: HandoffRun,
+    f: impl FnOnce(&mut Option<Engine>, &AtomicBool) -> std::result::Result<(), String> + Send + 'static,
+) -> async_channel::Receiver<std::result::Result<(), String>> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        // Declare `result_tx` before `handoff` so unwinding drops `handoff`
+        // (stopping any child and signaling its waiter) before closing `rx`.
+        let result_tx = tx;
+        let mut handoff = handoff;
+        let result = {
+            let (child, cancelled) = handoff.parts_mut();
+            f(child, cancelled)
+        };
+        handoff.finish();
+        let _ = result_tx.send_blocking(result);
+    });
+    rx
+}
+
+fn apply_login_result(
+    state: LoginViewState<'_>,
+    item: Item,
+    enable: bool,
+    addr: Option<std::net::SocketAddr>,
+    had_child: bool,
+    received: std::result::Result<std::result::Result<(), String>, async_channel::RecvError>,
+) -> LoginFollowUp {
+    *state.busy = None;
+    state.shutdowns.retain(|p| !p.waiter.is_done());
+    if let Some(child) = state.quit.take_returned() {
+        *state.engine = Some(child);
+    }
+    let consumed_child = had_child && state.engine.is_none();
+    let Some(d) = state.desktop.as_mut() else {
+        return LoginFollowUp::None;
+    };
+    let result = match received {
+        Ok(result) => result,
+        Err(_) => Err("Worker exited unexpectedly.".into()),
+    };
+    match result {
+        Ok(()) => {
+            state.note.clear();
+            match item {
+                Item::Arcade => {
+                    d.login = enable;
+                    LoginFollowUp::None
+                }
+                Item::Engine => {
+                    d.background = enable;
+                    if enable && let Some(addr) = addr {
+                        *state.snapshot = None;
+                        LoginFollowUp::WaitForEngine(addr)
+                    } else {
+                        LoginFollowUp::Refresh
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            if item == Item::Engine && consumed_child {
+                *state.events = None;
+                *state.snapshot = None;
+                *state.cockpit = None;
+                *state.advertise = None;
+                state.model.clear();
+                d.background = false;
+            }
+            *state.note = format!("Login settings: {e}");
+            LoginFollowUp::SyncDesktop
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spawn_test_engine() -> (Engine, u32) {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert_eq!(lines.next().unwrap().unwrap(), "ready");
+        (Engine::new(child, "http://127.0.0.1:8090"), pid)
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        std::process::Command::new("/bin/kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    #[test]
+    fn toggle_login_worker_panic_clears_busy_and_recovers_state() {
+        // Case 1: Engine handoff worker panics while holding foreground child ->
+        // busy clears, child is terminated, snapshot/subscription state invalidates,
+        // finished handoff waiter is pruned while unrelated unfinished shutdowns remain.
+        let (engine, pid) = spawn_test_engine();
+        let quit = QuitCoordinator::default();
+        let pending_waiter = ShutdownWaiter::default();
+        let mut shutdowns = vec![PendingShutdown {
+            endpoint: Some("http://127.0.0.1:8091".into()),
+            waiter: pending_waiter.clone(),
+        }];
+        let mut engine_slot = Some(engine);
+        let child = engine_slot.take();
+        let had_child = child.is_some();
+        let handoff = quit.begin_handoff(Some("http://127.0.0.1:8090"), child, &mut shutdowns);
+        let rx = spawn_login_worker(handoff, |_, _| panic!("simulated login worker panic"));
+        let received = rx.recv_blocking();
+        assert!(received.is_err());
+
+        let mut busy = Some("Changing login settings");
+        let mut desktop = Some(Desktop {
+            background: true,
+            ..Default::default()
+        });
+        let mut events = Some(gpui::Task::ready(()));
+        let mut snapshot = Some(Snapshot::default());
+        let mut cockpit = None;
+        let mut advertise = None;
+        let mut model = String::from("qwen4");
+        let mut note = String::new();
+
+        let follow_up = apply_login_result(
+            LoginViewState {
+                busy: &mut busy,
+                shutdowns: &mut shutdowns,
+                quit: &quit,
+                engine: &mut engine_slot,
+                desktop: &mut desktop,
+                events: &mut events,
+                snapshot: &mut snapshot,
+                cockpit: &mut cockpit,
+                advertise: &mut advertise,
+                model: &mut model,
+                note: &mut note,
+            },
+            Item::Engine,
+            true,
+            control::address("http://127.0.0.1:8090"),
+            had_child,
+            received,
+        );
+
+        assert_eq!(follow_up, LoginFollowUp::SyncDesktop);
+        assert!(busy.is_none());
+        assert_eq!(shutdowns.len(), 1);
+        assert_eq!(
+            shutdowns[0].endpoint.as_deref(),
+            Some("http://127.0.0.1:8091")
+        );
+        assert!(engine_slot.is_none());
+        assert!(!pid_alive(pid));
+        assert!(events.is_none());
+        assert!(snapshot.is_none());
+        assert!(cockpit.is_none());
+        assert!(advertise.is_none());
+        assert!(model.is_empty());
+        assert!(!desktop.as_ref().unwrap().background);
+        assert!(note.contains("Login settings:"));
+
+        // Case 2: If a child was returned before channel disconnect (and not quitting),
+        // it is restored instead of invalidating the live session.
+        let (engine2, pid2) = spawn_test_engine();
+        let quit2 = QuitCoordinator::default();
+        let mut shutdowns2 = vec![PendingShutdown {
+            endpoint: Some("http://127.0.0.1:8092".into()),
+            waiter: pending_waiter.clone(),
+        }];
+        let mut engine_slot2 = Some(engine2);
+        let handoff2 = quit2.begin_handoff(
+            Some("http://127.0.0.1:8090"),
+            engine_slot2.take(),
+            &mut shutdowns2,
+        );
+        handoff2.finish();
+        let mut busy2 = Some("Changing login settings");
+        let mut desktop2 = Some(Desktop::default());
+        let mut events2 = Some(gpui::Task::ready(()));
+        let mut snapshot2 = Some(Snapshot::default());
+        let mut cockpit2 = None;
+        let mut advertise2 = None;
+        let mut model2 = String::from("qwen4");
+        let mut note2 = String::new();
+
+        let follow_up2 = apply_login_result(
+            LoginViewState {
+                busy: &mut busy2,
+                shutdowns: &mut shutdowns2,
+                quit: &quit2,
+                engine: &mut engine_slot2,
+                desktop: &mut desktop2,
+                events: &mut events2,
+                snapshot: &mut snapshot2,
+                cockpit: &mut cockpit2,
+                advertise: &mut advertise2,
+                model: &mut model2,
+                note: &mut note2,
+            },
+            Item::Engine,
+            true,
+            control::address("http://127.0.0.1:8090"),
+            true,
+            Err(async_channel::RecvError),
+        );
+
+        assert_eq!(follow_up2, LoginFollowUp::SyncDesktop);
+        assert!(busy2.is_none());
+        assert_eq!(shutdowns2.len(), 1);
+        assert!(engine_slot2.is_some());
+        assert!(pid_alive(pid2));
+        assert!(events2.is_some());
+        assert!(snapshot2.is_some());
+        assert_eq!(model2, "qwen4");
+        assert!(note2.contains("Login settings:"));
+        drop(engine_slot2);
+
+        // Case 3: Arcade login item panic clears busy, retains pending shutdowns,
+        // requests desktop sync, and reports a clean note.
+        let quit3 = QuitCoordinator::default();
+        let mut shutdowns3 = vec![PendingShutdown {
+            endpoint: None,
+            waiter: pending_waiter,
+        }];
+        let handoff3 = quit3.begin_handoff(None, None, &mut shutdowns3);
+        let rx3 = spawn_login_worker(handoff3, |_, _| panic!("simulated arcade panic"));
+        let received3 = rx3.recv_blocking();
+        assert!(received3.is_err());
+
+        let mut busy3 = Some("Changing login settings");
+        let mut engine_slot3 = None;
+        let mut desktop3 = Some(Desktop::default());
+        let mut events3 = Some(gpui::Task::ready(()));
+        let mut snapshot3 = Some(Snapshot::default());
+        let mut cockpit3 = None;
+        let mut advertise3 = None;
+        let mut model3 = String::from("qwen4");
+        let mut note3 = String::new();
+
+        let follow_up3 = apply_login_result(
+            LoginViewState {
+                busy: &mut busy3,
+                shutdowns: &mut shutdowns3,
+                quit: &quit3,
+                engine: &mut engine_slot3,
+                desktop: &mut desktop3,
+                events: &mut events3,
+                snapshot: &mut snapshot3,
+                cockpit: &mut cockpit3,
+                advertise: &mut advertise3,
+                model: &mut model3,
+                note: &mut note3,
+            },
+            Item::Arcade,
+            true,
+            None,
+            false,
+            received3,
+        );
+
+        assert_eq!(follow_up3, LoginFollowUp::SyncDesktop);
+        assert!(busy3.is_none());
+        assert_eq!(shutdowns3.len(), 1);
+        assert!(events3.is_some());
+        assert!(snapshot3.is_some());
+        assert_eq!(model3, "qwen4");
+        assert!(note3.contains("Login settings:"));
     }
 }

@@ -3231,6 +3231,7 @@ pub(crate) unsafe fn pack_moe_x_tile(
                 return false;
             }
         }
+        oxn::cache::dcache_clean(tile_rt.cast::<u8>(), nkt * 2048);
         return true;
     }
     #[cfg(target_arch = "aarch64")]
@@ -3313,7 +3314,11 @@ pub(crate) unsafe fn pack_moe_x_tile(
                 }
             }
         }
-        vmaxvq_u16(bad) == 0
+        let ok = vmaxvq_u16(bad) == 0;
+        if ok {
+            oxn::cache::dcache_clean(tile_rt.cast::<u8>(), nkt * 2048);
+        }
+        ok
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
@@ -3331,6 +3336,7 @@ pub(crate) unsafe fn pack_moe_x_tile(
                 }
             }
         }
+        oxn::cache::dcache_clean(tile_rt.cast::<u8>(), nkt * 2048);
         true
     }
 }
@@ -3699,6 +3705,7 @@ unsafe fn copy_dense_q6k_slice(
             slice_row_bytes,
         );
     }
+    oxn::cache::dcache_clean(dst, 2 * gate_mat_bytes + n_groups * slice_row_bytes);
 }
 
 /// Unpack one 32-row fp16 HMX tile `rt` summed across `e_slices` `OXN_OP_MOE_FFN` outputs plus
@@ -3721,6 +3728,14 @@ pub(crate) unsafe fn unpack_moe_y_tile_sum_add(
     let nkt = k / 32;
     let m_base = rt * 32;
     let tile_off = rt * nkt * 1024;
+    let tile_bytes = nkt * 2048;
+    for s in 0..e_slices {
+        oxn::cache::dcache_clean_invalidate_nodsb(
+            src_y_base.add(s * y_slice_u16 + tile_off).cast::<u8>(),
+            tile_bytes,
+        );
+    }
+    oxn::cache::dcache_dsb();
 
     #[cfg(target_arch = "aarch64")]
     {
@@ -4852,10 +4867,19 @@ impl Prefill {
                                     out_ptr,
                                     nq,
                                     att_w,
-                                } => ctx.run_attn(session, &params).map(|_| BatchOut::AttnF16 {
-                                    ptr: out_ptr,
-                                    nq,
-                                    att_w,
+                                } => ctx.run_attn(session, &params).map(|_| {
+                                    // SAFETY: `out_ptr` is `sess.out` for `nq * att_w` FP16 elements written by DSP.
+                                    unsafe {
+                                        oxn::cache::dcache_clean_invalidate(
+                                            out_ptr.cast::<u8>(),
+                                            nq * att_w * 2,
+                                        );
+                                    }
+                                    BatchOut::AttnF16 {
+                                        ptr: out_ptr,
+                                        nq,
+                                        att_w,
+                                    }
                                 }),
                                 DenseJob::AttnOutProj {
                                     params,
@@ -9238,6 +9262,19 @@ impl Prefill {
             }
             flags |= oxn::AttnFlags::KV_Q8;
         }
+        let kv_bytes = staging.hkv
+            * if staging.kv_q8 {
+                staging.kv_stride_elems as usize
+            } else {
+                staging.kv_stride_elems as usize * 2
+            };
+        oxn::cache::dcache_clean_nodsb(staging.q_ptr.cast::<u8>(), o_bytes);
+        if gated {
+            oxn::cache::dcache_clean_nodsb(staging.gate_ptr.cast::<u8>(), o_bytes);
+        }
+        oxn::cache::dcache_clean_nodsb(staging.k_ptr.cast::<u8>(), kv_bytes);
+        oxn::cache::dcache_clean_nodsb(staging.v_ptr.cast::<u8>(), kv_bytes);
+        oxn::cache::dcache_dsb();
         let params = oxn::AttnParams {
             q_slot: staging.q_slot,
             q_off: staging.q_off,
@@ -9358,6 +9395,20 @@ impl Prefill {
             }
             flags |= oxn::AttnFlags::KV_Q8;
         }
+        let q_bytes = staging.nq * staging.hq * staging.hd * 2;
+        let kv_bytes = staging.hkv
+            * if staging.kv_q8 {
+                staging.kv_stride_elems as usize
+            } else {
+                staging.kv_stride_elems as usize * 2
+            };
+        oxn::cache::dcache_clean_nodsb(staging.q_ptr.cast::<u8>(), q_bytes);
+        if gated {
+            oxn::cache::dcache_clean_nodsb(staging.gate_ptr.cast::<u8>(), q_bytes);
+        }
+        oxn::cache::dcache_clean_nodsb(staging.k_ptr.cast::<u8>(), kv_bytes);
+        oxn::cache::dcache_clean_nodsb(staging.v_ptr.cast::<u8>(), kv_bytes);
+        oxn::cache::dcache_dsb();
         let params = oxn::AttnParams {
             q_slot: staging.q_slot,
             q_off: staging.q_off,
@@ -9796,6 +9847,10 @@ impl Prefill {
                             ),
                         );
                     }
+                    oxn::cache::dcache_clean(
+                        stg.d.ptr,
+                        q6l.slices.len() * std::mem::size_of::<oxn::MoeDesc>(),
+                    );
                     self.ctx.run_moe_ffn(
                         q6l.session,
                         &oxn::MoeFfnArgs {

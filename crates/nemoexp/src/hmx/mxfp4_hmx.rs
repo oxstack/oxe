@@ -544,6 +544,10 @@ impl Staging {
         } else {
             0
         };
+        // SAFETY: `dst` points to mapped `rpcmem` slab/scratch exclusively owned under `Staging`.
+        unsafe {
+            oxn::cache::dcache_clean(dst.as_ptr(), dst.len());
+        }
         self.compact += u64::from(tag == EMAX_TAG);
         if let Some(index) = index {
             self.used[layer] += 1;
@@ -762,11 +766,9 @@ impl Mxfp4Sweep<'_> {
                     return Err("invalid Nano accumulated output".into());
                 }
                 // Y is shared by all synchronous batches of this layer.
-                staging
-                    .io_buf
-                    .ptr
-                    .add(y_off)
-                    .write_bytes(0, n_x * l.k * size_of::<f32>());
+                let y_bytes = n_x * l.k * size_of::<f32>();
+                staging.io_buf.ptr.add(y_off).write_bytes(0, y_bytes);
+                oxn::cache::dcache_clean_invalidate(staging.io_buf.ptr.add(y_off), y_bytes);
             }
             let x_slice = std::slice::from_raw_parts_mut(
                 staging.io_buf.ptr.add(x_off).cast::<f32>(),
@@ -786,6 +788,7 @@ impl Mxfp4Sweep<'_> {
                     row_dst.copy_from_slice(src);
                     Ok(())
                 })?;
+            oxn::cache::dcache_clean(staging.io_buf.ptr.add(x_off), n_x * l.k * size_of::<f32>());
         }
 
         // Flatten experts whose route counts exceed MAX_R_PER_BATCH into sub-jobs.
@@ -941,6 +944,15 @@ impl Mxfp4Sweep<'_> {
                     batch_e += 1;
                     idx += 1;
                 }
+                oxn::cache::dcache_clean_nodsb(
+                    staging.io_buf.ptr.add(d_off),
+                    batch_e * size_of::<NemoMxfp4Desc>(),
+                );
+                oxn::cache::dcache_clean_nodsb(
+                    staging.io_buf.ptr.add(r_off),
+                    total_r * size_of::<NemoMxfp4Route>(),
+                );
+                oxn::cache::dcache_dsb();
             }
 
             let args = NemoMxfp4Args {
@@ -1040,6 +1052,10 @@ impl Mxfp4Sweep<'_> {
             // SAFETY: synchronous RPC completed and both possible row counts
             // fit the fixed Y mapping. Accumulated output is read only once.
             unsafe {
+                oxn::cache::dcache_clean_invalidate(
+                    staging.io_buf.ptr.add(y_off),
+                    read_rows * l.k * size_of::<f32>(),
+                );
                 let y_slice = std::slice::from_raw_parts(
                     staging.io_buf.ptr.add(y_off).cast::<f32>(),
                     read_rows * l.k,

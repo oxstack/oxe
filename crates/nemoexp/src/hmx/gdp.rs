@@ -124,6 +124,7 @@ impl HmxRuntime {
         // SAFETY: exclusive borrow of HmxRuntime on the submit thread; bounds checked above.
         unsafe {
             std::ptr::copy_nonoverlapping(src_state.as_ptr().cast::<u8>(), a.ptr, state_elems * 4);
+            oxn::cache::dcache_clean_invalidate(a.ptr, state_elems * 4);
         }
 
         let flags = if pre_norm {
@@ -179,6 +180,7 @@ impl HmxRuntime {
                 if ct * 3 * h < dst_b.len() {
                     dst_b[ct * 3 * h..].fill(0.0);
                 }
+                oxn::cache::dcache_clean(a.ptr.add(off_mixed), (off_beta + beta_bytes) - off_mixed);
             }
 
             let params = NemoGdpParams {
@@ -203,7 +205,10 @@ impl HmxRuntime {
             let timing = self.submit.install(move || ctx.nemo_gdp(&params))?;
 
             // SAFETY: OUT holds [H, ct, DV] f32 and RPC has finished.
-            let out_slice = unsafe { std::slice::from_raw_parts(o.ptr.cast::<f32>(), h * ct * dv) };
+            let out_slice = unsafe {
+                oxn::cache::dcache_clean_invalidate(o.ptr, h * ct * dv * size_of::<f32>());
+                std::slice::from_raw_parts(o.ptr.cast::<f32>(), h * ct * dv)
+            };
             if out_slice.iter().any(|v| !v.is_finite()) {
                 FAILED.store(true, Ordering::Release);
                 return Err("nonfinite GDP HVX output".into());
@@ -221,7 +226,10 @@ impl HmxRuntime {
         }
 
         // SAFETY: state slab at ACT+0 holds final [H, DK, DV] f32 after all chunks complete.
-        let st_slice = unsafe { std::slice::from_raw_parts(a.ptr.cast::<f32>(), state_elems) };
+        let st_slice = unsafe {
+            oxn::cache::dcache_clean_invalidate(a.ptr, state_elems * size_of::<f32>());
+            std::slice::from_raw_parts(a.ptr.cast::<f32>(), state_elems)
+        };
         if st_slice.iter().any(|v| !v.is_finite()) {
             FAILED.store(true, Ordering::Release);
             return Err("nonfinite GDP HVX state".into());

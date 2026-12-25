@@ -146,7 +146,13 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
     return {
         "arcade": any(
             p.startswith(("apps/oxe-arcade/", "crates/oxe-control/", "crates/fitq/", "crates/sched/"))
-            or p in {"tools/ci/sign_notarize_macos_dmg.sh", ".github/workflows/release.yml"}
+            or p in {
+                "Cargo.toml",
+                "crates/oxe-cli/src/preferences.rs",
+                "crates/oxe-cli/src/update_path.rs",
+                "tools/ci/sign_notarize_macos_dmg.sh",
+                ".github/workflows/release.yml",
+            }
             for p in cleaned
         ),
         "code": code,

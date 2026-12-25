@@ -7324,6 +7324,12 @@ impl<'a> Engine<'a> {
                                         );
                                         unsafe { std::ptr::write_unaligned(descs.add(s), desc) };
                                     }
+                                    unsafe {
+                                        oxn::cache::dcache_clean(
+                                            stg.d.ptr,
+                                            q6l.slices.len() * std::mem::size_of::<oxn::MoeDesc>(),
+                                        );
+                                    }
                                     let args = oxn::MoeFfnArgs {
                                         x_slot: stg.x.slot,
                                         x_off: 0,
