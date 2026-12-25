@@ -77,10 +77,13 @@ pub(crate) struct Controller {
     curves: [[Curve; 2]; 2],
     copy: bool,
     short_dspark: bool,
-    copy_only: bool,
     relaxed: bool,
     full_hit: bool,
     planner: crate::spec_cost::Planner,
+}
+
+fn depth_enabled(setting: Option<&std::ffi::OsStr>, short_dspark: bool) -> bool {
+    setting.map_or(short_dspark, |value| value == "1")
 }
 
 impl Controller {
@@ -91,19 +94,17 @@ impl Controller {
         allow_relaxed: bool,
     ) -> Option<Box<Self>> {
         let short_dspark = allow_relaxed && engine.relaxed_ev_depth();
-        let setting = std::env::var_os("OXE_EV_DEPTH");
         (!tuned
             && (!params.fast_mode.is_fast() || short_dspark)
             && params.sampling.temperature <= 0.
             && params.spec_depth.is_none()
             && (2..=MAX).contains(&engine.spec_max_depth())
-            && setting.as_ref().map_or(short_dspark, |v| v == "1")
+            && depth_enabled(std::env::var_os("OXE_EV_DEPTH").as_deref(), short_dspark)
             && engine.neural_copy_rounds().is_some())
         .then(|| {
             Box::new(Self {
                 relaxed: params.fast_mode.is_fast(),
                 short_dspark,
-                copy_only: setting.is_none() && !params.fast_mode.is_turbo(),
                 ..Self::default()
             })
         })
@@ -117,15 +118,6 @@ impl Controller {
         past: usize,
         engine: &E,
     ) -> usize {
-        // Automatic short strict and fast requests keep their first neural
-        // block. Only bound the probe immediately following a local copy.
-        if self.copy_only {
-            return if self.copy && past < 256 {
-                cap.min(if self.relaxed && self.full_hit { 4 } else { 5 })
-            } else {
-                cap
-            };
-        }
         // A depth of six unlocks a full-width DSpark tree. Bound short
         // relaxed probes and the first strict probe after a local copy.
         let cap = if self.short_dspark && (self.copy || self.relaxed) && past < 256 {
@@ -193,22 +185,12 @@ impl Controller {
 mod tests {
     use super::*;
     #[test]
-    fn short_automatic_probe_preserves_neural_depth_and_recovers() {
-        let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
-        for relaxed in [false, true] {
-            let mut c = Controller {
-                short_dspark: true,
-                copy_only: true,
-                relaxed,
-                ..Default::default()
-            };
-            assert_eq!(c.priced(7, 42, &engine), 7);
-            c.observe(42, true, 7, 7, 7, 10.);
-            assert_eq!(c.priced(7, 50, &engine), if relaxed { 4 } else { 5 });
-            assert_eq!(c.priced(2, 50, &engine), 2);
-            assert_eq!(c.priced(7, 256, &engine), 7);
-            c.observe(50, false, 4, 4, 1, 10.);
-            assert_eq!(c.priced(7, 52, &engine), 7);
+    fn short_default_respects_explicit_depth_setting() {
+        for qualified in [false, true] {
+            assert_eq!(depth_enabled(None, qualified), qualified);
+            assert!(depth_enabled(Some("1".as_ref()), qualified));
+            assert!(!depth_enabled(Some("0".as_ref()), qualified));
+            assert!(!depth_enabled(Some("invalid".as_ref()), qualified));
         }
     }
     #[test]
