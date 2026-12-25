@@ -1,0 +1,573 @@
+{
+ "title": "Round 10 on Apple M4 Pro",
+ "hardware": "Apple M4 Pro, 48 GiB, macOS arm64, Metal",
+ "base": "origin/main 0c06c265",
+ "source_change": "none",
+ "protocol": "release oxe-server, OXE_FORBID_FALLBACK=1, OXE_BATCH_MAX_SEQS=1, fresh process per arm, 3 rotating passes, greedy, archived v0.5.18 source SHA-256 83b5a3b26d08c0aecbe7cc98547f9d5e9d155fa1449b1334614cc1692534cfbb; plain control = 1 launch, --spec-type none",
+ "medians": {
+  "mini": {
+   "plain": {
+    "p4k": {
+     "median": 991.2,
+     "runs": [
+      991.2
+     ]
+    },
+    "prose": {
+     "median": 83.65,
+     "runs": [
+      83.65
+     ]
+    },
+    "code": {
+     "median": 82.9,
+     "runs": [
+      82.9
+     ]
+    },
+    "edit": {
+     "median": 80.72,
+     "runs": [
+      80.72
+     ]
+    },
+    "warm": {
+     "median": 81.67,
+     "runs": [
+      81.67
+     ]
+    }
+   },
+   "strict": {
+    "p4k": {
+     "median": 981.0,
+     "runs": [
+      981.0,
+      982.57,
+      979.46
+     ]
+    },
+    "prose": {
+     "median": 80.41,
+     "runs": [
+      82.96,
+      80.41,
+      76.73
+     ]
+    },
+    "code": {
+     "median": 72.25,
+     "runs": [
+      71.92,
+      72.89,
+      72.25
+     ]
+    },
+    "edit": {
+     "median": 140.76,
+     "runs": [
+      120.91,
+      140.76,
+      146.51
+     ]
+    },
+    "warm": {
+     "median": 194.41,
+     "runs": [
+      194.41,
+      193.91,
+      194.52
+     ]
+    }
+   },
+   "fast": {
+    "p4k": {
+     "median": 976.15,
+     "runs": [
+      976.57,
+      975.88,
+      976.15
+     ]
+    },
+    "prose": {
+     "median": 81.49,
+     "runs": [
+      81.49,
+      81.88,
+      76.86
+     ]
+    },
+    "code": {
+     "median": 74.01,
+     "runs": [
+      74.01,
+      74.58,
+      73.03
+     ]
+    },
+    "edit": {
+     "median": 139.64,
+     "runs": [
+      139.64,
+      140.77,
+      136.9
+     ]
+    },
+    "warm": {
+     "median": 201.49,
+     "runs": [
+      204.66,
+      201.49,
+      197.85
+     ]
+    }
+   },
+   "turbo": {
+    "p4k": {
+     "median": 973.72,
+     "runs": [
+      973.72,
+      980.1,
+      972.12
+     ]
+    },
+    "prose": {
+     "median": 81.43,
+     "runs": [
+      83.36,
+      81.43,
+      74.48
+     ]
+    },
+    "code": {
+     "median": 72.52,
+     "runs": [
+      73.6,
+      72.52,
+      71.05
+     ]
+    },
+    "edit": {
+     "median": 136.97,
+     "runs": [
+      143.31,
+      136.97,
+      132.03
+     ]
+    },
+    "warm": {
+     "median": 204.86,
+     "runs": [
+      204.25,
+      204.86,
+      205.12
+     ]
+    }
+   }
+  },
+  "qwen": {
+   "plain": {
+    "p4k": {
+     "median": 726.89,
+     "runs": [
+      726.89
+     ]
+    },
+    "p16k": {
+     "median": 743.76,
+     "runs": [
+      743.76
+     ]
+    },
+    "prose": {
+     "median": 51.62,
+     "runs": [
+      51.62
+     ]
+    },
+    "code": {
+     "median": 51.58,
+     "runs": [
+      51.58
+     ]
+    },
+    "edit": {
+     "median": 51.07,
+     "runs": [
+      51.07
+     ]
+    },
+    "warm": {
+     "median": 51.25,
+     "runs": [
+      51.25
+     ]
+    }
+   },
+   "strict": {
+    "p4k": {
+     "median": 706.27,
+     "runs": [
+      706.27,
+      707.42,
+      629.24
+     ]
+    },
+    "p16k": {
+     "median": 696.48,
+     "runs": [
+      720.31,
+      696.48,
+      689.47
+     ]
+    },
+    "prose": {
+     "median": 75.44,
+     "runs": [
+      75.44,
+      75.41,
+      76.13
+     ]
+    },
+    "code": {
+     "median": 80.05,
+     "runs": [
+      80.62,
+      80.05,
+      79.18
+     ]
+    },
+    "edit": {
+     "median": 132.05,
+     "runs": [
+      132.05,
+      135.36,
+      123.94
+     ]
+    },
+    "warm": {
+     "median": 156.23,
+     "runs": [
+      156.24,
+      156.23,
+      146.41
+     ]
+    }
+   },
+   "fast": {
+    "p4k": {
+     "median": 674.8,
+     "runs": [
+      708.94,
+      674.8,
+      638.01
+     ]
+    },
+    "p16k": {
+     "median": 693.11,
+     "runs": [
+      714.14,
+      692.22,
+      693.11
+     ]
+    },
+    "prose": {
+     "median": 73.44,
+     "runs": [
+      73.44,
+      68.99,
+      78.37
+     ]
+    },
+    "code": {
+     "median": 78.52,
+     "runs": [
+      78.52,
+      81.02,
+      73.95
+     ]
+    },
+    "edit": {
+     "median": 129.89,
+     "runs": [
+      129.89,
+      109.68,
+      139.44
+     ]
+    },
+    "warm": {
+     "median": 155.03,
+     "runs": [
+      155.03,
+      150.11,
+      162.81
+     ]
+    }
+   },
+   "turbo": {
+    "p4k": {
+     "median": 682.12,
+     "runs": [
+      675.39,
+      706.04,
+      682.12
+     ]
+    },
+    "p16k": {
+     "median": 693.68,
+     "runs": [
+      646.72,
+      693.68,
+      708.37
+     ]
+    },
+    "prose": {
+     "median": 69.86,
+     "runs": [
+      46.8,
+      75.66,
+      69.86
+     ]
+    },
+    "code": {
+     "median": 88.24,
+     "runs": [
+      89.36,
+      86.82,
+      88.24
+     ]
+    },
+    "edit": {
+     "median": 135.57,
+     "runs": [
+      135.57,
+      136.73,
+      133.18
+     ]
+    },
+    "warm": {
+     "median": 158.55,
+     "runs": [
+      158.42,
+      164.3,
+      158.55
+     ]
+    }
+   }
+  },
+  "nano": {
+   "plain": {
+    "p4k": {
+     "median": 367.94,
+     "runs": [
+      367.94
+     ]
+    },
+    "prose": {
+     "median": 23.61,
+     "runs": [
+      23.61
+     ]
+    },
+    "code": {
+     "median": 20.99,
+     "runs": [
+      20.99
+     ]
+    },
+    "edit": {
+     "median": 29.39,
+     "runs": [
+      29.39
+     ]
+    },
+    "warm": {
+     "median": 28.08,
+     "runs": [
+      28.08
+     ]
+    }
+   },
+   "strict": {
+    "p4k": {
+     "median": 344.78,
+     "runs": [
+      344.78,
+      308.86,
+      360.84
+     ]
+    },
+    "prose": {
+     "median": 34.97,
+     "runs": [
+      34.3,
+      34.97,
+      36.36
+     ]
+    },
+    "code": {
+     "median": 33.33,
+     "runs": [
+      33.29,
+      36.49,
+      33.33
+     ]
+    },
+    "edit": {
+     "median": 40.93,
+     "runs": [
+      32.24,
+      56.44,
+      40.93
+     ]
+    },
+    "warm": {
+     "median": 78.6,
+     "runs": [
+      78.6,
+      91.48,
+      74.41
+     ]
+    }
+   },
+   "fast": {
+    "p4k": {
+     "median": 350.66,
+     "runs": [
+      351.9,
+      343.34,
+      350.66
+     ]
+    },
+    "prose": {
+     "median": 34.05,
+     "runs": [
+      39.83,
+      34.05,
+      31.84
+     ]
+    },
+    "code": {
+     "median": 33.51,
+     "runs": [
+      31.89,
+      37.62,
+      33.51
+     ]
+    },
+    "edit": {
+     "median": 42.28,
+     "runs": [
+      41.85,
+      42.28,
+      52.2
+     ]
+    },
+    "warm": {
+     "median": 90.5,
+     "runs": [
+      90.5,
+      51.69,
+      91.52
+     ]
+    }
+   },
+   "turbo": {
+    "p4k": {
+     "median": 345.76,
+     "runs": [
+      308.5,
+      361.04,
+      345.76
+     ]
+    },
+    "prose": {
+     "median": 34.77,
+     "runs": [
+      34.77,
+      32.42,
+      35.36
+     ]
+    },
+    "code": {
+     "median": 33.08,
+     "runs": [
+      33.08,
+      32.55,
+      37.92
+     ]
+    },
+    "edit": {
+     "median": 38.48,
+     "runs": [
+      53.38,
+      37.03,
+      38.48
+     ]
+    },
+    "warm": {
+     "median": 82.73,
+     "runs": [
+      89.46,
+      82.73,
+      59.58
+     ]
+    }
+   }
+  }
+ },
+ "strict_vs_plain_sha256": "identical on every workload for all three models in all three passes; Qwen4 turbo differed from strict on prose (3 digests) and code (2), as relaxed modes may",
+ "klein_1024_synthetic": {
+  "runs_s": [
+   28.734,
+   29.068,
+   28.978
+  ],
+  "dit_s": [
+   27.279,
+   27.596,
+   27.518
+  ],
+  "vae_s": [
+   1.453,
+   1.469,
+   1.458
+  ],
+  "growth_bytes": 0,
+  "latent_sha256": "12b8cee19d16b36af5499b04a90bf80d17397116f343b5a72a7bacdf037445df",
+  "rgb_sha256": "7f1ba0a8ebb42e3dc3e5acc876d8f8aa27f50cb137e4ebb676c69b7046ff08db",
+  "record_to_beat_s": 28.711,
+  "beaten": false
+ },
+ "minicpm5_investigation": {
+  "plain_control_prose_code": [
+   83.65,
+   82.9
+  ],
+  "v099_plain_control_prose_code": [
+   107.19,
+   101.38
+  ],
+  "v099_plain_reproduced": false,
+  "first_draft_call_ms_wall": "116-128",
+  "first_draft_call_ms_gpu": "7.8-11.6",
+  "draft_warmup_at_load_removed_penalty": false,
+  "code_after_4k_request_vs_code_alone": [
+   71.6,
+   78.1
+  ],
+  "idle_gap_3s_penalty_pct": "about 5 for plain and strict",
+  "env_sweep_conf_thresh_tree": "all within noise",
+  "faster_guard_trigger": {
+   "prose": [
+    80.5,
+    75.8
+   ],
+   "code": [
+    72.6,
+    72.5
+   ],
+   "kept": false
+  }
+ }
+}
