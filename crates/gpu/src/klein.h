@@ -110,7 +110,9 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
         *bad = 0;
         auto &g = *p->gpu;
         auto cmd = [g.queue commandBuffer];
-        auto enc = [cmd computeCommandEncoder];
+        auto enc = [cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        auto sync = [&] { [enc memoryBarrierWithScope:MTLBarrierScopeBuffers]; };
+        const size_t element = p->relaxed ? 2 : 4;
         if (!enc)
             return false;
         using Shape = std::array<unsigned, 4>;
@@ -128,62 +130,82 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
         };
         [enc setBuffer:p->bad offset:0 atIndex:5];
         auto gemm = [&](Buffer x, unsigned wi, Buffer y, size_t m, unsigned k, unsigned n,
-                        size_t off = 0) {
+                        size_t off = 0, size_t dst = 0) {
             const unsigned tile = wi >= 2 && g.kgemm64 ? 64 : 32;
             launch(wi < 2 ? g.kembed : (tile == 64 ? g.kgemm64 : g.kgemm), x, p->weights[wi], y,
-                   {k, n, wi < 2 ? InputCount : 0u, wi < 2 ? k * n : 0u}, n / tile, m / tile, off);
+                   {k, n, wi < 2 ? InputCount : 0u, wi < 2 ? k * n : 0u}, n / tile, m / tile, off, 0, dst);
         };
         auto residual = [&](size_t start, size_t m, size_t mod, bool add = true) {
-            launch(g.kres, p->projected, p->mods, p->hidden, {unsigned(add)}, H / 1024, m, 0,
+            launch(g.kres, p->projected, p->mods, p->hidden, {unsigned(add)}, H / 1024, m, start * H * element,
                    mod * H * 4, start * H * 4);
         };
         auto norm = [&](size_t start, size_t m, size_t mod) {
-            launch(g.knorm, p->hidden, p->mods, p->normalized, {}, m, 1, start * H * 4, mod * H * 4);
+            launch(g.knorm, p->hidden, p->mods, p->normalized, {}, m, 1, start * H * 4, mod * H * 4, start * H * 2);
         };
         auto rope = [&](size_t start, size_t m, unsigned wi, unsigned stride) {
             [enc setBuffer:p->pe offset:start * 256 * 4 atIndex:4];
-            launch(g.krope, p->projected, p->weights[wi], p->qkv, {stride}, m, 24, 0, 0,
+            launch(g.krope, p->projected, p->weights[wi], p->qkv, {stride}, m, 24, start * stride * element, 0,
                    start * 3 * H * 2);
         };
         auto flash = [&](unsigned stride) {
             launch(g.kflash, p->qkv, p->bad, p->joined, {stride}, N / 32, 24);
         };
+        // Text and image have disjoint slices in each stage. Synchronize
+        // only between stages, including before scratch is reused.
         gemm(p->input, 0, p->projected, T, 7680, H);
-        residual(0, T, 0, false);
-        gemm(p->input, 1, p->projected, I, 128, H, T * 7680 * 2);
-        residual(T, I, 0, false);
+        gemm(p->input, 1, p->projected, I, 128, H, T * 7680 * 2, T * H * element);
+        sync();
+        residual(0, N, 0, false);
         unsigned wi = 3;
         for (unsigned block = 0; block < p->doubles; block++, wi += 10) {
-            for (unsigned s = 0; s < 2; s++) {
-                size_t start = s ? T : 0, m = s ? I : T;
-                norm(start, m, s * 6);
-                gemm(p->normalized, wi + s * 5, p->projected, m, H, 3 * H);
-                rope(start, m, wi + s * 5 + 1, 3 * H);
-            }
+            auto both = [&](auto op) {
+                sync();
+                op(0, T, wi, 0);
+                op(T, I, wi + 5, 6);
+            };
+            both([&](size_t start, size_t m, unsigned, unsigned mod) { norm(start, m, mod); });
+            both([&](size_t start, size_t m, unsigned base, unsigned) {
+                gemm(p->normalized, base, p->projected, m, H, 3 * H,
+                     start * H * 2, start * 3 * H * element);
+            });
+            both([&](size_t start, size_t m, unsigned base, unsigned) { rope(start, m, base + 1, 3 * H); });
+            sync();
             flash(H);
-            for (unsigned s = 0; s < 2; s++) {
-                size_t start = s ? T : 0, m = s ? I : T;
-                unsigned base = wi + s * 5;
-                gemm(p->joined, base + 2, p->projected, m, H, H, start * H * 2);
-                residual(start, m, s * 6 + 2);
-                norm(start, m, s * 6 + 3);
-                gemm(p->normalized, base + 3, p->projected, m, H, 6 * H);
-                launch(g.kgate, p->projected, p->bad, p->qkv, {6 * H, 0, 3 * H, 0}, 3 * H / 1024, m);
-                gemm(p->qkv, base + 4, p->projected, m, 3 * H, H);
-                residual(start, m, s * 6 + 5);
-            }
+            both([&](size_t start, size_t m, unsigned base, unsigned) {
+                gemm(p->joined, base + 2, p->projected, m, H, H, start * H * 2, start * H * element);
+            });
+            both([&](size_t start, size_t m, unsigned, unsigned mod) { residual(start, m, mod + 2); });
+            both([&](size_t start, size_t m, unsigned, unsigned mod) { norm(start, m, mod + 3); });
+            both([&](size_t start, size_t m, unsigned base, unsigned) {
+                gemm(p->normalized, base + 3, p->projected, m, H, 6 * H,
+                     start * H * 2, start * 6 * H * element);
+            });
+            sync();
+            launch(g.kgate, p->projected, p->bad, p->qkv, {6 * H, 0, 3 * H, 0}, 3 * H / 1024, N);
+            both([&](size_t start, size_t m, unsigned base, unsigned) {
+                gemm(p->qkv, base + 4, p->projected, m, 3 * H, H, start * 3 * H * 2, start * H * element);
+            });
+            both([&](size_t start, size_t m, unsigned, unsigned mod) { residual(start, m, mod + 5); });
         }
         for (unsigned block = 0; block < p->singles; block++, wi += 3) {
+            sync();
             norm(0, N, 12);
+            sync();
             gemm(p->normalized, wi, p->projected, N, H, 9 * H);
+            sync();
             rope(0, N, wi + 1, 9 * H);
+            sync();
             flash(4 * H);
             launch(g.kgate, p->projected, p->bad, p->joined, {9 * H, 3 * H, 4 * H, H}, 3 * H / 1024, N);
+            sync();
             gemm(p->joined, wi + 2, p->projected, N, 4 * H, H);
+            sync();
             residual(0, N, 14);
         }
+        sync();
         norm(T, I, 15);
-        gemm(p->normalized, 2, p->projected, I, H, 128);
+        sync();
+        gemm(p->normalized, 2, p->projected, I, H, 128, T * H * 2);
         [enc endEncoding];
         [cmd commit];
         [cmd waitUntilCompleted];

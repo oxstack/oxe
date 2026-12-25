@@ -697,9 +697,8 @@ fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {
             model.context,
             flash,
             std::env::var("OXE_MINI_METAL_UNRETAINED")
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref()
-                == Ok("on"),
+                .map(|v| v.trim().eq_ignore_ascii_case("on"))
+                .unwrap_or(true),
         )
     };
     if model.session.is_null() {
@@ -827,7 +826,14 @@ impl model::engine::MiniBackend for MiniMetalSession<'_> {
             return false;
         }
         let shape = [
-            n, pending, b.context, b.stride, b.start, b.end, b.position, 0,
+            n,
+            pending,
+            b.context,
+            b.stride,
+            b.start,
+            b.end,
+            b.position,
+            usize::from(b.warmup),
         ]
         .map(|x| x as u32);
         let lease = &mut self.draft;

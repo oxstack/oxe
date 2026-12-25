@@ -764,6 +764,15 @@ fn main() -> Result<(), String> {
             };
             if gpu {
                 oxe_metal::moe::attach(&mut e)?;
+                if let Some(d) = &mut draft {
+                    // Exercise server startup twice. Preparing an empty prefix
+                    // must reuse the lease and never count as a real proposal.
+                    d.model.prepare_metal_draft(&e)?;
+                    let before = allocated();
+                    d.model.prepare_metal_draft(&e)?;
+                    assert_eq!(allocated(), before);
+                    assert_eq!(d.model.metal_rounds, 0);
+                }
             }
             let prompt = match workload {
                 "prose" => &prose,

@@ -1,0 +1,3470 @@
+{
+  "hardware": "Apple M4 Pro",
+  "os": "macOS arm64",
+  "memory_gib": 48,
+  "base": "3216b535",
+  "forbid_fallback": 1,
+  "exactness": false,
+  "fixture_sha256": "83b5a3b26d08c0aecbe7cc98547f9d5e9d155fa1449b1334614cc1692534cfbb",
+  "klein": {
+    "latent_sha256": "12b8cee19d16b36af5499b04a90bf80d17397116f343b5a72a7bacdf037445df",
+    "rgb_sha256": "7f1ba0a8ebb42e3dc3e5acc876d8f8aa27f50cb137e4ebb676c69b7046ff08db",
+    "sweep": [
+      {
+        "group_n": 8,
+        "panel_stride": 40,
+        "seconds": 30.111736583
+      },
+      {
+        "group_n": 8,
+        "panel_stride": 32,
+        "seconds": 28.890053625
+      },
+      {
+        "group_n": 4,
+        "panel_stride": 32,
+        "seconds": 29.386634
+      },
+      {
+        "group_n": 16,
+        "panel_stride": 32,
+        "seconds": 28.71585775
+      },
+      {
+        "group_n": 4,
+        "panel_stride": 40,
+        "seconds": 30.285674416
+      },
+      {
+        "group_n": 16,
+        "panel_stride": 40,
+        "seconds": 29.818515292
+      }
+    ],
+    "abba": [
+      {
+        "arm": "A",
+        "seconds": 29.167824125,
+        "dit_s": 27.714146542,
+        "vae_s": 1.451189125,
+        "growth_bytes": 0
+      },
+      {
+        "arm": "B",
+        "seconds": 28.719911083,
+        "dit_s": 27.258496542,
+        "vae_s": 1.458824042,
+        "growth_bytes": 0
+      },
+      {
+        "arm": "B",
+        "seconds": 28.896830333,
+        "dit_s": 27.467736833,
+        "vae_s": 1.426719,
+        "growth_bytes": 0
+      },
+      {
+        "arm": "A",
+        "seconds": 29.141184667,
+        "dit_s": 27.515143708,
+        "vae_s": 1.623268667,
+        "growth_bytes": 0
+      }
+    ]
+  },
+  "draft": {
+    "baseline": {
+      "enc_ms": -0.2203,
+      "commit_ms": 0,
+      "kernel_start_ms": 0.0287,
+      "kernel_end_ms": 105.7485,
+      "gpu_start_ms": 106.1515,
+      "gpu_end_ms": 116.8504,
+      "rows": 7,
+      "pending": 0,
+      "gpu_ms": 10.6989,
+      "wall_ms": 117.3252,
+      "allocated": 9594224640
+    },
+    "candidate": [
+      {
+        "bind": {
+          "bind_ms": 12.5204,
+          "packed_bytes": 222467072
+        },
+        "warmup": {
+          "enc_ms": -0.2426,
+          "commit_ms": 0,
+          "kernel_start_ms": 0.0288,
+          "kernel_end_ms": 4.8621,
+          "gpu_start_ms": 5.2401,
+          "gpu_end_ms": 16.636,
+          "rows": 7,
+          "pending": 0,
+          "gpu_ms": 11.3959,
+          "wall_ms": 16.9859,
+          "allocated": 9594339328,
+          "warmup": 1
+        },
+        "drafts": [
+          {
+            "enc_ms": -0.1389,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0115,
+            "kernel_end_ms": 0.6263,
+            "gpu_start_ms": 0.6577,
+            "gpu_end_ms": 13.4561,
+            "rows": 7,
+            "pending": 0,
+            "gpu_ms": 12.7984,
+            "wall_ms": 13.6863,
+            "allocated": 9594339328,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0443,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.018,
+            "kernel_end_ms": 0.0795,
+            "gpu_start_ms": 0.1073,
+            "gpu_end_ms": 3.2791,
+            "rows": 7,
+            "pending": 2,
+            "gpu_ms": 3.1718,
+            "wall_ms": 3.4026,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0193,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0072,
+            "kernel_end_ms": 0.0307,
+            "gpu_start_ms": 0.058,
+            "gpu_end_ms": 3.1637,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1057,
+            "wall_ms": 3.2579,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0157,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0062,
+            "kernel_end_ms": 0.0277,
+            "gpu_start_ms": 0.056,
+            "gpu_end_ms": 3.1515,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.0955,
+            "wall_ms": 3.2372,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0159,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0061,
+            "kernel_end_ms": 0.0476,
+            "gpu_start_ms": 0.0582,
+            "gpu_end_ms": 3.1596,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1014,
+            "wall_ms": 3.2462,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0151,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0075,
+            "kernel_end_ms": 0.0315,
+            "gpu_start_ms": 0.0601,
+            "gpu_end_ms": 3.1636,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1035,
+            "wall_ms": 3.2501,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0156,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.007,
+            "kernel_end_ms": 0.0309,
+            "gpu_start_ms": 0.0595,
+            "gpu_end_ms": 3.1665,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1069,
+            "wall_ms": 3.2586,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0157,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0071,
+            "kernel_end_ms": 0.0309,
+            "gpu_start_ms": 0.06,
+            "gpu_end_ms": 3.1627,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1027,
+            "wall_ms": 3.2479,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.036,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0095,
+            "kernel_end_ms": 0.0355,
+            "gpu_start_ms": 0.0635,
+            "gpu_end_ms": 3.3039,
+            "rows": 7,
+            "pending": 5,
+            "gpu_ms": 3.2404,
+            "wall_ms": 3.4168,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0403,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0231,
+            "kernel_end_ms": 0.0765,
+            "gpu_start_ms": 0.1018,
+            "gpu_end_ms": 3.1284,
+            "rows": 7,
+            "pending": 0,
+            "gpu_ms": 3.0266,
+            "wall_ms": 3.2321,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0408,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0072,
+            "kernel_end_ms": 0.0566,
+            "gpu_start_ms": 0.0591,
+            "gpu_end_ms": 3.4733,
+            "rows": 7,
+            "pending": 8,
+            "gpu_ms": 3.4142,
+            "wall_ms": 3.6212,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0416,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0171,
+            "kernel_end_ms": 0.0635,
+            "gpu_start_ms": 0.0896,
+            "gpu_end_ms": 3.3985,
+            "rows": 7,
+            "pending": 6,
+            "gpu_ms": 3.3088,
+            "wall_ms": 3.4992,
+            "allocated": 9855664128,
+            "warmup": 0
+          }
+        ]
+      },
+      {
+        "bind": {
+          "bind_ms": 15.4294,
+          "packed_bytes": 222467072
+        },
+        "warmup": {
+          "enc_ms": -0.3128,
+          "commit_ms": 0,
+          "kernel_start_ms": 0.0411,
+          "kernel_end_ms": 4.2389,
+          "gpu_start_ms": 4.2943,
+          "gpu_end_ms": 15.6803,
+          "rows": 7,
+          "pending": 0,
+          "gpu_ms": 11.386,
+          "wall_ms": 16.0915,
+          "allocated": 9594339328,
+          "warmup": 1
+        },
+        "drafts": [
+          {
+            "enc_ms": -0.158,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0222,
+            "kernel_end_ms": 0.595,
+            "gpu_start_ms": 0.6253,
+            "gpu_end_ms": 13.653,
+            "rows": 7,
+            "pending": 0,
+            "gpu_ms": 13.0277,
+            "wall_ms": 13.9866,
+            "allocated": 9594339328,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0449,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0144,
+            "kernel_end_ms": 0.0475,
+            "gpu_start_ms": 0.0777,
+            "gpu_end_ms": 3.2522,
+            "rows": 7,
+            "pending": 2,
+            "gpu_ms": 3.1745,
+            "wall_ms": 3.3865,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0227,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0137,
+            "kernel_end_ms": 0.044,
+            "gpu_start_ms": 0.072,
+            "gpu_end_ms": 3.1759,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1039,
+            "wall_ms": 3.2782,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0274,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0128,
+            "kernel_end_ms": 0.0424,
+            "gpu_start_ms": 0.0695,
+            "gpu_end_ms": 3.1651,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.0956,
+            "wall_ms": 3.2713,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0228,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0084,
+            "kernel_end_ms": 0.032,
+            "gpu_start_ms": 0.0622,
+            "gpu_end_ms": 3.2882,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.2259,
+            "wall_ms": 3.4215,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0275,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0075,
+            "kernel_end_ms": 0.0316,
+            "gpu_start_ms": 0.0602,
+            "gpu_end_ms": 3.2924,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.2322,
+            "wall_ms": 3.4937,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0206,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.009,
+            "kernel_end_ms": 0.034,
+            "gpu_start_ms": 0.0658,
+            "gpu_end_ms": 3.3009,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.235,
+            "wall_ms": 3.436,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0246,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0076,
+            "kernel_end_ms": 0.0309,
+            "gpu_start_ms": 0.0685,
+            "gpu_end_ms": 3.3331,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.2646,
+            "wall_ms": 3.4628,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0336,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.007,
+            "kernel_end_ms": 0.0303,
+            "gpu_start_ms": 0.062,
+            "gpu_end_ms": 3.4268,
+            "rows": 7,
+            "pending": 5,
+            "gpu_ms": 3.3648,
+            "wall_ms": 3.5653,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0165,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0064,
+            "kernel_end_ms": 0.0192,
+            "gpu_start_ms": 0.0753,
+            "gpu_end_ms": 3.2163,
+            "rows": 7,
+            "pending": 0,
+            "gpu_ms": 3.141,
+            "wall_ms": 3.339,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0464,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0173,
+            "kernel_end_ms": 0.0588,
+            "gpu_start_ms": 0.0874,
+            "gpu_end_ms": 3.3467,
+            "rows": 7,
+            "pending": 8,
+            "gpu_ms": 3.2593,
+            "wall_ms": 3.4633,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0285,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0077,
+            "kernel_end_ms": 0.0297,
+            "gpu_start_ms": 0.0581,
+            "gpu_end_ms": 3.359,
+            "rows": 7,
+            "pending": 6,
+            "gpu_ms": 3.3009,
+            "wall_ms": 3.4554,
+            "allocated": 9855664128,
+            "warmup": 0
+          }
+        ]
+      },
+      {
+        "bind": {
+          "bind_ms": 11.348,
+          "packed_bytes": 222467072
+        },
+        "warmup": {
+          "enc_ms": -0.2465,
+          "commit_ms": 0,
+          "kernel_start_ms": 0.0329,
+          "kernel_end_ms": 3.9619,
+          "gpu_start_ms": 4.0081,
+          "gpu_end_ms": 16.6612,
+          "rows": 7,
+          "pending": 0,
+          "gpu_ms": 12.6531,
+          "wall_ms": 17.0236,
+          "allocated": 9594339328,
+          "warmup": 1
+        },
+        "drafts": [
+          {
+            "enc_ms": -0.1456,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0276,
+            "kernel_end_ms": 2.0472,
+            "gpu_start_ms": 2.0778,
+            "gpu_end_ms": 13.6341,
+            "rows": 7,
+            "pending": 0,
+            "gpu_ms": 11.5563,
+            "wall_ms": 13.8775,
+            "allocated": 9594339328,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0557,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0202,
+            "kernel_end_ms": 0.0767,
+            "gpu_start_ms": 0.4797,
+            "gpu_end_ms": 3.6768,
+            "rows": 7,
+            "pending": 2,
+            "gpu_ms": 3.1971,
+            "wall_ms": 3.8246,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0393,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0229,
+            "kernel_end_ms": 0.079,
+            "gpu_start_ms": 0.1029,
+            "gpu_end_ms": 3.2642,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1613,
+            "wall_ms": 3.374,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0401,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.023,
+            "kernel_end_ms": 0.0778,
+            "gpu_start_ms": 0.1031,
+            "gpu_end_ms": 3.2191,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.116,
+            "wall_ms": 3.3399,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.04,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.032,
+            "kernel_end_ms": 0.1047,
+            "gpu_start_ms": 0.1145,
+            "gpu_end_ms": 3.2478,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1334,
+            "wall_ms": 3.3691,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0393,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0236,
+            "kernel_end_ms": 0.078,
+            "gpu_start_ms": 0.1035,
+            "gpu_end_ms": 3.2321,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1286,
+            "wall_ms": 3.3499,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0395,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.017,
+            "kernel_end_ms": 0.0642,
+            "gpu_start_ms": 0.0916,
+            "gpu_end_ms": 3.2028,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.1112,
+            "wall_ms": 3.2993,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0358,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0173,
+            "kernel_end_ms": 0.0609,
+            "gpu_start_ms": 0.0871,
+            "gpu_end_ms": 3.2091,
+            "rows": 7,
+            "pending": 1,
+            "gpu_ms": 3.122,
+            "wall_ms": 3.3329,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0453,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0159,
+            "kernel_end_ms": 0.0679,
+            "gpu_start_ms": 0.0937,
+            "gpu_end_ms": 3.333,
+            "rows": 7,
+            "pending": 5,
+            "gpu_ms": 3.2393,
+            "wall_ms": 3.4634,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0771,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0267,
+            "kernel_end_ms": 0.0896,
+            "gpu_start_ms": 0.114,
+            "gpu_end_ms": 3.1274,
+            "rows": 7,
+            "pending": 0,
+            "gpu_ms": 3.0134,
+            "wall_ms": 3.266,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0429,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0098,
+            "kernel_end_ms": 0.0634,
+            "gpu_start_ms": 0.065,
+            "gpu_end_ms": 3.3757,
+            "rows": 7,
+            "pending": 8,
+            "gpu_ms": 3.3108,
+            "wall_ms": 3.5054,
+            "allocated": 9855664128,
+            "warmup": 0
+          },
+          {
+            "enc_ms": -0.0277,
+            "commit_ms": 0,
+            "kernel_start_ms": 0.0059,
+            "kernel_end_ms": 0.0279,
+            "gpu_start_ms": 0.0574,
+            "gpu_end_ms": 3.4915,
+            "rows": 7,
+            "pending": 6,
+            "gpu_ms": 3.4342,
+            "wall_ms": 3.6235,
+            "allocated": 9855664128,
+            "warmup": 0
+          }
+        ]
+      }
+    ]
+  },
+  "http": {
+    "mini": {
+      "medians": {
+        "plain": {
+          "p4k": 998.32,
+          "prose": 73.05,
+          "code": 91.31,
+          "edit": 99.08,
+          "warm": 104.2
+        },
+        "strict": {
+          "p4k": 981.44,
+          "prose": 91.1,
+          "code": 73.27,
+          "edit": 83.55,
+          "warm": 208.84
+        },
+        "fast": {
+          "p4k": 982.79,
+          "prose": 87.57,
+          "code": 56.8,
+          "edit": 109.44,
+          "warm": 174.86
+        },
+        "turbo": {
+          "p4k": 980.09,
+          "prose": 94.53,
+          "code": 69.31,
+          "edit": 134.12,
+          "warm": 170.0
+        }
+      },
+      "strict_mismatches": [],
+      "unstable_plain": [],
+      "runs": [
+        {
+          "pass": 1,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 998.3173096081061,
+              "dps": 34.85507425143246,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1cdf24f6f701d2028efbaec6c64b307c1badb5319a639f1a01b5345d900b0f4f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 262.3941981494059,
+              "dps": 65.34244277909451,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fed24ae5fe50962bad3be201033cfd42cbbd145b08ea000f4fe7e19cde161448",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 295.39800191314515,
+              "dps": 84.11519391805089,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "a342e91199fcd3358728a3bb4f030c5775327509f7ab0e16beebb29570166f28",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 963.6134228997141,
+              "dps": 109.07305823138293,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 105.78950755773246,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 1005.1066541626722,
+              "dps": 84.09783333798083,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1cdf24f6f701d2028efbaec6c64b307c1badb5319a639f1a01b5345d900b0f4f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 228.0664243460908,
+              "dps": 80.36750341456093,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fed24ae5fe50962bad3be201033cfd42cbbd145b08ea000f4fe7e19cde161448",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 248.40226253361885,
+              "dps": 91.31306692127794,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "a342e91199fcd3358728a3bb4f030c5775327509f7ab0e16beebb29570166f28",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 954.0196265517833,
+              "dps": 72.35180841647508,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 104.19545908515747,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 997.3637491940631,
+              "dps": 73.71550021006038,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1cdf24f6f701d2028efbaec6c64b307c1badb5319a639f1a01b5345d900b0f4f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 269.6852696211772,
+              "dps": 73.05128039170681,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fed24ae5fe50962bad3be201033cfd42cbbd145b08ea000f4fe7e19cde161448",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 287.11763467898663,
+              "dps": 103.61895119223847,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "a342e91199fcd3358728a3bb4f030c5775327509f7ab0e16beebb29570166f28",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 967.3220076458293,
+              "dps": 99.08018200893198,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 99.71777361541596,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 981.7860923349955,
+              "dps": 30.93443066781454,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1cdf24f6f701d2028efbaec6c64b307c1badb5319a639f1a01b5345d900b0f4f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 211.24575490103024,
+              "dps": 82.50343567832535,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fed24ae5fe50962bad3be201033cfd42cbbd145b08ea000f4fe7e19cde161448",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 292.940792671154,
+              "dps": 73.26742294875885,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "a342e91199fcd3358728a3bb4f030c5775327509f7ab0e16beebb29570166f28",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 929.1896955414963,
+              "dps": 83.98059106713973,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 208.83817855582691,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 982.8152005219341,
+              "dps": 39.822556289222206,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 267.6376896594624,
+              "dps": 41.879746796712965,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "70a7b86cf7b4259c8b0a14666891675c4b1e2e50731a2bca6dc22d8b9c8b65ba",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 130.0758051342759,
+              "dps": 56.798852196583056,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "01e680458f83e76e2505ac7ff2e9131798781ac6cc3a94b824668814e6bfa687",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 933.4748422950994,
+              "dps": 109.44144562628264,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 202.47648781331458,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 977.1380081813728,
+              "dps": 43.499750958148454,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "71109d140ed904d0b2ff4090765d0ac415b3fedb334a050583e906a3fa1091d9",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 262.16990658148876,
+              "dps": 94.52798365256682,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "c274df5db3f6d0cbb68b8bfe523aa9663f9dfa78067153f0bdae55fcea568a38",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 250.39687620336332,
+              "dps": 67.86480809026693,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "f8b43ebd08e75b68302ed5760aba182be165b86223dbb7e10f89f121bc5af688",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 917.7907745665646,
+              "dps": 113.19238866670051,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 201.24275260780342,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 982.7907641049766,
+              "dps": 24.842097418285025,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 225.08700140151828,
+              "dps": 87.56640060106125,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "a1e7544363647324b41412ff04f1dd7e9aaaedbce5e231de03906298059dd1ad",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 287.80037119706964,
+              "dps": 75.541089623647,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "93f4490baed7fbfd527d3c4da3045cdc893d82d46f4b297803aac6c891598d08",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 934.5312018012027,
+              "dps": 131.36111495483007,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 161.63475600774353,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 982.4519533833026,
+              "dps": 52.277607055041464,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "71109d140ed904d0b2ff4090765d0ac415b3fedb334a050583e906a3fa1091d9",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 272.03009822615803,
+              "dps": 96.8977210488724,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "c274df5db3f6d0cbb68b8bfe523aa9663f9dfa78067153f0bdae55fcea568a38",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 291.9101100233752,
+              "dps": 69.30638189031276,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "f8b43ebd08e75b68302ed5760aba182be165b86223dbb7e10f89f121bc5af688",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 941.5514531595746,
+              "dps": 134.1227638077459,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 169.99574378468867,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 981.4360978714147,
+              "dps": 37.70234452135444,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1cdf24f6f701d2028efbaec6c64b307c1badb5319a639f1a01b5345d900b0f4f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 272.1281285359117,
+              "dps": 91.10088479955046,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fed24ae5fe50962bad3be201033cfd42cbbd145b08ea000f4fe7e19cde161448",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 294.6504207139246,
+              "dps": 75.56812471567582,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "a342e91199fcd3358728a3bb4f030c5775327509f7ab0e16beebb29570166f28",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 939.0547425095513,
+              "dps": 83.26484344605284,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 208.04397883277343,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 980.0898315979072,
+              "dps": 48.99531219513217,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "71109d140ed904d0b2ff4090765d0ac415b3fedb334a050583e906a3fa1091d9",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 188.79724356024403,
+              "dps": 88.44131594805076,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "c274df5db3f6d0cbb68b8bfe523aa9663f9dfa78067153f0bdae55fcea568a38",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 294.04230068479643,
+              "dps": 72.19945643502082,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "f8b43ebd08e75b68302ed5760aba182be165b86223dbb7e10f89f121bc5af688",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 944.1943587145689,
+              "dps": 138.28971926957945,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 156.79801570020493,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 975.8235700960203,
+              "dps": 33.19369148416384,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1cdf24f6f701d2028efbaec6c64b307c1badb5319a639f1a01b5345d900b0f4f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 267.85013570627126,
+              "dps": 94.45600151339767,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fed24ae5fe50962bad3be201033cfd42cbbd145b08ea000f4fe7e19cde161448",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 291.80427891183535,
+              "dps": 46.86309829699855,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "a342e91199fcd3358728a3bb4f030c5775327509f7ab0e16beebb29570166f28",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 892.6340094888848,
+              "dps": 83.54749326268227,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 213.82429767905973,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 979.9039154306635,
+              "dps": 41.34319631439254,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 280.6012474496745,
+              "dps": 93.1035655557549,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "70a7b86cf7b4259c8b0a14666891675c4b1e2e50731a2bca6dc22d8b9c8b65ba",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 286.36138807174655,
+              "dps": 54.22566331141884,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "93f4490baed7fbfd527d3c4da3045cdc893d82d46f4b297803aac6c891598d08",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 920.6473905911656,
+              "dps": 79.52031576205306,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 174.85914788268454,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "e0a02fff9f071db7655d80812844029b96c3e32275204aab804f781c568dd4c0",
+              "ntok": 192
+            }
+          }
+        }
+      ]
+    },
+    "metal": {
+      "medians": {
+        "plain": {
+          "p4k": 1005.64,
+          "prose": 82.72,
+          "code": 82.01,
+          "edit": 79.74,
+          "warm": 79.39
+        },
+        "strict": {
+          "p4k": 962.56,
+          "prose": 73.05,
+          "code": 73.72,
+          "edit": 136.8,
+          "warm": 231.83
+        },
+        "fast": {
+          "p4k": 977.82,
+          "prose": 73.13,
+          "code": 73.24,
+          "edit": 134.26,
+          "warm": 231.84
+        },
+        "turbo": {
+          "p4k": 979.32,
+          "prose": 72.85,
+          "code": 72.64,
+          "edit": 131.08,
+          "warm": 231.94
+        }
+      },
+      "strict_mismatches": [],
+      "unstable_plain": [],
+      "runs": [
+        {
+          "pass": 1,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 997.9050632566381,
+              "dps": 62.33040985044475,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 62.798476744448465,
+              "dps": 83.42069603743097,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 323.2335104995794,
+              "dps": 81.97692477656486,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 967.2052957195754,
+              "dps": 79.46339445789384,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 79.36783381472858,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 1005.6443920148532,
+              "dps": 64.07925803227867,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 289.1200502071423,
+              "dps": 82.72405798988778,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 326.84644171787164,
+              "dps": 83.07856810127106,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 963.8317554819197,
+              "dps": 79.73636612440254,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 79.38794103783029,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 1005.7823688066176,
+              "dps": 64.25603349872645,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 287.3951392806207,
+              "dps": 82.59793962446689,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 328.9272850692497,
+              "dps": 82.0116605778237,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 964.1038064201173,
+              "dps": 80.80888855686163,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 79.55566365218186,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 983.3935299740255,
+              "dps": 37.33856993085804,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 294.8664452195091,
+              "dps": 73.92553137124727,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 304.20424018260496,
+              "dps": 73.71609737478492,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 724.2673936214877,
+              "dps": 134.98128848251943,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 230.80746741064377,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 977.8229333777118,
+              "dps": 37.68152449589682,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 294.35516570503285,
+              "dps": 73.13101338718792,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 252.95758002566004,
+              "dps": 73.24149460255961,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 941.2009522889314,
+              "dps": 131.94497894378043,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 221.69334836369586,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 977.9612808153084,
+              "dps": 37.48742578752698,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 302.205391060859,
+              "dps": 72.84951640957183,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 329.9129854500875,
+              "dps": 73.94388918167974,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 805.039179021078,
+              "dps": 131.07861798395143,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 231.93749043031352,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 977.4541427323312,
+              "dps": 37.74158206077736,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 278.16018767120164,
+              "dps": 73.5745382563575,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 272.31872431055785,
+              "dps": 74.19328138103373,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 942.7307452563126,
+              "dps": 145.4859479351075,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 232.2919483244348,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 979.3204138349465,
+              "dps": 37.991353610754906,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 265.925306800104,
+              "dps": 73.9873505375896,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 326.8726459597798,
+              "dps": 72.22797090912476,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 888.6972597627529,
+              "dps": 132.68652870757154,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 231.73458244839088,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 931.0422405295121,
+              "dps": 37.33688720138189,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 301.12805203161497,
+              "dps": 72.75841725715973,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 328.7823750230008,
+              "dps": 73.85533607556565,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 941.0889193025595,
+              "dps": 136.80494082843228,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 231.8313966852865,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 988.8253501408294,
+              "dps": 37.5118360246331,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 300.59002440152244,
+              "dps": 72.11597376746072,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 326.9034082823044,
+              "dps": 72.63762851682546,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 945.1083611684011,
+              "dps": 129.6082292833462,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 232.12590232325311,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 962.5567915527616,
+              "dps": 37.25155414284211,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 292.9036073724534,
+              "dps": 73.05091563612794,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 323.3784225747537,
+              "dps": 72.85346516153284,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 913.3860535798949,
+              "dps": 142.0121713883565,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 232.24824313125063,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 979.5386294520007,
+              "dps": 37.56481949003703,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1f42bfa28853787d76be0a2ee45763a67176c76d67f49d09f86a9fcac74bdee1",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 299.77294354144766,
+              "dps": 72.66928350611153,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "650da3a9961553e3677b0a00ed8d1750e4443459029b6514e855bbf5129c05f2",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 328.6989692142264,
+              "dps": 72.30811572733151,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "b836f180fec933d9da5c585bead89c9c19ea20f99e027493eee6a69216fa6847",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 924.8337015407086,
+              "dps": 134.25769129116094,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 231.83587558818977,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 983,
+              "sha": "2b6fc9e14cb32c03c9037808a5f8c9e35ca7cc6428282058e05f4139c4a9971e",
+              "ntok": 192
+            }
+          }
+        }
+      ]
+    },
+    "nano": {
+      "medians": {
+        "plain": {
+          "p4k": 372.91,
+          "prose": 30.27,
+          "code": 25.72,
+          "edit": 27.66,
+          "warm": 26.12
+        },
+        "strict": {
+          "p4k": 348.72,
+          "prose": 37.31,
+          "code": 35.38,
+          "edit": 53.31,
+          "warm": 59.23
+        },
+        "fast": {
+          "p4k": 332.68,
+          "prose": 39.04,
+          "code": 37.99,
+          "edit": 49.39,
+          "warm": 77.61
+        },
+        "turbo": {
+          "p4k": 341.81,
+          "prose": 38.88,
+          "code": 34.43,
+          "edit": 40.39,
+          "warm": 73.57
+        }
+      },
+      "strict_mismatches": [],
+      "unstable_plain": [],
+      "runs": [
+        {
+          "pass": 1,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 373.1257074605408,
+              "dps": 24.6968442304526,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 197.27288502461343,
+              "dps": 29.504508086453125,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 211.57396427562546,
+              "dps": 25.720876113285144,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 393.3699270074609,
+              "dps": 27.65691216204757,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 21.897593151094167,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 372.9098306123555,
+              "dps": 25.247044629575946,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 194.56091136827405,
+              "dps": 30.354730603798235,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 220.21534519814088,
+              "dps": 29.278098614400257,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 392.7063996085093,
+              "dps": 26.027280903324026,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 26.116752446847627,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 358.55175422879176,
+              "dps": 23.127764547070285,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 185.89234874941337,
+              "dps": 30.267329987310273,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 204.04765119147723,
+              "dps": 20.983050794101995,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 384.69436688263806,
+              "dps": 28.02837225644313,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 27.372421633199174,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 353.37678217051945,
+              "dps": 12.618653957322445,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 195.30331690133204,
+              "dps": 37.31203923594126,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 216.70585430865412,
+              "dps": 38.005719161903706,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 379.28677896484777,
+              "dps": 41.83401672362622,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 59.2290810735815,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 342.5423663594947,
+              "dps": 16.930931577833608,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 190.52132891040182,
+              "dps": 30.005509698425502,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 218.40829077871794,
+              "dps": 36.924950503586615,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 376.75805700285787,
+              "dps": 49.39037560995047,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 51.69776910229855,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 322.2062147484439,
+              "dps": 19.39841180359023,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 188.01898331575944,
+              "dps": 38.87955205896084,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 216.83634110358025,
+              "dps": 34.43328704820214,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 377.2393165141685,
+              "dps": 50.86827218046973,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 67.28977564333425,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 302.7976365101208,
+              "dps": 26.708910804311593,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 188.46344804997548,
+              "dps": 40.832473651590306,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 218.57742828644396,
+              "dps": 39.01190008930377,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 379.2900235002121,
+              "dps": 35.93156104339452,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 77.60560174274275,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 345.9885772031729,
+              "dps": 17.86711313500314,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 182.6243626168782,
+              "dps": 29.260088930096845,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 214.59791274410574,
+              "dps": 31.77014853512437,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 379.4821377072507,
+              "dps": 36.093904211205746,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 79.25356214690903,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 336.85473501646584,
+              "dps": 22.68063051802708,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 191.18106528567853,
+              "dps": 41.432878963151296,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 216.17519883736585,
+              "dps": 33.05489092832397,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 379.5727545454149,
+              "dps": 53.30909189746975,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 70.15381147897571,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 341.8088689691155,
+              "dps": 14.45434168477153,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 190.40066219375785,
+              "dps": 39.12949609071924,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 218.86252606332812,
+              "dps": 38.89228217298716,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 378.4446708466612,
+              "dps": 40.39297278049978,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 73.56930570119563,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 348.72449697043004,
+              "dps": 21.324863509827924,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 193.80018841684986,
+              "dps": 32.020784162657044,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 211.88319725564187,
+              "dps": 35.38399560024961,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 368.486255668684,
+              "dps": 56.259443647578095,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 50.858611569837464,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 332.6755638406008,
+              "dps": 20.408793178542517,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "1989710871fe94e965f2718c444cea48760ebd00018e52ef9a7c47a917307a75",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 192.79296483333505,
+              "dps": 39.04428983282557,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "52aa465e10101d4aec7fb973db5b152260f8a5c322746e9019376659e8be5527",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 214.21412274889093,
+              "dps": 37.98972990580391,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "5a408aa04cc4f2b011b3fe90cb99566dd639641284eef5da18b90804b86d1598",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 379.4113015307741,
+              "dps": 53.6608970826931,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 105.41049807680247,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 1066,
+              "sha": "fa834f5645d6a78c86c429d84a670b055c499db4da578ab262a1129dcf471486",
+              "ntok": 192
+            }
+          }
+        }
+      ]
+    },
+    "qwen": {
+      "medians": {
+        "plain": {
+          "p4k": 725.83,
+          "p16k": 734.26,
+          "prose": 51.94,
+          "code": 51.8,
+          "edit": 51.86,
+          "warm": 52.19
+        },
+        "strict": {
+          "p4k": 707.18,
+          "p16k": 716.47,
+          "prose": 75.06,
+          "code": 81.14,
+          "edit": 139.68,
+          "warm": 164.96
+        },
+        "fast": {
+          "p4k": 707.11,
+          "p16k": 724.68,
+          "prose": 77.52,
+          "code": 79.74,
+          "edit": 129.64,
+          "warm": 165.34
+        },
+        "turbo": {
+          "p4k": 708.27,
+          "p16k": 727.27,
+          "prose": 75.46,
+          "code": 89.54,
+          "edit": 139.79,
+          "warm": 165.24
+        }
+      },
+      "strict_mismatches": [],
+      "unstable_plain": [],
+      "runs": [
+        {
+          "pass": 1,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 680.341961881496,
+              "dps": 45.64583733588783,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 734.2569370828118,
+              "dps": 43.22395916591515,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 139.67625779827227,
+              "dps": 51.94281953113109,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "409c95bfa0a01605624ab2773b9a7e9b7c7d33d75748dd1e2133063e8b459b56",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 208.77851330010319,
+              "dps": 51.80030825249734,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "60c2eb6114fead3d251654ef991a2475e17a43eb971371af7f9f91f2e193abc5",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 678.1475752229655,
+              "dps": 52.6470588134484,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 52.471977287237905,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 725.8303884931647,
+              "dps": 43.309858985988726,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 733.8583442016359,
+              "dps": 43.899772257104445,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 132.86493411295862,
+              "dps": 51.671086160600446,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "409c95bfa0a01605624ab2773b9a7e9b7c7d33d75748dd1e2133063e8b459b56",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 202.27720934362245,
+              "dps": 51.73151929415052,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "60c2eb6114fead3d251654ef991a2475e17a43eb971371af7f9f91f2e193abc5",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 682.2048142346005,
+              "dps": 51.75936925922632,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 52.18895578671294,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "plain",
+          "res": {
+            "p4k": {
+              "pps": 735.4960121315542,
+              "dps": 47.85868824943948,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 735.0858120373599,
+              "dps": 44.44605329897792,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 101.87843198192186,
+              "dps": 52.83297117315334,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "409c95bfa0a01605624ab2773b9a7e9b7c7d33d75748dd1e2133063e8b459b56",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 171.23799415690732,
+              "dps": 51.949429383798716,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "60c2eb6114fead3d251654ef991a2475e17a43eb971371af7f9f91f2e193abc5",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 683.1748174132938,
+              "dps": 51.86036626957924,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 51.88533260423631,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 707.1806060906613,
+              "dps": 67.32212235351201,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 705.0862488489023,
+              "dps": 75.35971384503658,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 103.71119112790925,
+              "dps": 75.05508376154678,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "409c95bfa0a01605624ab2773b9a7e9b7c7d33d75748dd1e2133063e8b459b56",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 164.52765606214936,
+              "dps": 80.57526541535233,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "60c2eb6114fead3d251654ef991a2475e17a43eb971371af7f9f91f2e193abc5",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 655.1268456099643,
+              "dps": 139.72524159231102,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 165.42130415313017,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 712.3654803619046,
+              "dps": 66.26417503042386,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 724.6790715064877,
+              "dps": 79.45847401197503,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 100.52877564804648,
+              "dps": 77.51922336993006,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fcbdc1c61b195bd2c888c6eba6fe40b5c45e6aedcf5fdbb3db0ad2c4e2ed3c53",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 188.60972222193558,
+              "dps": 81.20137091279796,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "c610b6f565bc0f0b77a5083deb07e9b43994db79f30a1867b11ba2ebbebb4ab6",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 527.464030049659,
+              "dps": 129.64084253718607,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 166.3314170325429,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 1,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 700.333712809908,
+              "dps": 58.51233082734347,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 727.2729734311266,
+              "dps": 80.38734976080059,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 128.04552199898896,
+              "dps": 75.45645813320644,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "c8be4dc4b70f611f20121408471cbc706e4e58fa55f94d2fd64eff612b2e8606",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 190.00947530647252,
+              "dps": 86.559453766567,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "8a977998771eb2e0a50287a962ddb8703e5a64499ead9f0b7c846a7a7ded988e",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 655.1826779012202,
+              "dps": 139.7851458625235,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 165.24199237950404,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 707.1069543409109,
+              "dps": 66.3173749868676,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 730.9125167479358,
+              "dps": 80.91472416690156,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 132.89897879548766,
+              "dps": 77.6624728571326,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fcbdc1c61b195bd2c888c6eba6fe40b5c45e6aedcf5fdbb3db0ad2c4e2ed3c53",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 196.3231998459048,
+              "dps": 75.90151881918291,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "c610b6f565bc0f0b77a5083deb07e9b43994db79f30a1867b11ba2ebbebb4ab6",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 488.4300346289456,
+              "dps": 119.4812460338216,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 164.3856375754745,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 708.2715489034497,
+              "dps": 66.04816175194813,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 728.5551760940824,
+              "dps": 80.08902395569075,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 133.35279718433083,
+              "dps": 75.53959542655741,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "c8be4dc4b70f611f20121408471cbc706e4e58fa55f94d2fd64eff612b2e8606",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 194.8026591724442,
+              "dps": 89.53754487632241,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "cb6830ae8a192e2192d1c44a0b92feaba19af87a15a3cf02774f3937b7d3744f",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 656.890483706056,
+              "dps": 138.20032824694152,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 165.07271904644713,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 2,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 708.2545663749605,
+              "dps": 49.88252112889925,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 716.4721343492237,
+              "dps": 79.2173204957952,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 123.3804849709432,
+              "dps": 69.67045829139832,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "409c95bfa0a01605624ab2773b9a7e9b7c7d33d75748dd1e2133063e8b459b56",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 181.38633921298862,
+              "dps": 81.1737487447006,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "60c2eb6114fead3d251654ef991a2475e17a43eb971371af7f9f91f2e193abc5",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 656.6773192861401,
+              "dps": 139.68178561337626,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 164.95581681643483,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "turbo",
+          "res": {
+            "p4k": {
+              "pps": 713.409995305494,
+              "dps": 67.11788588097927,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 722.1833934754086,
+              "dps": 79.46797018441724,
+              "mode": "turbo",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 102.44459366223867,
+              "dps": 74.0052580065141,
+              "mode": "turbo",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "b4d6fc5df901d8ee9684192f6dcff0f09ffdb98df2d8a1d5509da4a7cb23f245",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 193.09274463120198,
+              "dps": 89.56631916606736,
+              "mode": "turbo",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "cb6830ae8a192e2192d1c44a0b92feaba19af87a15a3cf02774f3937b7d3744f",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 659.7108473960719,
+              "dps": 140.33373298601953,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 165.39751824314598,
+              "mode": "turbo",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "strict",
+          "res": {
+            "p4k": {
+              "pps": 706.8221974612037,
+              "dps": 34.34687164456053,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 726.7866072688807,
+              "dps": 79.85361415124426,
+              "mode": "strict",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 130.65479443766432,
+              "dps": 75.41346686663938,
+              "mode": "strict",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "409c95bfa0a01605624ab2773b9a7e9b7c7d33d75748dd1e2133063e8b459b56",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 194.64398513360658,
+              "dps": 81.14224103098017,
+              "mode": "strict",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "60c2eb6114fead3d251654ef991a2475e17a43eb971371af7f9f91f2e193abc5",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 661.3138473670009,
+              "dps": 138.62798368305312,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 164.39738453625048,
+              "mode": "strict",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        },
+        {
+          "pass": 3,
+          "arm": "fast",
+          "res": {
+            "p4k": {
+              "pps": 703.1853867800781,
+              "dps": 66.02868737857214,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "4f00e83ec8e7be7fc51fd7e1d3471489c39319da091a95565e63ebaba704ecfa",
+              "ntok": 64
+            },
+            "p16k": {
+              "pps": 722.0913128813992,
+              "dps": 79.21347210749762,
+              "mode": "fast",
+              "n": 64,
+              "cache_n": 0,
+              "sha": "6cecceb4c30d69146ab429f68786cbed70aa7560469df0b9534b67945018ad5f",
+              "ntok": 64
+            },
+            "prose": {
+              "pps": 112.7199920218839,
+              "dps": 73.76968166894288,
+              "mode": "fast",
+              "n": 128,
+              "cache_n": 0,
+              "sha": "fcbdc1c61b195bd2c888c6eba6fe40b5c45e6aedcf5fdbb3db0ad2c4e2ed3c53",
+              "ntok": 128
+            },
+            "code": {
+              "pps": 48.377626625585236,
+              "dps": 79.7410939448532,
+              "mode": "fast",
+              "n": 160,
+              "cache_n": 0,
+              "sha": "c610b6f565bc0f0b77a5083deb07e9b43994db79f30a1867b11ba2ebbebb4ab6",
+              "ntok": 160
+            },
+            "edit": {
+              "pps": 654.715215076504,
+              "dps": 138.1843061640794,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 0,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            },
+            "warm": {
+              "pps": 0.0,
+              "dps": 165.34417634262292,
+              "mode": "fast",
+              "n": 192,
+              "cache_n": 985,
+              "sha": "e26e7ce316fd8c9cdc6be6381e770065bdda2e87acecc073779f24a529068b65",
+              "ntok": 192
+            }
+          }
+        }
+      ]
+    }
+  },
+  "routed": {
+    "gate_gbps": 185,
+    "widths": [
+      1,
+      2,
+      4,
+      8,
+      16
+    ],
+    "layer1_q6k_gbps": [
+      149.1,
+      166.4,
+      182.1,
+      183.4,
+      169.4
+    ],
+    "layer12_q4k_gbps": [
+      135.9,
+      151.9,
+      159.7,
+      154.0,
+      125.6
+    ],
+    "replay_widths": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16
+    ]
+  },
+  "steady_state": {
+    "widths": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      16
+    ],
+    "verify_ms": [
+      11.752,
+      17.745,
+      21.072,
+      24.81,
+      28.639,
+      33.041,
+      36.173,
+      38.717,
+      63.407
+    ],
+    "multi_slot_decode_ms": [
+      12.749,
+      17.749,
+      21.698,
+      26.118,
+      32.947,
+      38.681,
+      41.821,
+      46.015,
+      81.641
+    ],
+    "relaxed_widths": [
+      6,
+      7,
+      8,
+      9,
+      16
+    ],
+    "relaxed_ms": [
+      [
+        30.502,
+        32.497,
+        34.868,
+        42.968,
+        57.997
+      ],
+      [
+        30.302,
+        32.41,
+        34.889,
+        42.879,
+        57.586
+      ]
+    ],
+    "growth_bytes": 0
+  },
+  "promotion": false
+}

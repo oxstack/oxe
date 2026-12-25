@@ -5,9 +5,11 @@
 // Only a separate relaxed pipeline can narrow projection storage.
 // Both pipelines retain FP32 MMA, normalization, and hidden state.
 #ifdef KLEIN_RELAXED
+typedef half2 KleinPair;
 typedef half KleinProjection;
 typedef half4 KleinVector;
 #else
+typedef float2 KleinPair;
 typedef float KleinProjection;
 typedef float4 KleinVector;
 #endif
@@ -56,18 +58,20 @@ kernel void klein_gemm(device const half *x, device const half *w, device KleinP
 kernel void klein_norm(device const float *x,device const float *mod,device half *y,
     constant uint4 &d,uint t [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     uint base=t*3072;
+    threadgroup float row[3072];
+    for(uint j=lane;j<3072;j+=32) row[j]=x[base+j];
     float mean=0,inv=0;
     for(uint pass=0;pass<2;pass++) {
         float s=0;
         for(uint j=lane;j<3072;j+=32) {
-            float a=x[base+j]-mean;
+            float a=row[j]-mean;
             s+=pass ? a*a : a;
         }
         float avg=simd_sum(s)/3072.f;
         if(pass) inv=rsqrt(avg+1e-6f); else mean=avg;
     }
     for(uint j=lane;j<3072;j+=32)
-        y[base+j]=half((x[base+j]-mean)*inv*(1.f+mod[3072+j])+mod[j]);
+        y[base+j]=half((row[j]-mean)*inv*(1.f+mod[3072+j])+mod[j]);
 }
 
 kernel void klein_residual(device const KleinVector *x,device const float4 *gate,device float4 *y,
@@ -76,24 +80,26 @@ kernel void klein_residual(device const KleinVector *x,device const float4 *gate
     y[i]=d.x ? y[i]+float4(x[i])*gate[p.x] : float4(x[i]);
 }
 
-kernel void klein_rope(device const KleinProjection *x,device const half *scales,device half *y,
+kernel void klein_rope(device const KleinVector *x,device const half *scales,device half4 *y,
     constant uint4 &d,device const float *pe,uint2 p [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
     uint ch=p.y*128+4*lane, base=p.x*d.x+ch, dst=p.x*9216+ch;
     for(uint plane=0;plane<2;plane++) {
-        float4 a=float4(x[base],x[base+1],x[base+2],x[base+3]);
+        float4 a=float4(x[base/4]);
+        half4 result;
         float inv=rsqrt(simd_sum(dot(a,a))/128.f+1e-6f);
         for(uint j=0;j<4;j+=2) {
             uint k=plane*128+lane*4+j;
             float2 u=float2(a[j],a[j+1])*inv*float2(scales[k],scales[k+1]);
             uint r=p.x*256+lane*8+j*2;
-            y[dst+j]=half(dot(u,float2(pe[r],pe[r+1])));
-            y[dst+j+1]=half(dot(u,float2(pe[r+2],pe[r+3])));
+            result[j]=half(dot(u,float2(pe[r],pe[r+1])));
+            result[j+1]=half(dot(u,float2(pe[r+2],pe[r+3])));
         }
+        y[dst/4]=result;
         base+=3072;
         dst+=3072;
     }
-    for(uint i=0;i<4;i++) y[dst+i]=half(x[base+i]);
+    y[dst/4]=half4(x[base/4]);
 }
 
 kernel void klein_gate(device const KleinVector *x,device const half *unused,device half4 *y,
@@ -107,7 +113,7 @@ kernel void klein_flash(device const half *x [[buffer(0)]],device half *y [[buff
     constant uint4 &d [[buffer(3)]],device atomic_uint *bad [[buffer(5)]],
     uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half4 kv[1024];
+    threadgroup half4 kv[2*32*136/4];
     flash<128>(x,y,4608,d.x,tile,lane,bad,sg,(threadgroup half *)kv);
 }
 
@@ -116,31 +122,12 @@ kernel void klein_flash(device const half *x [[buffer(0)]],device half *y [[buff
 kernel void klein_gemm64(device const half *x, device const half *w, device KleinProjection *y,
     constant uint4 &d, uint2 tile [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
-    uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup half ax[64*32], bw[64*32];
-    uint row=tile.y*64, col=tile.x*64;
-    uint r=sg/2*32, c=sg%2*32;
-    simdgroup_float8x8 acc[16];
-    for(uint i=0;i<16;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
-    for(uint h=0;h<d.x;h+=32) {
-        if(h) threadgroup_barrier(mem_flags::mem_threadgroup);
-        for(uint i=tid;i<512;i+=128) {
-            uint off=i/8*d.x+h+i%8*4;
-            *((threadgroup half4 *)(ax+i*4))=*((device const half4 *)(x+row*d.x+off));
-            *((threadgroup half4 *)(bw+i*4))=*((device const half4 *)(w+col*d.x+off));
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for(uint u=0;u<32;u+=8) {
-            simdgroup_half8x8 a[4],b[4];
-            for(uint j=0;j<4;j++) {
-                simdgroup_load(a[j],ax+(r+j*8)*32+u,32);
-                simdgroup_load(b[j],bw+(c+j*8)*32+u,32,ulong2(0),true);
-            }
-            for(uint i=0;i<16;i++)
-                simdgroup_multiply_accumulate(acc[i],a[i/4],b[i%4],acc[i]);
-        }
-    }
-    uint2 f=image_coords(lane);
-    for(uint i=0;i<16;i++) for(uint e=0;e<2;e++)
-        y[(row+r+i/4*8+f.x)*d.y+col+c+i%4*8+f.y+e]=KleinProjection(acc[i].thread_elements()[e]);
+    uint tid [[thread_index_in_threadgroup]], uint2 grid [[threadgroups_per_grid]]) {
+    constexpr uint GN=16, PS=32;
+    threadgroup uint4 ax[2*64*PS/8], bw[2*64*PS/8];
+    // The last group may have only two columns (output projection).
+    uint pid=tile.y*grid.x+tile.x, first=pid/(grid.y*GN)*GN;
+    uint width=min(GN,grid.x-first), local=pid-first*grid.y;
+    image_tile64<true,PS,KleinPair>(x,w,y,d.x,d.y,uint2(first+local%width,local/width),
+                                    lane,sg,tid,ax,bw);
 }
