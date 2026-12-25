@@ -1,9 +1,11 @@
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
 // Dense Q8_0: x, w, chunks (>0), dx, dw, y, output stride in floats.
 // v0..7 hold the 8x4 tile, v16..23 the corresponding signed integer dots.
 .text
 .macro step
     ldp q24, q25, [x0]
-    ldp q28, q29, [x1], #32
+    ldnp q28, q29, [x1]
+    add x1, x1, #32
     ldp q26, q27, [x0, #32]
     add x0, x0, #64
     smmla v16.4s, v24.16b, v28.16b
@@ -41,10 +43,11 @@
 
 .macro tile name, fused
 .p2align 7
-.global \name
+#ifdef __ELF__
 .hidden \name
-.type \name, %function
-\name:
+#endif
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     lsl x6, x6, #2
     movi v0.4s, #0
     movi v1.4s, #0
@@ -65,6 +68,8 @@
     movi v22.4s, #0
     movi v23.4s, #0
 
+    prfm pldl1strm, [x1, #1024]
+    prfm pldl1strm, [x1, #1088]
     .rept 4
         step
     .endr
@@ -96,7 +101,7 @@
     store 4, 5
     store 6, 7
     ret
-.size \name, .-\name
+OXE_FUNC_END(\name)
 .endm
 tile pf_dense_q8, 0
 tile pf_dense_q8_fma, 1
@@ -149,13 +154,16 @@ tile pf_dense_q8_fma, 1
     stp q4, q5, [x2, #(\out+96)]
 .endm
 .p2align 7
-.global pf_dense_q6
+#ifdef __ELF__
 .hidden pf_dense_q6
-.type pf_dense_q6, %function
-pf_dense_q6:
+#endif
+OXE_FUNC_BEGIN(pf_dense_q6)
+OXE_SYM(pf_dense_q6):
     mov x5, #8
     movi v31.16b, #32
 1:
+    prfm pldl1strm, [x0, #1680]
+    prfm pldl1strm, [x0, #1808]
     ldr h24, [x0, #208]
     ldr q25, [x0, #192]
     fcvt s24, h24
@@ -174,5 +182,5 @@ pf_dense_q6:
     subs x1, x1, #1
     b.ne 1b
     ret
-.size pf_dense_q6, .-pf_dense_q6
-.section .note.GNU-stack,"",%progbits
+OXE_FUNC_END(pf_dense_q6)
+OXE_STACK_NOTE

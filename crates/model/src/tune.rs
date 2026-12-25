@@ -243,6 +243,7 @@ fn measure_team(
                                 let n = y.len() / 4;
                                 // SAFETY: chunks are disjoint four-row slabs, n is a
                                 // multiple of eight, and w has at least n full Q4_K rows.
+                                // Use the routed GEMM reduction order required by the GEMV witness.
                                 unsafe {
                                     calibration_gemm(
                                         ty,
@@ -406,6 +407,12 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
         .map(|&cpu| llc(cpu))
         .collect::<Option<Vec<_>>>()
         .and_then(|v| v.into_iter().max())
+        .or_else(|| {
+            // Some X Elite kernels omit all cache indices. Use a conservative
+            // rotation budget covering all clusters, only on a known SoC.
+            let dt = fs::read("/sys/firmware/devicetree/base/compatible").ok()?;
+            crate::weights::is_x1_elite(&dt).then_some(48 << 20)
+        })
         .ok_or("unknown LLC")?;
     let bytes = rotation(max_llc).ok_or("rotation exceeds tuning budget")?;
     let model = gguf::Gguf::open(path)?;
@@ -441,7 +448,7 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
         }
     }
     hash.update(format!(
-        "v1 {} {} cpu-only {decode:?} {prefill:?} {max_llc}",
+        "v3 {} {} cpu-only {decode:?} {prefill:?} {max_llc}",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH
     ));
@@ -553,6 +560,12 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
         .map(|&c| llc(c))
         .collect::<Option<Vec<_>>>()
         .and_then(|v| v.into_iter().max())
+        .or_else(|| {
+            // Some X Elite kernels omit all cache indices. Use a conservative
+            // rotation budget covering all clusters, only on a known SoC.
+            let dt = fs::read("/sys/firmware/devicetree/base/compatible").ok()?;
+            crate::weights::is_x1_elite(&dt).then_some(48 << 20)
+        })
         .and_then(rotation)
     else {
         return Ok(false);

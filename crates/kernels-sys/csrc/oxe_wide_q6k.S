@@ -1,8 +1,7 @@
 #include "oxe_wide.h"
 .text
-// Finish all eight rows before moving to the next 1680-byte K block.
-// Keep integer sums in registers. The FP32 fold needs 64 bytes per
-// activation pair (512 bytes maximum) plus the 64-byte ABI save area.
+// T2..4 finish four rows across K. v12..15 hold the FP32 folds.
+// T5..16 use the panel path with up to 512 bytes of scratch.
 // Separate multiply and add preserve the split-rounding reference.
 // Each half visits 0,2,1,3 to reuse the high plane. MUL seeds the first
 // scaled dot, so later MLAs need no explicit zeroing of the sums.
@@ -69,13 +68,13 @@
     sri v\out\().16b,v\lo\().16b,#2
     shl v\lo\().16b,v\lo\().16b,#2
     sli v\lo\().16b,v\hi\().16b,#6
-    and v\out\().16b,v\out\().16b,v13.16b
+    and v\out\().16b,v\out\().16b,v25.16b
 .else
     ushr v\out\().16b,v\hi\().16b,#2
     sri v\hi\().16b,v\lo\().16b,#2
     shl v\lo\().16b,v\lo\().16b,#2
     sli v\lo\().16b,v\out\().16b,#6
-    and v\out\().16b,v\hi\().16b,v13.16b
+    and v\out\().16b,v\hi\().16b,v25.16b
 .endif
 .endm
 
@@ -87,11 +86,13 @@
     ldp q4,q5,[x10,#(half6*256+128*\sb)]
     ldp q6,q7,[x10,#(half6*256+128*\sb+64)]
 
-    eor v4.16b,v4.16b,v12.16b
-    eor v5.16b,v5.16b,v12.16b
-    eor v6.16b,v6.16b,v12.16b
-    eor v7.16b,v7.16b,v12.16b
+    movi v24.16b,#170
+    eor v4.16b,v4.16b,v24.16b
+    eor v5.16b,v5.16b,v24.16b
+    eor v6.16b,v6.16b,v24.16b
+    eor v7.16b,v7.16b,v24.16b
 .endif
+    movi v25.16b,#252
     unpack6 \sb,16,4,20
     unpack6 \sb,17,5,21
     unpack6 \sb,18,6,22
@@ -116,9 +117,8 @@
 .endif
 .endm
 
-.macro fold6 p,a,b
+.macro fold6 p,a,b,c,d
 .if \p < pairs
-    ldp q23,q24,[x16,#(32*\p)]
     ldr q18,[x12,#(16*\p)]
 .if odd && (\p == pairs-1)
     addp v\a\().4s,v\a\().4s,v\b\().4s
@@ -131,28 +131,24 @@
     fmul v22.4s,v17.4s,v18.4s
     fmul v19.4s,v19.4s,v21.4s
     fmul v20.4s,v20.4s,v22.4s
-    fadd v23.4s,v23.4s,v19.4s
-    fadd v24.4s,v24.4s,v20.4s
-    stp q23,q24,[x16,#(32*\p)]
+    fadd v\c\().4s,v\c\().4s,v19.4s
+    fadd v\d\().4s,v\d\().4s,v20.4s
 .endif
 .endm
 
 .macro wide6 name,np,tail
     wide_begin \name,\np,\tail
-    sub sp,sp,#(64*pairs)
-1:  clear6
-
-    movi v12.16b,#170
-    movi v13.16b,#252
+1:  mov x17,#0
+6:  movi v12.4s,#0
+    movi v13.4s,#0
+    movi v14.4s,#0
+    movi v15.4s,#0
     mov x7,x1
     mov x12,x2
     mov x14,x0
     mov w3,w4
-    mov x17,#0
-3:  mov x16,sp
-    prefetch6
-
-6:  mov x11,x7
+3:  prefetch6
+    mov x11,x7
     add x9,x14,#144
     add x9,x9,x17,lsl #5
     add x10,x9,#1024
@@ -175,35 +171,21 @@
     zip1 v16.4h,v16.4h,v16.4h
     fcvtl v17.4s,v17.4h
     fcvtl v16.4s,v16.4h
-    fold6 0,8,9
-    fold6 1,10,11
-    add x16,x16,#(32*pairs)
-
-    eor x17,x17,#1
-    cbnz x17,6b
+    fold6 0,8,9,12,13
+    fold6 1,10,11,14,15
     mov x7,x11
     add x12,x12,#(16*pairs)
     add x14,x14,#1680
     subs w3,w3,#1
     b.ne 3b
-    mov x16,sp
-    mov w3,#2
-8:
-.if pairs > 0
-    ldp q0,q1,[x16],#32
-    emit4 0,0,1
-.endif
-.if pairs > 1
-    ldp q0,q1,[x16],#32
-    emit4 1,0,1
-.endif
+    emit4 0,12,13
+    emit4 1,14,15
     add x8,x8,#16
-    subs w3,w3,#1
-    b.ne 8b
+    eor x17,x17,#1
+    cbnz x17,6b
     mov x0,x14
     subs w5,w5,#1
     b.ne 1b
-    add sp,sp,#(64*pairs)
     wide_finish \name
 .endm
 

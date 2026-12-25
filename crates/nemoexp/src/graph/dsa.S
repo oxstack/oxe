@@ -43,16 +43,15 @@ OXE_FUNC_END(nemo_stage)
 
 // Four index heads share each 16-position key load. Preserve ordered
 // products, including the -0.0 seed. Scales are pre-divided in Rust.
-.macro dot4 off,a,b,c,d
-    ldr s4, [x0, #\off]
-    fmul v5.4s, v0.4s, v4.s[0]
-    fmul v6.4s, v1.4s, v4.s[0]
-    fadd \a\().4s, \a\().4s, v5.4s
-    fadd \b\().4s, \b\().4s, v6.4s
-    fmul v5.4s, v2.4s, v4.s[0]
-    fmul v6.4s, v3.4s, v4.s[0]
-    fadd \c\().4s, \c\().4s, v5.4s
-    fadd \d\().4s, \d\().4s, v6.4s
+.macro dot4 query,lane,a,b,c,d
+    fmul v12.4s, v0.4s, \query\().s[\lane]
+    fmul v13.4s, v1.4s, \query\().s[\lane]
+    fmul v14.4s, v2.4s, \query\().s[\lane]
+    fmul v15.4s, v3.4s, \query\().s[\lane]
+    fadd \a\().4s, \a\().4s, v12.4s
+    fadd \b\().4s, \b\().4s, v13.4s
+    fadd \c\().4s, \c\().4s, v14.4s
+    fadd \d\().4s, \d\().4s, v15.4s
 .endm
 OXE_FUNC_BEGIN(nemo_index)
 OXE_SYM(nemo_index):
@@ -60,18 +59,28 @@ OXE_SYM(nemo_index):
     movi v\i\().4s, #128, lsl #24
 .endr
     mov w4, #32
+    stp d12, d13, [sp, #-32]!
+    stp d14, d15, [sp, #16]
 1:
-.rept 4
+    prfm pldl1keep, [x1, #1024]
+    prfm pldl1keep, [x1, #1152]
+    ldr q4, [x0, #0]
+    ldr q5, [x0, #512]
+    ldr q6, [x0, #1024]
+    ldr q7, [x0, #1536]
+    add x0, x0, #16
+.irp lane,0,1,2,3
     ldp q0, q1, [x1], #32
     ldp q2, q3, [x1], #32
-    dot4 0,v16,v17,v18,v19
-    dot4 512,v20,v21,v22,v23
-    dot4 1024,v24,v25,v26,v27
-    dot4 1536,v28,v29,v30,v31
-    add x0, x0, #4
+    dot4 v4,\lane,v16,v17,v18,v19
+    dot4 v5,\lane,v20,v21,v22,v23
+    dot4 v6,\lane,v24,v25,v26,v27
+    dot4 v7,\lane,v28,v29,v30,v31
 .endr
     subs w4, w4, #1
     b.ne 1b
+    ldp d14, d15, [sp, #16]
+    ldp d12, d13, [sp], #32
     ldr q4, [x2]
     movi v5.4s, #0
     movi v0.4s, #128, lsl #24

@@ -342,6 +342,9 @@ pub(crate) fn run_sliced<E: Engine>(
     if gp.ephemeral || gp.token_heal || gp.verify || gp.n_predict == 0 || w.cache.park_budget == 0 {
         return w.generate(&st.tok, prompt, gp, on_partial);
     }
+    if w.shadow_fallback(&st.tok, prompt, gp) {
+        gp.fast_mode = crate::engine::FastMode::Strict;
+    }
     // A relaxed hint suffices here. The queue lock verifies contention.
     let prefill_due = |start| {
         fair.active_tickets.load(Ordering::Relaxed) > 1

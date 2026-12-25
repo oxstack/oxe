@@ -71,21 +71,23 @@
 .endif
     sshr v\a\().16b,v\a\().16b,#2
 .endm
-.macro w7_q6mm a,b
-    ldr q22,[x6],#16
-    smmla v\a\().4s,v22.16b,v23.16b
-    smmla v\b\().4s,v22.16b,v24.16b
+// Decode two weight rows at a time so the other pair can hold the
+// transposed weights. v22/v23 remain live even for eight activations.
+.macro w7_q6mm a,b,x,lo,hi
+    ldr q\x,[x6],#16
+    smmla v\a\().4s,v\x\().16b,v\lo\().16b
+    smmla v\b\().4s,v\x\().16b,v\hi\().16b
 .endm
-.macro w7_pairmm a,b,m
-    zip1 v23.4s,v\a\().4s,v\b\().4s
-    zip2 v24.4s,v\a\().4s,v\b\().4s
-    w7_q6mm 0,1
+.macro w7_pairmm a,b,lo,hi,m
+    zip1 v\lo\().4s,v\a\().4s,v\b\().4s
+    zip2 v\hi\().4s,v\a\().4s,v\b\().4s
+    w7_q6mm 0,1,\a,\lo,\hi
 .if \m >= 4
-    w7_q6mm 2,3
+    w7_q6mm 2,3,\a,\lo,\hi
 .endif
 .if \m == 8
-    w7_q6mm 4,5
-    w7_q6mm 6,7
+    w7_q6mm 4,5,\a,\lo,\hi
+    w7_q6mm 6,7,\a,\lo,\hi
 .endif
 .endm
 .macro w7_mm a,b,c,d
@@ -184,7 +186,7 @@
 .set W7STEP,64
 .endif
 entry \name
-    stp d8,d9,[sp,#-96]!
+    stp d8,d9,[sp,#-64]!
     stp d10,d11,[sp,#16]
     stp d12,d13,[sp,#32]
     stp d14,d15,[sp,#48]
@@ -201,9 +203,6 @@ entry \name
 .else
     add x0,x0,#72
     .set W7GROUPS,16
-.if \m == 8
-    stp q22,q23,[sp,#64]
-.endif
 .endif
 .if \q == 6
     w7_each w7_clear,\m
@@ -217,15 +216,19 @@ entry \name
 .if \q == 6
 .if (G%4) != 3
     ldp q24,q25,[x0],#32
-    ldp q26,q27,[x0],#32
 .endif
     w7_codes 24,28
     w7_codes 25,29
+.if \mm
+    w7_pairmm 24,25,26,27,\m
+.endif
+.if (G%4) != 3
+    ldp q26,q27,[x0],#32
+.endif
     w7_codes 26,30
     w7_codes 27,31
 .if \mm
-    w7_pairmm 24,25,\m
-    w7_pairmm 26,27,\m
+    w7_pairmm 26,27,24,25,\m
 .else
     .set H,0
     w7_each w7_dot,\m
@@ -301,9 +304,6 @@ entry \name
     uxtl2 v28.8h,v27.16b
     uxtl v27.8h,v27.8b
 .else
-.if \m == 8
-    ldp q22,q23,[sp,#64]
-.endif
 .if \mm
     w7_unzip 8,9
 .if \m >= 4
@@ -327,7 +327,7 @@ entry \name
     ldp d14,d15,[sp,#48]
     ldp d12,d13,[sp,#32]
     ldp d10,d11,[sp,#16]
-    ldp d8,d9,[sp],#96
+    ldp d8,d9,[sp],#64
 finish \name
 .endm
 w7_kernel oxe_w7_q4_m2_dot,4,2,0

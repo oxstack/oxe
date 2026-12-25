@@ -202,7 +202,7 @@ finish12 oxe_w12_q4
     mla v24.4s,v4.4s,v5.4s
     mla v25.4s,v6.4s,v7.4s
     prfm pldl1strm,[x6,#1680]
-    prfm pldl1strm,[x6,#1936]
+    prfm pldl1strm,[x6,#1744]
     add x6,x6,#128
     add x7,x7,#128
 .endm

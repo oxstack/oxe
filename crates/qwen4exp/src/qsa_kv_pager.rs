@@ -977,6 +977,9 @@ impl Lookahead {
         std::thread::Builder::new()
             .stack_size(256 << 10)
             .spawn(move || {
+                // The inherited mask may contain only the spawning compute worker.
+                #[cfg(target_os = "linux")]
+                sched::pin_helper(2);
                 for (mut buf, off, len) in requests {
                     let ok = file
                         .read_exact_at(&mut buf.as_mut_slice()[..len], off)

@@ -384,42 +384,12 @@ wide6 8
     stp d10,d11,[sp,#16]
     stp d12,d13,[sp,#32]
     stp d14,d15,[sp,#48]
-    sub sp,sp,#256
     mov w4,#8
 1:
-    // Decode the 16 scale/min records once per panel for all four row pairs.
-    mov x16,sp
-    add x11,x0,#32
-    adr x13,.Ltables
-    ldp q26,q27,[x13]
-    ldr q28,[x13,#32]
-    movi v31.16b,#63
-    mov w17,#8
-5:
-    ldr q24,[x11]
-    ldr d25,[x11,#16]
-    add x11,x11,#24
-    tbl v29.16b,{v24.16b,v25.16b},v26.16b
-    tbl v30.16b,{v24.16b,v25.16b},v27.16b
-    ushr v24.16b,v29.16b,#6
-    ushl v30.16b,v30.16b,v28.16b
-    and v29.16b,v29.16b,v31.16b
-    sli v30.16b,v24.16b,#4
-    trn1 v24.4s,v29.4s,v30.4s
-    trn2 v25.4s,v29.4s,v30.4s
-    stp q24,q25,[x16],#32
-    subs w17,w17,#1
-    b.eq 6f
-    cmp w17,#4
-    b.ne 5b
-    add x11,x11,#1056
-    b 5b
-6:
     mov x5,#0
 2:
     mov x6,x0
     mov x7,x1
-    mov x11,sp
     add x12,x1,#1024
     movi v8.4s,#0
     movi v9.4s,#0
@@ -441,6 +411,7 @@ wide6 8
     four_scale 2,14
     four_scale 3,15
 .endif
+    add x11,x6,#32
     mov w15,#4
 4:
     ldr q24,[x8]
@@ -463,7 +434,23 @@ wide6 8
     four_dot 6,18
     four_dot 7,19
 .endif
-    ldp q24,q25,[x11],#32
+    // Decode only the live record after the last dot releases v24..31.
+    // The next block begins 1152 bytes later, with the same layout.
+    adr x13,.Ltables
+    ldp q26,q27,[x13]
+    ldr q28,[x13,#32]
+    movi v31.16b,#63
+    ldr q24,[x11]
+    ldr d25,[x11,#16]
+    add x11,x11,#24
+    tbl v29.16b,{v24.16b,v25.16b},v26.16b
+    tbl v30.16b,{v24.16b,v25.16b},v27.16b
+    ushr v24.16b,v29.16b,#6
+    ushl v30.16b,v30.16b,v28.16b
+    and v29.16b,v29.16b,v31.16b
+    sli v30.16b,v24.16b,#4
+    trn1 v24.4s,v29.4s,v30.4s
+    trn2 v25.4s,v29.4s,v30.4s
     dup v26.16b,w5
     adr x13,.Lselect_pair
     ldr q27,[x13]
@@ -515,7 +502,6 @@ wide6 8
     add x0,x0,#2304
     subs w4,w4,#1
     b.ne 1b
-    add sp,sp,#256
     ldp d10,d11,[sp,#16]
     ldp d12,d13,[sp,#32]
     ldp d14,d15,[sp,#48]

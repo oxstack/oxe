@@ -6,7 +6,7 @@
 //!   1. `A = tril(K K^T) * (beta_s * G_{r->s})`, `Q_K = causal(Q K^T) * (G_{r->t} / sqrt(DK))`
 //!   2. Single fused `KQ_S0 = [K; Q] * S_0` (reads `S_0` once!)
 //!   3. `V_res = beta * (V - g_col * (K * S_0))`, `O = (g_col / sqrt(DK)) * (Q * S_0)`
-//!   4. Direct NEON forward substitution `(I + A) D = V_res` (`nemo_gdp_wy_solve64`, all 64 cols in regs!)
+//!   4. Direct NEON forward substitution `(I + A) D = V_res` (`nemo_gdp_wy_solve64`, four rows by 16 columns)
 //!   5. `O += Q_K * D` (fused `mode = 4`)
 //!   6. `S_next = g_chunk * S_0 + K_tail^T * D` (`nemo_gdp_wy_atb_8x8`)
 
@@ -370,7 +370,7 @@ pub(super) fn scan_wy<const C: usize, const M: usize>(
                 }
             }
 
-            // 7. Direct NEON forward substitution `(I + A) D = V_res` (all 64 cols in regs!).
+            // 7. Direct NEON forward substitution `(I + A) D = V_res` (four rows by 16 columns).
             solve64_inplace(&buf.a_mat, &mut buf.v, M);
 
             // 8. Accumulate O += Q_K * D directly into out_chunk (`mode = 4`).

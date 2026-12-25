@@ -156,8 +156,10 @@ OXE_SYM(nemo_q5_41_exact_list):
     movi v0.4s, #0
 1:
     ldr d3, [x0], #8
-    ldp q16, q17, [x0], #32
-    ldp q18, q19, [x0], #32
+    prfm pldl1strm, [x0, #1024]
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
+    add x0, x0, #64
     fcvtl v3.4s, v3.4h
 
     ldr s27, [x1]
@@ -307,10 +309,12 @@ OXE_FUNC_END(nemo_q5_41_exact_list)
     sdot v30.4s, v17.16b, v25.4b[1]
     sdot v30.4s, v18.16b, v25.4b[2]
     sdot v30.4s, v19.16b, v25.4b[3]
-    sdot v30.4s, v20.16b, v26.4b[0]
-    sdot v30.4s, v21.16b, v26.4b[1]
-    sdot v30.4s, v22.16b, v26.4b[2]
-    sdot v30.4s, v23.16b, v26.4b[3]
+    movi v28.4s, #0
+    sdot v28.4s, v20.16b, v26.4b[0]
+    sdot v28.4s, v21.16b, v26.4b[1]
+    sdot v28.4s, v22.16b, v26.4b[2]
+    sdot v28.4s, v23.16b, v26.4b[3]
+    add v30.4s, v30.4s, v28.4s
     scvtf v30.4s, v30.4s
     fmul v30.4s, v30.4s, v27.4s
     fadd \sum\().4s, \sum\().4s, v30.4s
@@ -367,8 +371,10 @@ OXE_FUNC_END(nemo_q5_41_exact_list)
 1:
     ldr d24, [x0], #8
     fcvtl v24.4s, v24.4h
-    ldp q16, q17, [x0], #32
-    ldp q18, q19, [x0], #32
+    prfm pldl1strm, [x0, #1024]
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
+    add x0, x0, #64
     ldr s27, [x1]
     ldr s25, [x1, x5]
     ldr s26, [x1, x14]

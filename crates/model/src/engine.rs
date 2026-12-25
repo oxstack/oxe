@@ -48,6 +48,9 @@ mod metal;
 pub mod oxq2h_cpm5;
 pub mod pfattn;
 mod prefill;
+
+#[cfg(feature = "npu-prefill")]
+pub use prefill::is_adreno_x1_85_host;
 mod restricted;
 #[cfg(feature = "llm-vulkan")]
 pub mod vulkan;
@@ -3599,6 +3602,10 @@ impl<'a> Engine<'a> {
 
     fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
         self.cpm_decode && !multi_slot && (!exact_copy || self.pruned_copy())
+    }
+
+    pub fn pruned_copy_active(&self) -> bool {
+        self.pruned_copy()
     }
 
     pub fn oxq3p_active(&self) -> bool {
@@ -13970,11 +13977,17 @@ impl<'a> Engine<'a> {
                 .min(f32::INFINITY)
                 .max(6.103515625e-5);
             if d.expert_weights_norm {
+                // Normalized routers must retain unit mass after pruning.
                 for x in &mut ts.w[..k_eff] {
                     *x /= s;
                 }
             } else {
-                let scale = orig_sum / s;
+                let ratio = orig_sum / s;
+                let scale = if k >= 16 && orig_sum > s {
+                    ratio.sqrt()
+                } else {
+                    ratio
+                };
                 for x in &mut ts.w[..k_eff] {
                     *x *= scale;
                 }
@@ -21717,6 +21730,17 @@ mod w5c_tests {
             eng.set_fast_config(0.0, 0.0, 0, false);
             {
                 let all = unsafe { &mut *eng.threads[0].get() };
+                // Dropping 36% of normalized mass requires full renormalization.
+                // Square-root scaling would leave only 80% of the target mass.
+                assert!(d.expert_weights_norm);
+                all[0].w[..10].fill(0.064);
+                eng.route_finalize(&mut all[0], 1.0, 16, 10);
+                let expected = if d.expert_weights_scale == 0.0 {
+                    1.0
+                } else {
+                    d.expert_weights_scale
+                };
+                assert!((all[0].w[..10].iter().sum::<f32>() - expected).abs() < 1e-5);
                 eng.route(&mut all[0], moe_l, 0);
                 assert_eq!(all[0].k_eff, 16);
             }

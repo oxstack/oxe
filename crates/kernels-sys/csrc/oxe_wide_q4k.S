@@ -90,7 +90,7 @@
     add x9,x9,x10,lsl #5
     add x16,x14,x10,lsl #3
     prfm pldl1strm,[x14,#1152]
-    prfm pldl1strm,[x14,#2304]
+    prfm pldl1strm,[x14,#1280]
     // v28..31 are free through three pairs. Hoist both row
     // products for the first two pairs across the four steps.
 .if pairs <= 3

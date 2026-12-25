@@ -1,5 +1,76 @@
-use crate::codec::{had, Block};
+use crate::codec::Block;
 use crate::Coding;
+
+#[cfg(oxq2h_asm)]
+fn rotate_block(mut block: Block) -> Block {
+    unsafe extern "C" {
+        fn oxq2h_rotate16(src: *const f32, dst: *mut f32);
+    }
+    // SAFETY: all 16 inputs load before any of the 16 outputs are stored.
+    let ptr = block.as_mut_ptr();
+    unsafe { oxq2h_rotate16(ptr, ptr) };
+    block
+}
+
+#[cfg(not(oxq2h_asm))]
+use crate::codec::had as rotate_block;
+
+#[cfg(oxq2h_asm)]
+fn quant_block(b: &Block, scale: f32) -> [i8; 16] {
+    unsafe extern "C" {
+        fn oxq2h_quant16(src: *const f32, dst: *mut i8, scale: f32);
+    }
+    let mut values = [0; 16];
+    // SAFETY: one complete input block and a distinct 16-byte output.
+    unsafe { oxq2h_quant16(b.as_ptr(), values.as_mut_ptr(), scale) };
+    values
+}
+
+#[cfg(any(test, not(oxq2h_asm)))]
+fn quant_scalar(b: &Block, scale: f32) -> [i8; 16] {
+    if scale == 0. {
+        [0; 16]
+    } else {
+        b.map(|v| (v / scale).round() as i8)
+    }
+}
+
+#[cfg(not(oxq2h_asm))]
+use quant_scalar as quant_block;
+
+#[test]
+fn block_transform_bits() {
+    for value in [
+        -0.0,
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        500.0,
+        -500.0,
+    ] {
+        let b = [value; 16];
+        for (actual, expected) in rotate_block(b).into_iter().zip(crate::codec::had(b)) {
+            if expected.is_nan() {
+                assert!(actual.is_nan());
+            } else {
+                assert_eq!(actual.to_bits(), expected.to_bits());
+            }
+        }
+        for scale in [0.0, -0.0, 1.0] {
+            assert_eq!(quant_block(&b, scale), quant_scalar(&b, scale));
+        }
+    }
+    for i in 0..257 {
+        let b = std::array::from_fn(|j| ((i * 71 + j * 13) % 257) as f32 - 128.);
+        assert_eq!(
+            rotate_block(b).map(f32::to_bits),
+            crate::codec::had(b).map(f32::to_bits)
+        );
+        for scale in [0., 2., 0.125, 0.818] {
+            assert_eq!(quant_block(&b, scale), quant_scalar(&b, scale));
+        }
+    }
+}
 
 pub fn rotate(input: &[f32], m: usize, out: &mut Vec<Block>) {
     let width = input.len() / m;
@@ -10,7 +81,7 @@ pub fn rotate(input: &[f32], m: usize, out: &mut Vec<Block>) {
             let mut x = [0.; 16];
             let n = (width - i).min(16);
             x[..n].copy_from_slice(&token[i..i + n]);
-            out.push(had(x));
+            out.push(rotate_block(x));
         }
     }
 }
@@ -118,11 +189,7 @@ pub(crate) fn quantize(x: &[Block], out: &mut Vec<Q8>) {
     out.clear();
     out.extend(x.iter().map(|b| {
         let scale = b.iter().fold(0f32, |a, v| a.max(v.abs())) / 127.;
-        let values = if scale == 0. {
-            [0; 16]
-        } else {
-            b.map(|v| (v / scale).round() as i8)
-        };
+        let values = quant_block(b, scale);
         Q8 { values, scale }
     }));
 }
@@ -234,11 +301,7 @@ pub(crate) fn quantize_panel(x: &[Block], out: &mut Vec<Q8>, m: usize) {
         }
         for (i, b) in group.iter().enumerate() {
             let scale = scales[i % m] / 127.;
-            let values = if scale == 0. {
-                [0; 16]
-            } else {
-                b.map(|v| (v / scale).round() as i8)
-            };
+            let values = quant_block(b, scale);
             out.push(Q8 { values, scale });
         }
     }

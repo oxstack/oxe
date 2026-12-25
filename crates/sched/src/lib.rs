@@ -359,7 +359,8 @@ struct Shared {
     idle_spin: Duration,
     job: UnsafeCell<Option<JobPtr>>,
     barrier: Barrier,
-    active_barriers: Vec<std::sync::OnceLock<Barrier>>,
+    // Partial teams reuse their quorum and terminal sense across dispatches.
+    prefixes: Vec<Barrier>,
     /// Per-thread barrier sense (each slot touched only by its owner).
     senses: Vec<Padded<UnsafeCell<u32>>>,
 }
@@ -401,6 +402,71 @@ pub fn is_apple_silicon() -> bool {
         cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| apple_cpuinfo(&info))
     })
+}
+
+/// Compute masks of live server engines, including teams still starting up.
+#[cfg(target_os = "linux")]
+static COMPUTE: std::sync::Mutex<Vec<Arc<[usize]>>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(target_os = "linux")]
+pub struct ComputeReservation(Arc<[usize]>);
+
+#[cfg(target_os = "linux")]
+impl ComputeReservation {
+    pub fn new(cpus: &[usize]) -> Self {
+        let team = Arc::<[usize]>::from(cpus);
+        COMPUTE.lock().unwrap().push(team.clone());
+        Self(team)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ComputeReservation {
+    fn drop(&mut self) {
+        COMPUTE.lock().unwrap().retain(|t| !Arc::ptr_eq(t, &self.0));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn helper_cpu(allowed: &[usize], teams: &[Arc<[usize]>], index: usize) -> Option<usize> {
+    if teams.is_empty() {
+        return None;
+    }
+    let mut spare: Vec<_> = allowed
+        .iter()
+        .rev()
+        .copied()
+        .filter(|cpu| !teams.iter().any(|team| team.contains(cpu)))
+        .collect();
+    // Leave CPU zero for service work whenever another spare exists.
+    if spare.len() > 1 && spare.last() == Some(&0) {
+        spare.pop();
+    }
+    if spare.is_empty() {
+        None
+    } else {
+        Some(spare[index % spare.len()])
+    }
+}
+
+/// Share spare lanes when necessary. With no spare, leave placement to Linux.
+#[cfg(target_os = "linux")]
+pub fn pin_helper(index: usize) {
+    if let Some(cpu) = helper_cpu(&online_allowed_cpus(), &COMPUTE.lock().unwrap(), index) {
+        let _ = pin_current_thread(cpu);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn helper_respects_compute_and_inherited_masks() {
+    let all: Vec<_> = (0..12).collect();
+    for i in 0..3 {
+        assert_eq!(helper_cpu(&all, &[Arc::from(&all[..11])], i), Some(11));
+        assert_eq!(helper_cpu(&all, &[Arc::from(all.as_slice())], i), None);
+        assert_eq!(helper_cpu(&[0, 4, 8], &[Arc::from([4])], i), Some(8));
+        assert_eq!(helper_cpu(&[4], &[Arc::from([4])], i), None);
+    }
 }
 
 /// Preserve sparse affinity masks (e.g. taskset -c 4-7).
@@ -576,7 +642,9 @@ impl Pool {
             idle_spin,
             job: UnsafeCell::new(None),
             barrier: Barrier::new_for_cpus(cpus),
-            active_barriers: (0..n).map(|_| std::sync::OnceLock::new()).collect(),
+            prefixes: (1..n)
+                .map(|width| Barrier::new_for_cpus(&cpus[..width]))
+                .collect(),
             senses: (0..n).map(|_| Padded(UnsafeCell::new(0))).collect(),
         });
         let tids: Arc<Vec<AtomicU32>> = Arc::new((0..n).map(|_| AtomicU32::new(0)).collect());
@@ -665,11 +733,11 @@ impl Pool {
         if active == self.nthreads() {
             return self.run(job);
         }
-        let barrier = self.shared.active_barriers[active]
-            .get_or_init(|| Barrier::new_for_cpus(&self.cpus[..active]));
+        let barrier = &self.shared.prefixes[active - 1];
         self.run(|ctx| {
             if ctx.tid < active {
-                // Previous jobs can finish after an odd number of rounds.
+                // The outer join orders consecutive jobs. No lane can finish
+                // the first phase until all lanes have sampled this sense.
                 let mut sense = barrier.sense.load(Acquire) & 1;
                 job(&mut Ctx {
                     tid: ctx.tid,

@@ -4141,6 +4141,22 @@ impl<E: Engine> Worker<E> {
     ) -> Result<GenResult, GenError> {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let _activity = oxe_metal::InferenceActivity::begin();
+        if self.shadow_fallback(tok, prompt, p) {
+            let strict = GenParams {
+                fast_mode: FastMode::Strict,
+                ..p.clone()
+            };
+            return self.generate_once(tok, prompt, &strict, on_partial);
+        }
+        self.generate_once(tok, prompt, p, on_partial)
+    }
+
+    pub(crate) fn shadow_fallback(
+        &mut self,
+        tok: &Tokenizer,
+        prompt: &[Token],
+        p: &GenParams,
+    ) -> bool {
         let n_ctx = self.engine.n_ctx();
         // Use the normal ephemeral lifecycle for both probes. No partial
         // output, cache writes or request sampler state cross this boundary.
@@ -4188,15 +4204,9 @@ impl<E: Engine> Worker<E> {
                     self.shadow.stopped = true;
                 }
             }
-            if self.shadow.stopped {
-                let strict = GenParams {
-                    fast_mode: FastMode::Strict,
-                    ..p.clone()
-                };
-                return self.generate_once(tok, prompt, &strict, on_partial);
-            }
+            return self.shadow.stopped;
         }
-        self.generate_once(tok, prompt, p, on_partial)
+        false
     }
     fn generate_once(
         &mut self,
@@ -4215,29 +4225,23 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        let isolated = p.ephemeral || p.verify || p.token_heal;
-        let local = if isolated {
-            self.enter_ephemeral()
-        } else {
-            None
-        };
-        if let Err(error) = self
-            .cache
-            .prepare_mode(&mut self.engine, p.fast_mode)
-            .and_then(|()| self.admit_elastic(prompt.len(), p.n_predict))
-            .map_err(GenError::Engine)
-        {
-            if isolated {
-                self.leave_ephemeral(local);
+        let local = (p.ephemeral || p.verify || p.token_heal).then(|| self.enter_ephemeral());
+        if let Err(err) = (|| -> Result<(), GenError> {
+            self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
+            self.admit_elastic(prompt.len(), p.n_predict)?;
+            Ok(())
+        })() {
+            if let Some(held) = local {
+                self.leave_ephemeral(held);
             }
-            return Err(error);
+            return Err(err);
         }
         p.note_progress(0, Some(prompt.len()));
         // F4: the engine may stop inside a prefill call on this flag; cleared again whatever happens
         self.engine.set_cancel(p.cancel.clone());
         // Prompt controls stay strict. Optional fast experts taint their own KV.
         self.engine.set_fast_mode(FastMode::Strict);
-        if isolated {
+        if let Some(local) = local {
             self.engine.set_sam_scope(None);
             // nothing of the request may name or find a stored conversation
             let q = GenParams {

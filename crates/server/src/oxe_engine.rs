@@ -60,6 +60,8 @@ impl OxeEngine {
     }
 }
 pub struct OxeEngine {
+    #[cfg(target_os = "linux")]
+    _compute: sched::ComputeReservation,
     advisory: Option<Box<advisory::Live>>,
     #[cfg(test)]
     pub(crate) http_states: Option<std::collections::BTreeMap<u64, Vec<u8>>>,
@@ -386,6 +388,12 @@ impl OxeEngine {
     ) -> std::result::Result<OxeEngine, String> {
         #[cfg(not(feature = "npu-device"))]
         let _ = (cpm5_pack, prefill);
+        #[cfg(target_os = "linux")]
+        let mut compute = cpus.to_vec();
+        #[cfg(target_os = "linux")]
+        compute.extend_from_slice(prefill_cpus.unwrap_or_default());
+        #[cfg(target_os = "linux")]
+        let reservation = sched::ComputeReservation::new(&compute);
         // OXE_WEIGHTS / OXE_WEIGHTS_BACKING=file|anon override; otherwise when OXE_THP != 0 and
         // MemAvailable has >= 2 GiB headroom over the weight file, promote to Backing::Anon
         // (chunked copy + MADV_HUGEPAGE -> 2 MiB AnonHugePages); else Backing::File + thp_collapse.
@@ -877,6 +885,8 @@ impl OxeEngine {
         let mut eng = eng;
         let advisory = advisory::Live::open(model, &mut eng)?;
         Ok(OxeEngine {
+            #[cfg(target_os = "linux")]
+            _compute: reservation,
             advisory,
             #[cfg(test)]
             http_states: None,
@@ -1185,6 +1195,12 @@ impl OxeEngine {
         if !self.handoff.decoding {
             return Ok(());
         }
+        self.restore_prompt(npu_strict_enabled())
+    }
+
+    #[cfg(feature = "npu-device")]
+    fn restore_prompt(&mut self, require_device: bool) -> Result<()> {
+        debug_assert!(self.handoff.decoding);
         if let Some(recipe) = self.handoff.recipe.take() {
             if !self.handoff.pressure_fallback {
                 self.eng.release_cpm5_draft();
@@ -1198,7 +1214,7 @@ impl OxeEngine {
             );
             if result.is_err() || self.npu_prefill_identity != identity {
                 self.eng.release_npu_prefill();
-                if self.handoff.pressure_fallback {
+                if self.handoff.pressure_fallback && !require_device {
                     // The restored PD geometry differs. Never persist a mixed
                     // prefix under either the old device or plain CPU key.
                     self.handoff.recipe = None;
@@ -1322,11 +1338,15 @@ fn dspark_defer_prefill() -> bool {
 /// bounded in RAM while keeping the final prompt tail deferred past Token #1.
 const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
 
-// Automatic hybrid attention moves rows between devices above eight
-// workers. Either pool can own a prompt segment.
+// Device routing can depend on either pool width. Preserve both in the key.
 #[cfg(feature = "npu-prefill")]
 fn npu_state_id(id: &str, npu: &str, decode: usize, prefill: usize, ubatch: usize) -> String {
-    format!("{id} npu-prefill={npu} teams={decode}/{prefill} ubatch={ubatch}")
+    let tier = |n| u8::from(model::engine::is_adreno_x1_85_host(n));
+    format!(
+        "{id} npu-prefill={npu} teams={decode}/{prefill} ubatch={ubatch} adreno={}/{}",
+        tier(decode),
+        tier(prefill)
+    )
 }
 
 #[cfg(all(test, feature = "npu-prefill"))]
@@ -1850,8 +1870,9 @@ impl OxeEngine {
         if max_verify < 5 {
             return false;
         }
-        let prefer_wide =
-            self.fixed_dspark_target() && self.eng.is_fast_mode() && self.eng.relax_delta() == 0.;
+        let prefer_wide = self.fixed_dspark_target()
+            && self.eng.is_fast_mode()
+            && (self.eng.relax_delta() == 0. || self.eng.pruned_copy_active());
         if let Some(d) = &mut self.dspark {
             if !d.sam_enabled || d.model.kv_len() != p {
                 return false;
@@ -5217,7 +5238,7 @@ pub fn parse_npu_strict_val(val: Option<&str>) -> bool {
     )
 }
 
-/// When `OXE_NPU_STRICT=1` is set, NPU prefill init failures abort startup instead of falling
+/// When `OXE_NPU_STRICT=1` is set, NPU prefill init or layout restoration failures return errors instead of falling
 /// back to CPU prefill (intended for CI/benchmarks that demand hard fail on NPU init errors).
 pub fn npu_strict_enabled() -> bool {
     parse_npu_strict_val(std::env::var("OXE_NPU_STRICT").ok().as_deref())
@@ -6021,6 +6042,14 @@ mod npu_tests {
         assert!(e.eng.npu_prefill_stats().is_none());
         assert!(e.state_id().is_none());
         e.eng.reset();
+        // A smaller device layout must fail closed on required-device
+        // visits, preserving the recipe for a later successful restore.
+        let original = e.npu_prefill_identity.replace("different-layout".into());
+        assert!(e.restore_prompt(true).is_err());
+        assert!(e.handoff.recipe.is_some() && e.handoff.decoding);
+        assert!(e.eng.npu_prefill_stats().is_none());
+        assert!(e.state_id().is_none());
+        e.npu_prefill_identity = original;
         e.enter_prompt().unwrap();
         assert_eq!(e.prefill(&prompt).unwrap(), expected);
         assert_eq!(e.state_id().unwrap(), id);
@@ -6113,6 +6142,17 @@ impl OxeEngine {
                 let caller_moe_min_k = cfg.moe_min_k;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let fixed = !cfg.turbo && self.fixed_dspark_target();
+                // Preserve the router tail on eight-worker device DSpark.
+                // Aggressive pruning loses edit proposals and can exceed
+                // the per-row shadow KL budget even with matching winners.
+                #[cfg(feature = "npu-prefill")]
+                if self.npu_prefill_identity.is_some()
+                    && self.fixed_dspark_target()
+                    && self.pool.nthreads() == 8
+                    && crate::cpu_pools::x1_elite()
+                {
+                    cfg.moe_min_k = cfg.moe_min_k.max(if cfg.turbo { 13 } else { 16 });
+                }
                 if fixed {
                     // A relaxed edge before the first SAM match would make a
                     // later exact replay depend on which proposals were used.
