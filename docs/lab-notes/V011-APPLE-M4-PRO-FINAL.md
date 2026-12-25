@@ -1,3 +1,122 @@
+# Round 10 final on Apple M4 Pro: adaptive MiniCPM5 drafter pause
+
+Apple M4 Pro, 48 GiB, macOS arm64, Metal. Base `origin/main` 6b303516 (PR #778).
+Per-run values are in [`V011-APPLE-M4-PRO-FINAL.json`](V011-APPLE-M4-PRO-FINAL.json)
+under `round10_final`. The earlier bisect write-up follows below, unchanged.
+
+## What changed
+
+MiniCPM5 on the CPU/SME2 path decodes plain faster than DSpark on prose and
+code, but DSpark wins on edits. `DsparkGuard` already had a resident
+plain-cooldown mode (macOS arm64, `minicpm5_moe` only), but it paused too
+late and too briefly:
+
+- It needed 8 neural steps with at least 4 losses before pausing, then
+  paused for only 4 plain steps and probed. A losing cycle stayed about 70%
+  neural.
+- Every SAM copy of 6+ tokens called `reset_plain_backoff()`, which wipes
+  the cooldown and the escalation tier. Short echoes in prose do that
+  constantly.
+
+Now, only in plain-cooldown mode (so the path is the same macOS arm64
+MiniCPM5 gate as before):
+
+- A pause starts after 3 observed neural steps if a majority of the recent
+  window loses time against the measured plain step and the window's net
+  saving is negative. The comparison is wall-clock against the measured
+  `V(1)`, which is the break-even in accepted tokens per step.
+- Pause tiers are 16, 32, 64 plain steps. A single-step probe that loses
+  escalates; one that wins resets to tier 0.
+- A SAM copy cancels the pause only if the match is at least 12 tokens
+  (`PAUSE_RESET_MATCH`). Copy speculation itself is never paused: SAM and
+  `WorkspaceSam` run before the guard on every step.
+
+Output is unchanged by construction (the pause only chooses between exact
+1-token decode and exact verified drafting) and was checked: strict
+SHA-256 of the returned token ids equals plain on every workload and pass.
+Unit tests: `resident_dspark_plain_cooldown_ignores_single_blip`,
+`plain_cooldown_pauses_after_three_losing_neural_steps_from_cold`,
+`plain_cooldown_survives_short_echoes_but_not_real_copies`.
+
+## Same-day A/B (this change only), 3 passes, median tok/s
+
+Plain and strict only, back to back, same protocol, build without
+`server/flash`.
+
+| Mode | Build | Prose | Code | Cold edit | Warm edit |
+|---|---|---:|---:|---:|---:|
+| plain | before | 105.91 | 108.38 | 108.61 | 105.28 |
+| strict | before | 81.22 | 82.95 | 105.99 | 227.91 |
+| plain | after | 103.20 | 95.64 | 104.34 | 93.63 |
+| strict | **after** | **102.50** | **102.76** | **132.68** | 228.69 |
+
+Strict prose +26%, code +24%, cold edit +25%, warm edit unchanged.
+
+## Full qualification (final binary, `--features server/flash`)
+
+Rotating `strict, fast, turbo` passes plus a plain control, each arm a fresh
+server, `OXE_FORBID_FALLBACK=1`, exactness off. MiniCPM5 was run twice
+because the machine was visibly noisy during the first run (plain code
+76 and plain cold edit 69 in run A, against 104 in run B). Medians of three
+per run, and pooled over six passes:
+
+| MiniCPM5 | Run | 4K | Prose | Code | Cold edit | Warm edit |
+|---|---|---:|---:|---:|---:|---:|
+| plain | A / B / pooled | 998.1 / 996.0 / 996.3 | 102.7 / 106.0 / 105.0 | 76.2 / 104.6 / 104.0 | 68.5 / 103.8 / 96.6 | 83.4 / 87.1 / 85.3 |
+| strict | A / B / pooled | 981.6 / 982.5 / 982.1 | 89.5 / 94.8 / 90.7 | 87.6 / 90.1 / 88.8 | 134.0 / 115.1 / 126.4 | 163.3 / 227.2 / 196.8 |
+| fast | A / B / pooled | 976.9 / 976.5 / 976.7 | 90.4 / 74.8 / 83.4 | 64.8 / 76.9 / 74.0 | 109.7 / 129.9 / 115.2 | 205.7 / 227.0 / 221.3 |
+| turbo | A / B / pooled | 979.1 / 976.5 / 977.8 | 97.3 / 100.8 / 97.9 | 84.3 / 87.5 / 84.3 | 123.8 / 143.5 / 136.8 | 205.7 / 228.5 / 221.4 |
+
+| Nanbeige | 4K | Prose | Code | Cold edit | Warm edit |
+|---|---:|---:|---:|---:|---:|
+| plain | 365.71 | 27.07 | 30.44 | 26.21 | 25.43 |
+| strict | 360.93 | 36.16 | 29.14 | 43.00 | 88.50 |
+| fast | 360.79 | 39.72 | 38.15 | 47.91 | 87.07 |
+| turbo | 358.75 | 29.38 | 29.36 | 46.71 | 84.81 |
+
+| Qwen4 | 4K | 16K | Prose | Code | Cold edit | Warm edit |
+|---|---:|---:|---:|---:|---:|---:|
+| plain | 732.21 | 756.01 | 52.80 | 52.25 | 51.71 | 51.64 |
+| strict | 711.65 | 718.20 | 75.55 | 79.96 | 137.48 | 164.97 |
+| fast | 690.87 | 722.12 | 77.31 | 78.94 | 137.91 | 165.26 |
+| turbo | 712.39 | 722.89 | 75.40 | 87.40 | 136.37 | 165.19 |
+
+Parity: strict SHA-256 equals plain in every cell, 0 mismatches
+(MiniCPM5 15 + 15 cells, Nanbeige 15, Qwen4 18). No run failed under
+`OXE_FORBID_FALLBACK=1`.
+
+### Against v0.9.9 and PR #778 (MiniCPM5 strict, medians of three except six passes for pooled qualification)
+
+| | Prose | Code | Cold edit | Warm edit |
+|---|---:|---:|---:|---:|
+| v0.9.9 same day | 82.17 | 78.85 | 126.89 | 158.17 |
+| PR #778 | 90.99 | 77.80 | 96.20 | 169.93 |
+| this PR, A/B run | 102.50 | 102.76 | 132.68 | 228.69 |
+| this PR, qualification pooled | 90.70 | 88.80 | 126.40 | 196.80 |
+
+## Honest reading
+
+- The controller is a real gain over the same code without it (A/B above),
+  and strict beats v0.9.9 on all four MiniCPM5 cells in the same-day A/B.
+  Pooled qualification beats v0.9.9 on prose, code, and warm edit. Cold edit
+  is within 0.4% at 126.40 versus 126.89 tok/s.
+- **The "100+ strict prose and code" target is met in the A/B and not in
+  the full qualification.** Pooled strict prose is 90.7 and code 88.8, still
+  below plain (105.0, 104.0). The qualification runs use a different binary
+  (flash), a different arm order and a noisy machine; I cannot separate
+  those effects from a real shortfall with six passes. Spread inside one
+  cell reaches 56 to 92.
+- `:strict <= :fast <= :turbo` does not hold for MiniCPM5 on prose or code.
+  The pause lives in the guard that all three modes share, and I did not
+  tune the relaxed modes.
+- Qwen4 and Nanbeige have no source change in this PR. Their tables are
+  qualification only, not an improvement claim.
+- **Klein 1024² was not run and no Klein change was made.** No Klein weights
+  are present on this machine, and the 23 ms gap (0.08%) is inside run noise.
+
+
+---
+
 # Round 10 on Apple M4 Pro: bisect and fix
 
 Apple M4 Pro, 48 GiB, macOS arm64, Metal. Base `origin/main` b864d4e3.

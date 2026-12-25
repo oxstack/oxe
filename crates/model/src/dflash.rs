@@ -10797,7 +10797,14 @@ impl DsparkGuard {
     pub const DENSE_LOW_STREAK_TRIGGER: u32 = 4;
     pub const DENSE_COOLDOWN_TIERS: [u32; 3] = [3, 5, 8];
     const EWMA_ALPHA: f64 = 0.25;
-    const PLAIN_TIERS: [u32; 5] = [4, 8, 16, 32, 64];
+    /// Adaptive neural-draft pause (macOS arm64 MiniCPM5 CPU/SME2 decode): plain steps skipped
+    /// before the next single-step neural probe. A probe that loses escalates the tier.
+    const PLAIN_TIERS: [u32; 3] = [16, 32, 64];
+    /// Neural steps observed before a pause may start (the pause itself still needs a majority
+    /// of losing steps and a net time loss, so a single stall cannot trigger it).
+    const PAUSE_MIN_OBS: u32 = 3;
+    /// A SAM copy shorter than this is treated as a prose echo and does not cancel a pause.
+    pub const PAUSE_RESET_MATCH: usize = 12;
 
     pub fn new() -> Self {
         Self::new_for_model(true)
@@ -10856,6 +10863,14 @@ impl DsparkGuard {
     pub fn reset_plain_backoff(&mut self) {
         if self.plain_cooldown {
             self.reset();
+        }
+    }
+
+    /// Like [`Self::reset_plain_backoff`] for a SAM copy of `match_len` tokens: short echoes in
+    /// prose keep the pause so they cannot restart neural drafting that already lost.
+    pub fn reset_plain_backoff_for_match(&mut self, match_len: usize) {
+        if match_len >= Self::PAUSE_RESET_MATCH {
+            self.reset_plain_backoff();
         }
     }
 
@@ -10988,16 +11003,26 @@ impl DsparkGuard {
         let step_tps = (tokens_out.max(1) as f64) * 1000.0 / step_ms.max(0.1);
         let thresh = Self::RATIO_THRESH * plain_tps;
 
+        let saving = tokens_out.max(1) as f64 * 1000. / plain_tps - Self::RATIO_THRESH * step_ms;
+
         if self.probing {
             self.probing = false;
-            self.obs = self.obs.saturating_add(1);
             if step_tps >= thresh {
                 // Entropy dropped: probe beat threshold -> re-engage immediately!
                 self.spec_tps_ewma = step_tps;
                 self.low_streak = 0;
                 self.cooldown_tier = 0;
+                self.obs = 1;
+                if let Some(window) = &mut self.resident_window {
+                    window.fill(0.);
+                    window[window.len() - 1] = saving;
+                }
             } else {
                 // Still hard prose / low-yield -> escalate cooldown tier.
+                self.obs = 0;
+                if let Some(window) = &mut self.resident_window {
+                    window.fill(0.);
+                }
                 self.spec_tps_ewma =
                     (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
                 let tiers: &[u32] = if self.plain_cooldown {
@@ -11023,11 +11048,16 @@ impl DsparkGuard {
             // Sum time saved at the threshold, so long productive bursts count
             // in proportion to work done. Require multiple losses to reject jitter.
             window.rotate_left(1);
-            window[7] = tokens_out.max(1) as f64 * 1000. / plain_tps - Self::RATIO_THRESH * step_ms;
-            if self.obs >= window.len() as u32
-                && window.iter().filter(|&&saving| saving < 0.).count() >= 4
-                && window.iter().sum::<f64>() < 0.
-            {
+            window[window.len() - 1] = saving;
+            let seen = (self.obs as usize).min(window.len());
+            let recent = &window[window.len() - seen..];
+            let losses = recent.iter().filter(|&&saving| saving < 0.).count();
+            let lost = if self.plain_cooldown {
+                self.obs >= Self::PAUSE_MIN_OBS && losses * 2 > seen
+            } else {
+                self.obs >= window.len() as u32 && losses >= 4
+            };
+            if lost && recent.iter().sum::<f64>() < 0. {
                 self.cooldown_remaining = if self.plain_cooldown {
                     Self::PLAIN_TIERS[0]
                 } else {
@@ -11927,7 +11957,7 @@ impl DsparkDriver {
         match_len: usize,
         out: &mut Vec<u32>,
     ) {
-        self.guard.reset_plain_backoff();
+        self.guard.reset_plain_backoff_for_match(match_len);
         let k = self.sam_draft_buf.len();
         let n = k + 1;
         let t1 = Instant::now();
@@ -26715,11 +26745,14 @@ mod tests {
             guard.observe_neural_step(2, if i == 7 { 500. } else { 19. }, 100.);
             assert!(!guard.should_bypass_neural());
         }
+        // A winning window needs a majority of losing steps (5 of 8) to pause.
         for _ in 0..4 {
             guard.observe_neural_step(1, 30., 100.);
+            assert_eq!(guard.cooldown_remaining(), 0);
         }
-        assert_eq!(guard.cooldown_remaining(), 4);
-        for delay in [4, 8, 16, 32, 64, 64] {
+        guard.observe_neural_step(1, 30., 100.);
+        assert_eq!(guard.cooldown_remaining(), 16);
+        for delay in [16, 32, 64, 64] {
             for _ in 0..delay {
                 assert_eq!(guard.decide(), GuardDecision::Cooldown);
             }
@@ -26728,15 +26761,106 @@ mod tests {
         }
         guard.reset_plain_backoff();
         assert!(!guard.should_bypass_neural());
-        for _ in 0..8 {
+        for _ in 0..3 {
             guard.observe_neural_step(1, 20., 100.);
         }
-        for _ in 0..4 {
+        for _ in 0..16 {
             assert!(guard.should_bypass_neural());
         }
         guard.observe_neural_step(2, 19., 100.);
         assert!(!guard.should_bypass_neural());
         assert_eq!(guard.cooldown_tier, 0);
+    }
+
+    #[test]
+    fn resident_dspark_plain_cooldown_counts_winning_probe_saving() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..3 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        for _ in 0..16 {
+            assert_eq!(guard.decide(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        guard.observe_neural_step(2, 15., 100.);
+        assert_eq!(guard.obs, 1);
+        assert!(guard.resident_window.unwrap()[7] > 0.);
+        for expected_obs in 2..=3 {
+            guard.observe_neural_step(1, 11., 100.);
+            assert_eq!(guard.obs, expected_obs);
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        }
+    }
+
+    #[test]
+    fn resident_dspark_plain_cooldown_repauses_after_three_losses() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..3 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        for delay in [16, 32, 64] {
+            for _ in 0..delay {
+                assert_eq!(guard.decide(), GuardDecision::Cooldown);
+            }
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+            guard.observe_neural_step(1, 20., 100.);
+            assert_eq!(guard.obs, 0);
+        }
+        for _ in 0..64 {
+            assert_eq!(guard.decide(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        // This probe saves about 20 ms. Three losses of 9.7 ms each exhaust that saving.
+        guard.observe_neural_step(4, 20., 100.);
+        assert_eq!(guard.obs, 1);
+        assert_eq!(guard.cooldown_tier, 0);
+        for _ in 0..2 {
+            guard.observe_neural_step(1, 20., 100.);
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        }
+        guard.observe_neural_step(1, 20., 100.);
+        assert_eq!(guard.cooldown_remaining(), 16);
+        assert_eq!(guard.obs, 0);
+    }
+
+    #[test]
+    fn plain_cooldown_pauses_after_three_losing_neural_steps_from_cold() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..2 {
+            guard.observe_neural_step(1, 20., 100.);
+            assert_eq!(guard.cooldown_remaining(), 0);
+        }
+        guard.observe_neural_step(1, 20., 100.);
+        assert_eq!(guard.cooldown_remaining(), 16);
+        // A productive probe resumes neural drafting at the first tier.
+        for _ in 0..16 {
+            assert_eq!(guard.decide(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        guard.observe_neural_step(4, 20., 100.);
+        assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        assert_eq!(guard.cooldown_tier, 0);
+    }
+
+    #[test]
+    fn plain_cooldown_survives_short_echoes_but_not_real_copies() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..3 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        assert_eq!(guard.cooldown_remaining(), 16);
+        guard.reset_plain_backoff_for_match(DsparkGuard::PAUSE_RESET_MATCH - 1);
+        assert_eq!(guard.cooldown_remaining(), 16);
+        guard.reset_plain_backoff_for_match(DsparkGuard::PAUSE_RESET_MATCH);
+        assert_eq!(guard.cooldown_remaining(), 0);
+        // Streamed (non-resident) guards never pause on a copy reset.
+        let mut plain = DsparkGuard::new();
+        plain.reset_plain_backoff_for_match(64);
+        assert_eq!(plain.cooldown_remaining(), 0);
     }
 
     #[test]
