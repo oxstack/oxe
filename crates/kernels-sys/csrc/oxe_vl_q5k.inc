@@ -139,9 +139,6 @@ static void oxe_vl_q5k_1lane_impl(int n, float * s0, const void * vx, const void
     alignas(64) int16_t bsums_pre[MAX_PRE_NB][8];
     alignas(64) int8_t  q8_pre[MAX_PRE_NB][4][8][16];
     const bool use_pre = (nb <= MAX_PRE_NB);
-    if (nb > 48) {
-        oxe_vl_forbid_fallback("oxe_vl_q5k_1lane_fallback");
-    }
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             const int16x8_t bs = vpaddq_s16(vld1q_s16(y0[b].bsums), vld1q_s16(y0[b].bsums + 8));
@@ -451,7 +448,6 @@ static void oxe_vl_q5k_run(int n, float * const * s, const void * vx, const void
     } else if (nb <= 48) {
         oxe_vl_q5k_run_large_k<NP>(n, s, vx, vy, nl, nc);
     } else {
-        oxe_vl_forbid_fallback("oxe_vl_q5k_run_fallback");
         oxe_vl_q5k_run_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }

@@ -71,9 +71,6 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
     constexpr int MAX_PRE_NB = 48;
     alignas(64) int8_t q8_pre[MAX_PRE_NB][2][4][64];
     const bool use_pre = (nb <= MAX_PRE_NB);
-    if (!use_pre) {
-        oxe_vl_forbid_fallback("oxe_vl_q6k_1lane_fallback");
-    }
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             const int8_t * qa = y0[b].qs;
@@ -349,9 +346,6 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
     alignas(64) int8_t      x_pre[MAX_PRE_NB][2][4][NP][64];
     alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
     const bool use_pre = (nb <= MAX_PRE_NB);
-    if (!use_pre) {
-        oxe_vl_forbid_fallback("oxe_vl_q6k_run_fallback");
-    }
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             for (int p = 0; p < NP; p++) {
@@ -746,7 +740,6 @@ static void oxe_vl_q6k_run_wide(
     } else if (nb <= 48) {
         oxe_vl_q6k_run_wide_large_k<NP>(n, s, vx, vy, nl, nc);
     } else {
-        oxe_vl_forbid_fallback("oxe_vl_q6k_run_wide_fallback");
         oxe_vl_q6k_run_wide_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }

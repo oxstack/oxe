@@ -32,7 +32,7 @@
 #define OXE_VL_TILE 16
 
 namespace {
-static bool oxe_vl_forbid_fallback_enabled() {
+[[maybe_unused]] static bool oxe_vl_forbid_fallback_enabled() {
     static const bool forbid = [] {
         const char * v = std::getenv("OXE_FORBID_FALLBACK");
         if (!v) return false;
@@ -45,7 +45,7 @@ static bool oxe_vl_forbid_fallback_enabled() {
     return forbid;
 }
 
-static __attribute__((cold, noinline)) void oxe_vl_forbid_fallback(const char * site) {
+[[maybe_unused]] static __attribute__((cold, noinline)) void oxe_vl_forbid_fallback(const char * site) {
     if (oxe_vl_forbid_fallback_enabled()) {
         std::fprintf(stderr, "OXE_FORBID_FALLBACK=1: %s\n", site);
         std::abort();

@@ -41,7 +41,6 @@ static bool fg_forbid_fallback() {
 }
 
 #ifdef FG_WAVE3
-#include <cstdlib>
 static inline bool fg_wave3_enabled() {
     static const bool enabled = [] {
         const char * mode = std::getenv("OXE_ASM_KERNELS");

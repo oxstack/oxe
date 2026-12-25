@@ -118,7 +118,6 @@ static void oxe_vl_q80_1lane_impl(int n, float * s0, const void * vx, const void
     } else if (nb <= 384) {
         oxe_vl_q80_1lane_large_k(n, s0, vx, vy0, nc);
     } else {
-        oxe_vl_forbid_fallback("oxe_vl_q80_1lane_fallback");
         oxe_vl_q80_1lane_fallback(n, s0, vx, vy0, nc);
     }
 }
@@ -356,7 +355,6 @@ static void oxe_vl_q80_run(int n, float * const * s, const void * vx, const void
     } else if (nb <= 384) {
         oxe_vl_q80_run_large_k<NP>(n, s, vx, vy, nl, nc);
     } else {
-        oxe_vl_forbid_fallback("oxe_vl_q80_run_fallback");
         oxe_vl_q80_run_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }

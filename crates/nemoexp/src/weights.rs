@@ -963,9 +963,18 @@ impl Matrix {
             }
             return;
         }
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let router_asm_eligible = width == 1
+            && self.rows > 0
+            && self.rows.is_multiple_of(4)
+            && self.cols > 0
+            && self.cols.is_multiple_of(8);
         #[cfg(nemo_router_asm)]
-        if width == 1 && self.rows.is_multiple_of(4) && self.cols > 0 && self.cols.is_multiple_of(8)
-        {
+        if router_asm_eligible {
             unsafe extern "C" {
                 fn nemo_router4(w: *const u8, x: *const f32, y: *mut f32, chunks: usize);
             }
@@ -986,8 +995,13 @@ impl Matrix {
             });
             return;
         }
-        #[cfg(nemo_router_asm)]
-        if width == 1 {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos"),
+            not(nemo_router_asm)
+        ))]
+        if router_asm_eligible {
             sched::forbid_fallback("Nano BF16 router_flat ASM fallback");
         }
         // Visit all lanes while each BF16 row is hot. Keep the FP32
@@ -1356,8 +1370,12 @@ impl Matrix {
         if self.half_rows(x, &mut out) {
             return buffers.finish(out, 1);
         }
-        #[cfg(nemo_batch_asm)]
-        if self.kind == Kind::Half && x.len() == 1 {
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if self.half_rows_eligible(x, &out) {
             sched::forbid_fallback("Nano F16 half_rows ASM fallback");
         }
         let per = if rows <= 72 {
@@ -2936,4 +2954,56 @@ fn sparse_w2_revision_versions_plan_fingerprint() {
     assert!(!sparse_w2_revision(DenseQuantMode::Q8, s));
     s.d = 32;
     assert!(!sparse_w2_revision(DenseQuantMode::Q4Had, s));
+}
+
+#[test]
+fn shape_guards_skip_forbid_fallback() {
+    // BF16 router_flat with width == 1 and ineligible shapes (rows % 4 != 0, cols == 0, cols % 8 != 0)
+    // must not trigger OXE_FORBID_FALLBACK=1.
+    let mut r3 = bench_decay(3, 8);
+    r3.kind = Kind::Bfloat;
+    for (i, b) in r3.data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *b = bf16::from_f32((i as f32 - 12.) * 0.25).to_le_bytes();
+    }
+    let x8 = vec![(0..8).map(|j| (j as f32 + 1.) * 0.5).collect::<Row>()];
+    let mut flat = Vec::new();
+    r3.router_flat(&q8::Shared::new(&x8), &mut flat);
+    assert_eq!(flat.len(), 3);
+    let mut row = vec![0.; 8];
+    for (i, &got) in flat.iter().enumerate() {
+        r3.row(i, &mut row);
+        assert_eq!(got.to_bits(), Matrix::native_dot(&row, &x8[0]).to_bits());
+    }
+
+    let mut r_empty_cols = bench_decay(4, 0);
+    r_empty_cols.kind = Kind::Bfloat;
+    let x0 = vec![Vec::new()];
+    r_empty_cols.router_flat(&q8::Shared::new(&x0), &mut flat);
+    assert_eq!(flat, vec![0.; 4]);
+
+    let mut r_unaligned_cols = bench_decay(4, 4);
+    r_unaligned_cols.kind = Kind::Bfloat;
+    let x4 = vec![vec![1.; 4]];
+    r_unaligned_cols.router_flat(&q8::Shared::new(&x4), &mut flat);
+    assert_eq!(flat.len(), 4);
+
+    // F16 half_rows with ineligible output shapes (out.len() % 4 != 0, out.is_empty())
+    // must not trigger OXE_FORBID_FALLBACK=1 (rows = 3, cols = 32 uses native_projection ASM).
+    let mut h3 = bench_decay(3, 32);
+    h3.kind = Kind::Half;
+    for (i, b) in h3.data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+        *b = f16::from_f32(((i % 19) as f32 - 9.) * 0.125).to_le_bytes();
+    }
+    let x32 = vec![(0..32).map(|j| (j as f32 - 16.) * 0.25).collect::<Row>()];
+    let got = h3.apply(&x32);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].len(), 3);
+    let mut w32 = vec![0.; 32];
+    for (r, &v) in got[0].iter().enumerate() {
+        h3.row(r, &mut w32);
+        assert_eq!(v.to_bits(), Matrix::native_dot(&w32, &x32[0]).to_bits());
+    }
+    let empty_out = h3.prefix(&x32, 0);
+    assert_eq!(empty_out.len(), 1);
+    assert!(empty_out[0].is_empty());
 }
