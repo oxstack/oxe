@@ -151,7 +151,7 @@ fn elite_compatible(dt: &[u8]) -> bool {
     dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100")
 }
 
-pub(crate) fn x1_elite() -> bool {
+pub fn x1_elite() -> bool {
     static ELITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ELITE.get_or_init(|| {
         std::fs::read("/sys/firmware/devicetree/base/compatible")

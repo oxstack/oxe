@@ -131,7 +131,7 @@ fn default_qwen4_thread_tiers_from(
     sysfs_cpu_root: &std::path::Path,
 ) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
-    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root, &[])
+    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root, false)
 }
 
 #[cfg(any(test, feature = "flash"))]
@@ -139,7 +139,7 @@ fn qwen4_thread_tiers_for_mask(
     allowed: &[usize],
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
-    compatible: &[u8],
+    elite: bool,
 ) -> (usize, usize, usize) {
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if let Ok(placed) =
@@ -153,26 +153,13 @@ fn qwen4_thread_tiers_for_mask(
             }
         }
     }
-    if total_cpus == 10 {
-        return (8, 8, 9);
-    }
-    // Leave four cores for the OS and FastRPC on homogeneous X Elite to reduce
-    // spin-barrier contention. Snapdragon X Elite (6455b5f6), 8 vs 12 threads in tok/s:
-    // warm 4K HMX prefill 464.62 vs 338.35, MTP-5 prose 25.67 vs 17.33,
-    // MTP-5 code 39.17 vs 29.34.
-    if total_cpus == 12 {
-        return (8, 8, 8);
-    }
-    if total_cpus == 8 {
-        // An affinity-limited X Elite also reports eight available CPUs.
-        if allowed.len() == 8
-            && compatible
-                .split(|&b| b == 0)
-                .any(|id| id == b"qcom,x1p42100")
-        {
-            return (8, 8, 8);
-        }
-        return (6, 6, 6);
+    // Reserve the service CPU and widen only for full prefill panels.
+    match total_cpus {
+        8 => return (6, 6, 7),
+        10 => return (8, 8, 9),
+        12 if elite && allowed.len() == 12 => return (8, 8, 8),
+        12 => return (8, 8, 11),
+        _ => {}
     }
     let batch = total_cpus.clamp(1, 64);
     let dec = if batch > 8 {
@@ -2367,7 +2354,7 @@ fn main() {
                 &sched::online_allowed_cpus(),
                 cpus,
                 std::path::Path::new("/sys/devices/system/cpu"),
-                &std::fs::read("/sys/firmware/devicetree/base/compatible").unwrap_or_default(),
+                server::cpu_pools::x1_elite(),
             );
             let qwen4_npu_auto = oxe_npu_prefill.is_some_and(|m| m.eq_ignore_ascii_case("auto"));
             let qwen4_npu_mode: Option<&str> = if qwen4_npu_auto {
@@ -3380,13 +3367,18 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        let tiers = |compatible: &[u8]| {
-            super::qwen4_thread_tiers_for_mask(&[0, 1, 2, 3, 4, 5, 6, 7], 8, &empty, compatible)
-        };
-        assert_eq!(tiers(b"board\0qcom,x1p42100\0"), (8, 8, 8));
-        assert_eq!(tiers(b"qcom,x1e80100\0"), (6, 6, 6));
-        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 6));
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
+        // Preserve generic widths unless the full X Elite team is available.
+        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 7));
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 11));
+        let all: Vec<_> = (0..12).collect();
+        assert_eq!(
+            super::qwen4_thread_tiers_for_mask(&all, 12, &empty, true),
+            (8, 8, 8)
+        );
+        assert_eq!(
+            super::qwen4_thread_tiers_for_mask(&all[..8], 8, &empty, true),
+            (6, 6, 7)
+        );
         let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
             super::qwen4_thread_settings(defaults, None, decode, batch, |key| {
@@ -3398,13 +3390,13 @@ mod default_pool_tests {
             ("OXE_THREADS", 9),
             ("OXE_QWEN4_THREADS", 10),
         ];
-        assert_eq!(settings(None, None, &[]), (8, 8));
+        assert_eq!(settings(None, None, &[]), (8, 11));
         assert_eq!(
             settings(None, super::qwen4_thread_count("12"), &[]),
             (8, 12)
         );
-        assert_eq!(settings(Some(6), None, &[]), (6, 8));
-        assert_eq!(settings(None, None, &pins[..1]), (5, 8));
+        assert_eq!(settings(Some(6), None, &[]), (6, 11));
+        assert_eq!(settings(None, None, &pins[..1]), (5, 11));
         assert_eq!(settings(None, None, &pins[..2]), (9, 9));
         assert_eq!(settings(None, None, &pins), (10, 10));
         assert_eq!(settings(Some(3), Some(7), &pins), (3, 7));
