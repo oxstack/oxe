@@ -603,7 +603,7 @@ Not `OX*` names, so the scan test does not check these rows.
 
 | Name | Read in | Values and default | What it does | Class |
 |---|---|---|---|---|
-| `XDG_CACHE_HOME` | model/src/weights.rs, image-flow/src/cond_cache.rs | directory; unset: `$HOME/.cache` | base of the weight and conditioning caches | option |
+| `XDG_CACHE_HOME` | model/src/weights.rs, image-flow/src/cond_cache.rs, metal/src/moe.mm | directory; unset: `$HOME/.cache` for weights and conditioning, `$HOME/Library/Caches` for Metal | base of the weight and conditioning caches and the GPU-specific MiniCPM5 binary archives under `oxe/metal` | option |
 | `HOME` | several crates | directory | home directory for default cache and model paths | option |
 
 ## Build scripts

@@ -6,6 +6,7 @@
 #include <initializer_list>
 #include <chrono>
 #include <atomic>
+#include <mutex>
 #include <cstring>
 #include <unistd.h>
 #include "profile.h"
@@ -13,7 +14,7 @@
 
 using Buffer = id<MTLBuffer>;
 
-// One replaceable file per shader and OS build. The cache is an
+// One replaceable file per shader configuration, GPU and OS build. The cache is an
 // optimization only. A miss still builds the exact same Metal pipelines.
 struct MiniArchive {
     id<MTLBinaryArchive> archive=nil;
@@ -31,8 +32,10 @@ struct MiniArchive {
             NSLog(@"Metal: archive directory unavailable");
             return;
         }
-        auto key=[NSString stringWithFormat:@"%s/%u/%d/%@",source,panel,chain,
-                  NSProcessInfo.processInfo.operatingSystemVersionString];
+        NSString *architecture=@"";
+        if (@available(macOS 14.0,*)) architecture=device.architecture.name;
+        auto key=[NSString stringWithFormat:@"%s/%u/%d/%@/%@/%@",source,panel,chain,
+                  NSProcessInfo.processInfo.operatingSystemVersionString,device.name,architecture];
         auto data=[key dataUsingEncoding:NSUTF8StringEncoding];
         if (data.length>UINT32_MAX) return;
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -289,11 +292,16 @@ static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
 static std::atomic<const MiniProgram *> activeMini{nullptr};
 // A weak reference never extends a lease. Only the independently owned
 // immutable weight copy may be retained by an asynchronous ping.
+static std::mutex draftWeightsMutex;
 static __weak Buffer draftWeights;
 static bool warmMini(const MiniProgram &program) {
     // Actual draft panels are warmed once with empty KV at model load.
     // Request pings only use an independent zero panel on the same queue.
-    Buffer packed=draftWeights;
+    Buffer packed;
+    {
+        std::lock_guard<std::mutex> lock(draftWeightsMutex);
+        packed=draftWeights;
+    }
     if (!packed) return true;
     auto panel=program.ping;
     auto cmd=[program.sharedQueue commandBuffer];
@@ -1272,7 +1280,10 @@ extern "C" DraftViews *oxe_mini_bind_draft(MiniMetalSession *s,
         for (unsigned i=0;i<37;++i) memcpy(dst+bindings.weights[i],matrices[i],width(i)*1152);
         for (unsigned i=0;i<22;++i) memcpy(dst+bindings.scales[i],norms[i],normWidth(i)*4);
 #ifdef MINI_GEMV
-        draftWeights=bindings.packed;
+        {
+            std::lock_guard<std::mutex> lock(draftWeightsMutex);
+            draftWeights=bindings.packed;
+        }
 #endif
         if (s->profile.wall)
             fprintf(stderr,"mini_draft bind_ms=%.4f packed_bytes=%zu\n",
@@ -1319,6 +1330,24 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
         auto up=scratch(9), output=scratch(10), input=scratch(11);
         auto stamp=[&] { return s->profile.wall ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9 : 0.; };
         double encoded=stamp();
+        uint32_t local[8];
+        if (rows>unsigned(reuse)) {
+            // A draft reads only a handful of embedding rows. Binding the
+            // full target mapping here makes the first command pay for
+            // residency of the entire model. The FC scratch is dead until
+            // after embedding and has room for all eight packed rows.
+            if (rows>8) return false;
+            constexpr size_t rowBytes=8*144;
+            constexpr size_t bytes=130560*rowBytes;
+            if (embedding>s->weights.length || bytes>s->weights.length-embedding) return false;
+            const auto src=static_cast<const uint8_t *>(s->weights.contents)+embedding;
+            auto dst=static_cast<uint8_t *>(fc.data());
+            for (unsigned i=0;i<rows-reuse;++i) {
+                if (ids[i+reuse]>=130560) return false;
+                local[i]=i;
+                memcpy(dst+i*rowBytes,src+ids[i+reuse]*rowBytes,rowBytes);
+            }
+        }
         auto cmd=s->unretained ? [s->queue commandBufferWithUnretainedReferences] : [s->queue commandBuffer];
         if (!cmd) return false;
         auto &profile=s->profile;
@@ -1348,22 +1377,6 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             return profile.begin(cmd,enc,MiniProfile::Other);
         };
         if (rows>unsigned(reuse)) {
-            // A draft reads only a handful of embedding rows. Binding the
-            // full target mapping here makes the first command pay for
-            // residency of the entire model. The FC scratch is dead until
-            // after embedding and has room for all eight packed rows.
-            if (rows>8) return false;
-            constexpr size_t rowBytes=8*144;
-            constexpr size_t bytes=130560*rowBytes;
-            if (embedding>s->weights.length || bytes>s->weights.length-embedding) return false;
-            const auto src=static_cast<const uint8_t *>(s->weights.contents)+embedding;
-            auto dst=static_cast<uint8_t *>(fc.data());
-            uint32_t local[8];
-            for (unsigned i=0;i<rows-reuse;++i) {
-                if (ids[i+reuse]>=130560) return false;
-                local[i]=i;
-                memcpy(dst+i*rowBytes,src+ids[i+reuse]*rowBytes,rowBytes);
-            }
             bind(base+MiniProgram::Embed,{fc});
             [enc setBytes:local length:(rows-reuse)*4 atIndex:1];
             [enc setBuffer:x.buffer offset:x.offset+reuse*2048*4 atIndex:2];

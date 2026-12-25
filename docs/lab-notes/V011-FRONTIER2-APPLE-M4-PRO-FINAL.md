@@ -108,4 +108,4 @@ Strict mismatches 0/15. Unstable plain workloads 0.
 
 Strict mismatches 0/18. Unstable plain workloads 0.
 
-[Raw measurements, timestamps and hashes](V011-FRONTIER2-APPLE-M4-PRO-FINAL.json)
+[Raw measurements, relative timings and hashes](V011-FRONTIER2-APPLE-M4-PRO-FINAL.json)

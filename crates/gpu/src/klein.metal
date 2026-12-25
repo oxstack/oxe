@@ -113,7 +113,7 @@ kernel void klein_flash(device const half *x [[buffer(0)]],device half *y [[buff
     constant uint4 &d [[buffer(3)]],device atomic_uint *bad [[buffer(5)]],
     uint2 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup half4 kv[2*32*136/4];
+    threadgroup uint4 kv[2*32*136/8];
     flash<128>(x,y,4608,d.x,tile,lane,bad,sg,(threadgroup half *)kv);
 }
 
