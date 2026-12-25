@@ -217,9 +217,8 @@ jobs:
       OXE_NUMERICS_GOLDEN_UNLISTED: print
       # Bound parallel release-test linking RAM on 16 GiB hosted ARM runners (release build job
       # keeps full fat LTO + codegen-units=1 from Cargo.toml).
-      CARGO_BUILD_JOBS: "2"
-      CARGO_PROFILE_RELEASE_LTO: "thin"
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
       CARGO_PROFILE_RELEASE_DEBUG: "0"
     steps:
       # The fedora image ships no git, so actions/checkout would fall back to the REST source
