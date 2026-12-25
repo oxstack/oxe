@@ -10989,16 +10989,26 @@ impl DsparkGuard {
         let step_tps = (tokens_out.max(1) as f64) * 1000.0 / step_ms.max(0.1);
         let thresh = Self::RATIO_THRESH * plain_tps;
 
+        let saving = tokens_out.max(1) as f64 * 1000. / plain_tps - Self::RATIO_THRESH * step_ms;
+
         if self.probing {
             self.probing = false;
-            self.obs = self.obs.saturating_add(1);
             if step_tps >= thresh {
                 // Entropy dropped: probe beat threshold -> re-engage immediately!
                 self.spec_tps_ewma = step_tps;
                 self.low_streak = 0;
                 self.cooldown_tier = 0;
+                self.obs = 1;
+                if let Some(window) = &mut self.resident_window {
+                    window.fill(0.);
+                    window[window.len() - 1] = saving;
+                }
             } else {
                 // Still hard prose / low-yield -> escalate cooldown tier.
+                self.obs = 0;
+                if let Some(window) = &mut self.resident_window {
+                    window.fill(0.);
+                }
                 self.spec_tps_ewma =
                     (1.0 - Self::EWMA_ALPHA) * self.spec_tps_ewma + Self::EWMA_ALPHA * step_tps;
                 let tiers: &[u32] = if self.plain_cooldown {
@@ -11024,7 +11034,7 @@ impl DsparkGuard {
             // Sum time saved at the threshold, so long productive bursts count
             // in proportion to work done. Require multiple losses to reject jitter.
             window.rotate_left(1);
-            window[7] = tokens_out.max(1) as f64 * 1000. / plain_tps - Self::RATIO_THRESH * step_ms;
+            window[window.len() - 1] = saving;
             let seen = (self.obs as usize).min(window.len());
             let recent = &window[window.len() - seen..];
             let losses = recent.iter().filter(|&&saving| saving < 0.).count();
@@ -26713,6 +26723,59 @@ mod tests {
         guard.observe_neural_step(2, 19., 100.);
         assert!(!guard.should_bypass_neural());
         assert_eq!(guard.cooldown_tier, 0);
+    }
+
+    #[test]
+    fn resident_dspark_plain_cooldown_counts_winning_probe_saving() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..3 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        for _ in 0..16 {
+            assert_eq!(guard.decide(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        guard.observe_neural_step(2, 15., 100.);
+        assert_eq!(guard.obs, 1);
+        assert!(guard.resident_window.unwrap()[7] > 0.);
+        for expected_obs in 2..=3 {
+            guard.observe_neural_step(1, 11., 100.);
+            assert_eq!(guard.obs, expected_obs);
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        }
+    }
+
+    #[test]
+    fn resident_dspark_plain_cooldown_repauses_after_three_losses() {
+        let mut guard = DsparkGuard::new();
+        guard.prefer_plain_cooldown();
+        for _ in 0..3 {
+            guard.observe_neural_step(1, 20., 100.);
+        }
+        for delay in [16, 32, 64] {
+            for _ in 0..delay {
+                assert_eq!(guard.decide(), GuardDecision::Cooldown);
+            }
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+            guard.observe_neural_step(1, 20., 100.);
+            assert_eq!(guard.obs, 0);
+        }
+        for _ in 0..64 {
+            assert_eq!(guard.decide(), GuardDecision::Cooldown);
+        }
+        assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        // This probe saves about 20 ms. Three losses of 9.7 ms each exhaust that saving.
+        guard.observe_neural_step(4, 20., 100.);
+        assert_eq!(guard.obs, 1);
+        assert_eq!(guard.cooldown_tier, 0);
+        for _ in 0..2 {
+            guard.observe_neural_step(1, 20., 100.);
+            assert_eq!(guard.decide(), GuardDecision::RunNeural);
+        }
+        guard.observe_neural_step(1, 20., 100.);
+        assert_eq!(guard.cooldown_remaining(), 16);
+        assert_eq!(guard.obs, 0);
     }
 
     #[test]

@@ -85,7 +85,7 @@ Parity: strict SHA-256 equals plain in every cell, 0 mismatches
 (MiniCPM5 15 + 15 cells, Nanbeige 15, Qwen4 18). No run failed under
 `OXE_FORBID_FALLBACK=1`.
 
-### Against v0.9.9 and PR #778 (MiniCPM5 strict, medians of three)
+### Against v0.9.9 and PR #778 (MiniCPM5 strict, medians of three except six passes for pooled qualification)
 
 | | Prose | Code | Cold edit | Warm edit |
 |---|---:|---:|---:|---:|
@@ -97,7 +97,9 @@ Parity: strict SHA-256 equals plain in every cell, 0 mismatches
 ## Honest reading
 
 - The controller is a real gain over the same code without it (A/B above),
-  and strict now beats v0.9.9 on every MiniCPM5 cell in both measurements.
+  and strict beats v0.9.9 on all four MiniCPM5 cells in the same-day A/B.
+  Pooled qualification beats v0.9.9 on prose, code, and warm edit. Cold edit
+  is within 0.4% at 126.40 versus 126.89 tok/s.
 - **The "100+ strict prose and code" target is met in the A/B and not in
   the full qualification.** Pooled strict prose is 90.7 and code 88.8, still
   below plain (105.0, 104.0). The qualification runs use a different binary

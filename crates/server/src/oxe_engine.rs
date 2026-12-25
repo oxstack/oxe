@@ -667,7 +667,10 @@ impl OxeEngine {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 let drv = {
                     let mut drv = drv;
-                    if plan.desc.arch == "minicpm5_moe" && oxe_metal::resident_enabled() {
+                    if plan.desc.arch == "minicpm5_moe"
+                        && oxe_metal::resident_enabled()
+                        && !oxe_metal::moe::decode_enabled()
+                    {
                         drv.guard.prefer_plain_cooldown();
                     }
                     drv
@@ -1744,8 +1747,8 @@ fn try_workspace_sam_bypass_reanchored(
             return Some((model::dflash::LinearCopySource::WorkspaceSam, *ml));
         }
     }
-    if scope.try_draft_min_avail(tail_slice, 6, 4, max_draft, out) {
-        return Some((model::dflash::LinearCopySource::WorkspaceSam, 6));
+    if let Some(ml) = scope.draft_match_len(tail_slice, 6, 4, max_draft, out) {
+        return Some((model::dflash::LinearCopySource::WorkspaceSam, ml));
     }
     // Indentation-normalized cross-turn re-anchoring (warm multi-turn code refactors).
     if !indent_table.is_empty() {
@@ -1758,10 +1761,7 @@ fn try_workspace_sam_bypass_reanchored(
                     draft_out.extend_from_slice(&b);
                     return Some(m);
                 }
-                if scope.try_draft_min_avail(alt_tail, 5, 4, max_draft, draft_out) {
-                    return Some(5);
-                }
-                None
+                scope.draft_match_len(alt_tail, 5, 4, max_draft, draft_out)
             },
             out,
         ) {
@@ -1961,7 +1961,6 @@ impl OxeEngine {
                 *deferred = Some((copy_src, match_len));
                 return false;
             }
-            d.guard.reset_plain_backoff_for_match(match_len);
             let limit = d.copy_survivals.dspark_copy_limit(
                 copy_src,
                 match_len,
@@ -1975,6 +1974,7 @@ impl OxeEngine {
                     return false;
                 }
             }
+            d.guard.reset_plain_backoff_for_match(match_len);
             let k = self.ws_sam_draft_buf.len();
             let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
