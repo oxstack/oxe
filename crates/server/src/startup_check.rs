@@ -1648,6 +1648,7 @@ fn boolean_switches() {
         "OXE_SPEC_SERIES",
         "OXE_NEMO_CURATED",
         "OXE_NPU_FULL_HOT",
+        "OXE_NPU_MOE_VERIFY",
         "OXE_NEMO_EXPERT_RENDEZVOUS",
         "OXE_QWEN4_HYBRID_COHORT",
         "OXE_EXPERT_RENDEZVOUS",

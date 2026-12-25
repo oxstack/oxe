@@ -58,7 +58,7 @@ typedef struct fg_dump {
 // FG_EXP_CAP: a query at graph build, not a node: the callback writes into dst[0] how many tokens the per-token op
 // may take (tokens x n_used experts must fit in the smallest pool with room to spare); wider ubatches use the
 // batched op (same bits). F38: a 16-token chunk needs 160 distinct slots under one stamp.
-enum { FG_EXP_FETCH = 0, FG_EXP_GATE = 1, FG_EXP_UP = 2, FG_EXP_DOWN = 3, FG_EXP_BATCH = 4, FG_EXP_CAP = 5, FG_EXP_BATCH_LAUNCH = 6, FG_EXP_BATCH_WAIT = 7 };
+enum { FG_EXP_FETCH = 0, FG_EXP_GATE = 1, FG_EXP_UP = 2, FG_EXP_DOWN = 3, FG_EXP_BATCH = 4, FG_EXP_CAP = 5, FG_EXP_BATCH_LAUNCH = 6, FG_EXP_BATCH_WAIT = 7, FG_EXP_VERIFY_LAUNCH = 11, FG_EXP_VERIFY_WAIT = 12 };
 typedef struct fg_expert_call {
     int kind, il, ith, nth;
     int n_tokens;
@@ -292,7 +292,7 @@ typedef int (*fg_vk_qsa_wait_fn)(
     int ith, int nth, void * userdata);
 int fg_model_mark_npu(fg_model * m, const char * name);
 void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_tokens);
-void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens);
+void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens, int routed);
 void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes);
 void fg_ctx_set_npu_hc_mix_fn(fg_ctx * c, fg_npu_hc_mix_fn fn, void * userdata);
 void fg_ctx_set_npu_hc_chain_fn(fg_ctx * c, fg_npu_hc_chain_fn fn, void * userdata);

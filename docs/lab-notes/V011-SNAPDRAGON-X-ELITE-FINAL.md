@@ -40,17 +40,17 @@ All benchmarks ran inside `tools/bench/snapdragon_scope.sh` with `OXN_ATTENDED=1
 1. **Eliminated all remaining `ldnp + pldl1strm` streaming penalties on Oryon:**
    - Fixed inverted `!crate::wave14_range()` guard in `crates/kernels-sys/src/wave10.rs`.
    - Removed `ldnp` / `pldl1strm` leaks across `oxe_wave13_ldnp.S`, `oxe_minicpm5_down.S`, `oxe_wave14_head_dense.S`, `oxe_q4k_narrow.S`, `oxe_vl_q4k.inc`, `oxe_vl_q6k.inc`, `crates/kernels-sys/src/lib.rs`, and `crates/kernels-sys/src/minicpm5.rs` (`try_q_gate_q4`, `try_gemv_expert_1lane`, `oxe_k4_v6` dense head).
-   - Fixed `oxe_minicpm5_down.S` multi-lane weight replay (`nu=3..15`) and hoisted redundant L1 loads in `oxe_wide_q4k.S` (`pairs=4`).
+   - Hoisted redundant L1 loads in `oxe_wide_q4k.S` (`pairs=4`).
 2. **Pre-packed B-panel caching in `oxe_vl.inc`:** Eliminated 46–92× redundant B-panel repacks at `nl > 16` (`oxe_vl.inc`, `oxe_vl_q4k_asm.inc`, `oxe_vl_q5k_asm.inc`, `oxe_vl_q80_asm.inc`, `oxe_shim.cpp`).
 3. **`pf_lut4.S` `xd` packing (`crates/qwen4exp/csrc/pf_lut4.S`, `pf_expert_lut4.c`, `flash_graph.cpp`):** Packed `xd` inside `pf_lut4_pack` to eliminate per-block pointer-chasing instructions in Qwen4 LUT4 expert projections.
 4. **Cross-platform ASM integrity:** Every modified `.S` file was verified for byte-identical `.text` between GCC and Clang on Linux `aarch64` and clean assembly under `clang --target=arm64-apple-darwin`.
 
 ### 1.2 MiniCPM5 4-PD W4A8 + Hexagon v73 HMX DualPipe Idle-Gap Elimination (`crates/model`)
 1. **Restored safe 4-PD W4A8 residency (`crates/model/src/npu_prefill/multipd.rs`, `crates/model/src/npu_prefill.rs`):**
-   - Set `W4A8_PD_CAP = 2560 << 20` with `session_attempts_with_cap` / `prepare_with_cap`, lifting MiniCPM5 W4A8 from 3 CDSP sessions (`911.38 tok/s` in Round 9) back to **4 CDSP sessions** (`27/27` W4A8 layers, `161/161` hot slots/layer).
+   - Set `W4A8_PD_CAP = 2560 << 20` with `session_attempts_with_pd_cap`, lifting MiniCPM5 W4A8 from 3 CDSP sessions (`911.38 tok/s` in Round 9) back to **4 CDSP sessions** (`27/27` W4A8 layers, `161/161` hot slots/layer).
    - Consolidated hot-expert allocations into contiguous `512 MiB` slabs (`54 → 15` slabs, using only `11/32` PD0 slots).
    - Enabled automatic `use_resident_banks()` (255 R-tiles/wave, halving waves `10 → 5` per uBatch) for 100% resident multi-PD MiniCPM5 (`ns >= 3`, `hot > n_expert`, covering both W4A8 and Strict W8).
-   - Enabled automatic `YCOL` on Snapdragon X Elite (`qcom,x1e80100`) 27/27 W4A8 **only** (never Strict W8, preserving exact strict W8 numerics and peak W8 speed).
+   - Enabled automatic `YCOL` on Snapdragon X Elite (`qcom,x1e80100`) for the three-PD fallback with 27/27 W4A8 layers. Build #4 qualified four-PD defaults at 997.73 median / 1,031.65 peak tok/s. The separate four-PD YCOL run measured 990.17 median / 1,007.77 peak tok/s with `OXE_NPU_MOE_YCOL=1`.
 2. **Hexagon HMX DualPipe idle-gap reduction (`-698.0 ms` / `-56.9%` idle gap; `748 → 492` HMX submissions, `4,691.7 ms → 3,957.8 ms` 4K span):**
    - **Layer 0 balanced HMX `swiglu_down` chunking (`crates/model/src/engine/prefill.rs`):** Fixed the `118.7 ms` Layer 0 CPU `ffn_gate+up` fallback at `n_a = 2048, ff_dense = 8192` by splitting into balanced `1024`-token HMX `swiglu_down` chunks in `pf_layer_dual_npu_only`.
    - **Sparse per-token rollback snapshot:** Replaced blind full-`pf.g` rollback snapshots (~15 GiB memcpy per 4K prompt) with sparse `PfThread.moe_rollback_end` per-token snapshots in `pf_moe_finish_wave` / `pf_moe_unpack_fused_range`, preserving 100% exact rollback safety.
@@ -62,7 +62,7 @@ All benchmarks ran inside `tools/bench/snapdragon_scope.sh` with `OXN_ATTENDED=1
    - `elite_x1_pools` configures `MiniCpm5Moe` on 12c X Elite with **10 quiet decode/verify cores** `[11, 1, 5, 9, 2, 6, 10, 3, 7, 8]` and **8 prefill cores** `[11, 1, 5, 9, 2, 6, 10, 3]`, leaving `CPU 0` free for OS/IRQs and `CPU 4` dedicated to `oxe-npu-rpc` (eliminating 11-core preemption jitter and FastRPC timeouts).
 2. **`Engine::accepts_bonus_token` for `:fast` warm edit (`crates/model/src/engine.rs`, `crates/server/src/oxe_engine.rs`):**
    - Root cause of `:fast` warm-edit breakdown: `verify_copy_relaxed` accepted `31/31` burst tokens at `~230 tok/s`, then forced strict argmax `g[31]` at the 32nd-token bonus boundary, breaking `WorkspaceSam` whenever `cold[32]` was a relaxed token.
-   - Added a `~2 µs` single-row-group `Engine::accepts_bonus_token` check enforcing the exact same two-sided `TOKEN_LOCK_HARD` / `TOKEN_LOCK_TIGHT` + `gap12` + `delta_eff` safety gates as `accepts_child`. This lifted MiniCPM5 `:fast` warm edit from `62–74 tok/s` to **`227.66 tok/s` median** (`[227.66, 228.85, 227.55]`, `186/186` exact `cold == warm` SHA match) while maintaining **`0.0 KL` shadow-strict**.
+   - Added a `~2 µs` single-row-group `Engine::accepts_bonus_token` check enforcing the exact same two-sided `TOKEN_LOCK_HARD` / `TOKEN_LOCK_TIGHT` + `gap12` + `delta_eff` safety gates as `accepts_child`. This lifted MiniCPM5 `:fast` warm edit from `62–74 tok/s` to **`227.66 tok/s` median** (`[227.66, 228.85, 227.55]`, 192 generated tokens with matching cold/warm digests within each pass) while maintaining **`0.0 KL` shadow-strict**.
    - Unlocked `elite_dspark_target` for `nthreads >= 8`.
 
 ### 1.4 Qwen4-35B-A3B `255/256` Residency & `(8, 10, 8)` Wide Verify (`crates/qwen4exp`, `crates/server`)
@@ -96,7 +96,7 @@ Startup confirmed: `decode 10 threads [11, 1, 5, 9, 2, 6, 10, 3, 7, 8]`, `prefil
 
 *Notes:*
 - **4K W8 Prefill:** Prompt prefill always executes under `FastMode::Strict`; `:strict` and `:fast` produced identical token SHA-256 `099c9912bf27`, with `:fast` (`848.22` med / `867.32` peak), `:turbo` (`851.16` med / `859.39` peak), and `:strict` peak (`865.81`) all surpassing `840.35`.
-- **Warm Edit:** Both `:strict` (`228.08`, `+11.28`) and `:fast` (`227.66`, `+18.55`, with `186/186` exact `cold == warm` SHA parity) decisively beat historical watermarks across all 3 passes with `<1.3 tok/s` spread. On `:turbo` warm edit, Pass 2 reached **`263.98 tok/s`** (`+85.75` over `178.23`) while Passes 1 and 3 (`148.54`, `150.69`) experienced chassis thermal frequency throttling during the sustained 15-minute sweep (same effect visible in Pass 3 of `code` and `prose`).
+- **Warm Edit:** Both `:strict` (`228.08`, `+11.28`) and `:fast` (`227.66`, `+18.55`, 192 generated tokens with cold/warm digest `2634dc066374…` in passes 1–2 and `80c71c4b4ad8…` in pass 3) decisively beat historical watermarks across all 3 passes with `<1.3 tok/s` spread. On `:turbo` warm edit, Pass 2 reached **`263.98 tok/s`** (`+85.75` over `178.23`) while Passes 1 and 3 (`148.54`, `150.69`) experienced chassis thermal frequency throttling during the sustained 15-minute sweep (same effect visible in Pass 3 of `code` and `prose`).
 
 ---
 

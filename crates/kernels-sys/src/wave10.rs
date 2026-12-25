@@ -108,7 +108,7 @@ pub unsafe fn packed<const ROWS: usize>(
             if m == 1 {
                 let single = if code == 4 { oxe_w10_gu4 } else { oxe_w10_gu6 };
                 #[cfg(target_os = "linux")]
-                let single = if code == 6 && (!crate::wave14_range() || sched::is_snapdragon()) {
+                let single = if code == 6 && (sched::is_snapdragon() || !crate::wave14_range()) {
                     oxe_w10_gu6_base
                 } else {
                     single

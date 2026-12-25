@@ -62,6 +62,8 @@ const LUT4_BLOCK_BYTES: usize = 140;
 const FG_EXP_BATCH_PREP_STEAL: c_int = 8;
 const FG_EXP_BATCH_HMX_COLLECT: c_int = 9;
 const FG_EXP_BATCH_TAIL: c_int = 10;
+const FG_EXP_VERIFY_LAUNCH: c_int = 11;
+const FG_EXP_VERIFY_WAIT: c_int = 12;
 
 #[cfg(feature = "npu-prefill")]
 fn moe_multiwave_enabled() -> bool {
@@ -2260,6 +2262,12 @@ impl SpecPrefetcher {
         if next_pool.all_warm {
             return 0;
         }
+        // At high partial residency (>= 180/256 experts/layer) on Snapdragon, speculative
+        // P1 NVMe prefetches are mostly unused (~69% waste) and stall demand misses on the
+        // single background I/O worker.
+        if sched::calibrated_x_plus() && next_pool.n >= 180 && next_pool.n < EXPERTS {
+            return 0;
+        }
         let mut budget = if next_pool.n == EXPERTS {
             if cur_misses >= 6 {
                 0
@@ -2434,8 +2442,11 @@ impl SpecPrefetcher {
         }
 
         // P2: 1-hit transitions keyed by topic-specific cold experts (`cold_targets`).
+        // On high-residency Snapdragon hosts (quota >= 160), avoid clogging the single NVMe
+        // io_uring worker with low-confidence 1-hit / recent speculative reads (>70% waste).
+        let skip_low_conf_spec = sched::calibrated_x_plus() && np.n >= 160;
         let mut cold_trans_hits = 0usize;
-        if !in_backoff && n_cands < budget {
+        if !skip_low_conf_spec && !in_backoff && n_cands < budget {
             for &ec in cold_targets {
                 let eu = ec as usize;
                 if eu >= EXPERTS {
@@ -2451,7 +2462,11 @@ impl SpecPrefetcher {
         // P3: Recent history at Layer `l+1` — only for multi-token verify batches (where step
         // s-1's experts rotated out of Window) or when cross-layer transitions had zero signal
         // yet (cold start), so we never backfill high-confidence decode hits with stale tokens.
-        if !in_backoff && n_cands < budget && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0)) {
+        if !skip_low_conf_spec
+            && !in_backoff
+            && n_cands < budget
+            && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0))
+        {
             let rlen = (self.recent_len[next_l] as usize).min(TOP_K);
             for &re in &self.recent[next_l][..rlen] {
                 try_add(re, &mut cands, &mut n_cands);
@@ -2459,7 +2474,12 @@ impl SpecPrefetcher {
         }
 
         // P4: Remaining 1-hit anchor transitions (`conf == 1`) only when no stronger signal fired.
-        if !in_backoff && n_cands < budget && n_hi == 0 && cold_trans_hits == 0 {
+        if !skip_low_conf_spec
+            && !in_backoff
+            && n_cands < budget
+            && n_hi == 0
+            && cold_trans_hits == 0
+        {
             for &ea in &anchor[..alen] {
                 let eu = ea as usize;
                 if eu >= EXPERTS {
@@ -2608,11 +2628,16 @@ impl SpinBarrier {
     fn wait(&self, nth: usize) {
         static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let spins = *SPINS.get_or_init(|| {
+            let default_spins = if sched::calibrated_x_plus() {
+                65_536
+            } else {
+                2048
+            };
             std::env::var("OXE_QWEN4_SPINS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .filter(|&v| v <= 65536)
-                .unwrap_or(2048)
+                .filter(|&v| v <= 65_536)
+                .unwrap_or(default_spins)
         });
         self.wait_park(nth, spins);
     }
@@ -3683,7 +3708,9 @@ impl Qwen4Experts {
 
         let stq = crate::stq::Sidecar::new(weights, model_path)?;
         let os_floor_for = |available: u64| {
-            if available >= (16u64 << 30) {
+            if sched::calibrated_x_plus() && available >= (14u64 << 30) {
+                1024u64 << 20
+            } else if available >= (16u64 << 30) {
                 2304u64 << 20
             } else {
                 2816u64 << 20
@@ -4260,7 +4287,7 @@ impl Qwen4Experts {
             io_thread: Some(io_thread),
             prewarm: Arc::new(PrewarmCtl {
                 #[cfg(target_os = "linux")]
-                streamed_x_plus: streamed_width.is_some() && quota < EXPERTS,
+                streamed_x_plus: sched::calibrated_x_plus() && quota < EXPERTS,
                 ..PrewarmCtl::new()
             }),
             prewarm_thread: None,
@@ -4352,6 +4379,13 @@ impl Qwen4Experts {
 
     pub fn is_fully_resident(&self) -> bool {
         self.quota_per_layer >= EXPERTS
+    }
+
+    /// True when Zipfian expert residency is high enough (`>= 180/256`, ~95%+ routed hits in RAM)
+    /// that wide speculative verification and native MTP trees avoid NVMe thrash on 32 GiB hosts.
+    #[inline]
+    pub fn is_high_resident(&self) -> bool {
+        self.quota_per_layer >= 180
     }
 
     /// Only the streamed Q4_K_S expert layout cleared the v73 prefill audit.
@@ -6986,6 +7020,7 @@ impl Qwen4Experts {
         nt: usize,
         nth: usize,
         group: usize,
+        hot_prefix: Option<usize>,
     ) -> usize {
         // SAFETY: the graph owns the NPU for the entire callback.
         let npu = unsafe { &*self.npu.expect("HMX planning requires NPU staging") };
@@ -7000,24 +7035,31 @@ impl Qwen4Experts {
         };
         let (start, end) = sh.b_wave_bounds[group];
         let nd_total = sh.b_experts.len();
-        let multiwave = moe_multiwave_enabled();
-        let banks = if multiwave { 2 } else { 1 };
-        let stride = exp_bytes.div_ceil(128) * 128;
-        let sess = staging.w.session as usize;
-        let caches = sh.moe_w_caches.get_mut().unwrap();
-        if caches.len() <= sess {
-            caches.resize_with(sess + 1, MoeWBankCache::default);
-        }
-        caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
-        let gather_rows = can_use_moe_gather_rows(
-            npu.supports_moe_ffn_gather_rows(),
-            nt,
-            staging.x.len,
-            npu.vtcm_bytes(),
-            gk,
-            dk,
-        );
-        if group == 0 {
+        let verify_hot_only = hot_prefix.is_some();
+        let multiwave = !verify_hot_only && moe_multiwave_enabled();
+        let cache = if verify_hot_only {
+            None
+        } else {
+            let banks = if multiwave { 2 } else { 1 };
+            let stride = exp_bytes.div_ceil(128) * 128;
+            let sess = staging.w.session as usize;
+            let caches = sh.moe_w_caches.get_mut().unwrap();
+            if caches.len() <= sess {
+                caches.resize_with(sess + 1, MoeWBankCache::default);
+            }
+            caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
+            Some(&caches[sess])
+        };
+        let gather_rows = hot_prefix.is_none()
+            && can_use_moe_gather_rows(
+                npu.supports_moe_ffn_gather_rows(),
+                nt,
+                staging.x.len,
+                npu.vtcm_bytes(),
+                gk,
+                dk,
+            );
+        if group == 0 && hot_prefix.is_none() {
             // Compute HMX membership once across the full sorted layer so bounded
             // 16-expert fallback groups and single-wave pools assign identical experts.
             sh.b_global_hmx = select_hmx_limit(
@@ -7031,7 +7073,9 @@ impl Qwen4Experts {
                 multiwave,
             );
         }
-        let exact_limit = if sh.b_grouped {
+        let exact_limit = if let Some(hot) = hot_prefix {
+            Some(hot.min(end - start))
+        } else if sh.b_grouped {
             Some(sh.b_global_hmx.saturating_sub(start).min(end - start))
         } else {
             None
@@ -7061,13 +7105,14 @@ impl Qwen4Experts {
             // the target share. Use the overlapped policy for both.
             true,
             multiwave,
-            Some(&caches[sess]),
+            cache,
             l,
             &sh.b_experts[start..end],
             is_w4a8,
             w4a8_hot,
             w4a8_host_bank,
             exact_limit,
+            verify_hot_only,
         );
 
         let assigned = sh.moe_waves.iter().map(|w| w.locals.len()).sum();
@@ -7199,10 +7244,11 @@ impl Qwen4Experts {
     }
 
     /// Clean+invalidate cached rpcmem (`dc civac`, DMA -> CPU) before reading device
-    /// outputs. Covers `[ptr, ptr + bytes)` using runtime `CTR_EL0.DminLine` including
+    /// outputs. Call `dcache_dsb` before reading the invalidated range. Covers `[ptr, ptr + bytes)` using runtime `CTR_EL0.DminLine` including
     /// non-aligned head/tail bytes.
     #[cfg(feature = "npu-prefill")]
-    pub(crate) unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
+    #[inline]
+    unsafe fn invalidate_moe_bank_nodsb(ptr: *const u8, bytes: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             if Self::sync_banks_enabled() {
@@ -7217,7 +7263,6 @@ impl Qwen4Experts {
                             None => break,
                         };
                     }
-                    std::arch::asm!("dsb sy", options(nostack));
                 }
             }
         }
@@ -7225,48 +7270,22 @@ impl Qwen4Experts {
         let _ = (ptr, bytes);
     }
 
-    /// Invalidate only the active row-pairs of one 32-row HMX output tile in
-    /// parallel across worker threads right before `unpack_expert_y_tile`,
-    /// using runtime `CTR_EL0.DminLine` (`dcache_line_bytes()`).
+    /// Invalidate the active row-pairs of one HMX output tile before unpacking.
     #[cfg(feature = "npu-prefill")]
-    unsafe fn sync_expert_y_tile(src_y: *const u16, np: usize, rt: usize) {
+    unsafe fn invalidate_expert_y_tile_no_dsb(src_y: *const u16, np: usize, rt: usize) {
         const NKT: usize = N_EMBD / 32;
-        let m_base = rt * 32;
-        let p_count = np.saturating_sub(m_base).min(32).div_ceil(2);
+        let p_count = np.saturating_sub(rt * 32).min(32).div_ceil(2);
         if p_count == 0 {
             return;
         }
-        let tile_rt = src_y.add(rt * NKT * 1024);
+        let tile = src_y.add(rt * NKT * 1024);
         if p_count == 16 {
-            // Full 32-row tile is contiguous across all `NKT` sub-blocks.
-            Self::sync_moe_bank(tile_rt.cast_mut().cast(), NKT * 2048);
-            return;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            if !Self::sync_banks_enabled() {
-                return;
-            }
-            let active_bytes = p_count * 128;
-            let line = Self::dcache_line_bytes();
+            Self::invalidate_moe_bank_nodsb(tile.cast(), NKT * 2048);
+        } else {
             for kt in 0..NKT {
-                let ptr = tile_rt.add(kt * 1024).cast::<u8>();
-                if let Some((lead, total)) = dcache_sync_offsets(ptr.addr(), active_bytes, line) {
-                    let base = ptr.sub(lead);
-                    let mut off = 0usize;
-                    while off < total {
-                        std::arch::asm!("dc civac, {}", in(reg) base.add(off), options(nostack));
-                        off = match off.checked_add(line) {
-                            Some(next) => next,
-                            None => break,
-                        };
-                    }
-                }
+                Self::invalidate_moe_bank_nodsb(tile.add(kt * 1024).cast(), p_count * 128);
             }
-            std::arch::asm!("dsb sy", options(nostack));
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let _ = tile_rt;
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -7386,13 +7405,8 @@ impl Qwen4Experts {
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
                 let pairs = &sh.b_pairs[start + local];
-                if !Self::pack_expert_x_tile(
-                    c.src,
-                    c.src_nb2,
-                    pairs,
-                    rt,
-                    st.x.ptr.add(w.x_offs[wi]).cast(),
-                ) {
+                let dst_x = st.x.ptr.add(w.x_offs[wi]).cast::<u16>();
+                if !Self::pack_expert_x_tile(c.src, c.src_nb2, pairs, rt, dst_x) {
                     w.failed.store(true, Release);
                 } else {
                     const TILE_BYTES: usize = 32 * N_EMBD * 2;
@@ -7404,66 +7418,71 @@ impl Qwen4Experts {
                 }
             }
         }
+        if ith == 0 && !w.failed.load(Acquire) {
+            let d_rel = (w.args.d_off - st.d_off) as usize;
+            std::ptr::copy_nonoverlapping(
+                w.descs.as_ptr(),
+                st.d.ptr.add(d_rel).cast(),
+                w.descs.len(),
+            );
+            if w.gather_rows && !w.tok_idx.is_empty() {
+                let idx_base = (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                std::ptr::copy_nonoverlapping(
+                    w.tok_idx.as_ptr(),
+                    st.d.ptr.add(d_rel + idx_base).cast(),
+                    w.tok_idx.len(),
+                );
+            }
+            let descriptors = std::mem::size_of_val(w.descs.as_slice());
+            let bytes = if w.gather_rows && !w.tok_idx.is_empty() {
+                descriptors.next_multiple_of(64) + std::mem::size_of_val(w.tok_idx.as_slice())
+            } else {
+                descriptors
+            };
+            Self::clean_moe_bank_nodsb(st.d.ptr.add(d_rel), bytes);
+            cleaned = true;
+        }
         if cleaned {
             Self::dcache_dsb();
         }
         self.barrier.wait(nth);
         if ith == 0 {
-            // All threads finished `w.copies` / `w.w4a8_packs` -> commit staged tags & W4A8 hot slots.
+            // All workers have completed any weight copies. Warm mirrors
+            // have no tags to commit and can skip every cache mutex here.
             let sess = st.w.session as usize;
-            // Peers retain shared wave references until collection completes.
-            if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
-                cache.commit_tags(&sh.moe_waves[idx].staged_tags);
+            let w = &sh.moe_waves[idx];
+            if !w.staged_tags.is_empty() {
+                if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
+                    cache.commit_tags(&w.staged_tags);
+                }
             }
-            if sh.moe_waves[idx].is_w4a8 {
+            if w.is_w4a8 && !(w.w4a8_copies.is_empty() && w.w4a8_packs.is_empty()) {
                 let layer_u = c.il as usize;
                 if let Some(hot) = sh.w4a8_hot.lock().unwrap().get_mut(layer_u) {
-                    for &(_, _, hot_commit) in &sh.moe_waves[idx].w4a8_copies {
+                    for &(_, _, hot_commit) in &w.w4a8_copies {
                         if let Some((slot_idx, exp_id)) = hot_commit {
                             hot.commit_packed(slot_idx, exp_id as usize);
                         }
                     }
-                    for task in &sh.moe_waves[idx].w4a8_packs {
+                    for task in &w.w4a8_packs {
                         if let Some((slot_idx, exp_id)) = task.hot_commit {
                             hot.commit_packed(slot_idx, exp_id as usize);
                         }
                     }
                 }
-                if let Some(bank) = sh.w4a8_host_bank.lock().unwrap().as_mut() {
-                    for task in &sh.moe_waves[idx].w4a8_packs {
-                        if let Some((slot_idx, _, exp_id)) = task.bank_cache {
-                            bank.commit(slot_idx, layer_u, exp_id as usize);
+                if !w.w4a8_packs.is_empty() {
+                    if let Some(bank) = sh.w4a8_host_bank.lock().unwrap().as_mut() {
+                        for task in &w.w4a8_packs {
+                            if let Some((slot_idx, _, exp_id)) = task.bank_cache {
+                                bank.commit(slot_idx, layer_u, exp_id as usize);
+                            }
                         }
                     }
                 }
             }
             let x_failed = sh.moe_x_failed.load(Acquire);
-            let w = &sh.moe_waves[idx];
             if w.gather_rows && x_failed {
                 w.failed.store(true, Release);
-            }
-            if !w.failed.load(Acquire) {
-                let d_rel = (w.args.d_off - st.d_off) as usize;
-                std::ptr::copy_nonoverlapping(
-                    w.descs.as_ptr(),
-                    st.d.ptr.add(d_rel).cast(),
-                    w.descs.len(),
-                );
-                if w.gather_rows && !w.tok_idx.is_empty() {
-                    let idx_base = (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
-                    std::ptr::copy_nonoverlapping(
-                        w.tok_idx.as_ptr(),
-                        st.d.ptr.add(d_rel + idx_base).cast(),
-                        w.tok_idx.len(),
-                    );
-                }
-                let descriptors = std::mem::size_of_val(w.descs.as_slice());
-                let bytes = if w.gather_rows && !w.tok_idx.is_empty() {
-                    descriptors.next_multiple_of(64) + std::mem::size_of_val(w.tok_idx.as_slice())
-                } else {
-                    descriptors
-                };
-                Self::clean_moe_bank(st.d.ptr.add(d_rel), bytes);
             }
             // The planner alternates disjoint X/Y/D and cold-weight banks.
             // Defer the even bank only when its partner will be staged before
@@ -7493,8 +7512,10 @@ impl Qwen4Experts {
                     for wave in group {
                         wave.failed.store(true, Release);
                     }
-                    if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
-                        cache.invalidate();
+                    if c.kind != FG_EXP_VERIFY_LAUNCH {
+                        if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
+                            cache.invalidate();
+                        }
                     }
                 }
             }
@@ -7532,8 +7553,10 @@ impl Qwen4Experts {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
                     w.failed.store(true, Release);
                     let sess = st.w.session as usize;
-                    if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
-                        cache.invalidate();
+                    if c.kind != FG_EXP_VERIFY_WAIT {
+                        if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
+                            cache.invalidate();
+                        }
                     }
                 }
             }
@@ -7544,24 +7567,33 @@ impl Qwen4Experts {
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
-            loop {
-                let ti = w.next_unpack.fetch_add(1, Relaxed);
-                if ti >= total_tiles {
-                    break;
+            if ith < total_tiles {
+                for ti in (ith..total_tiles).step_by(nth) {
+                    let (wi, rt) = w.tiles[ti];
+                    let local = w.locals[wi];
+                    let pairs = &sh.b_pairs[start + local];
+                    let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                    Self::invalidate_expert_y_tile_no_dsb(y_ptr, pairs.len(), rt);
                 }
-                let (wi, rt) = w.tiles[ti];
-                let local = w.locals[wi];
-                let pairs = &sh.b_pairs[start + local];
-                let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
-                // Clean+invalidate the active row-pairs of each disjoint 32-row
-                // output tile in parallel across compute workers before unpacking.
-                Self::sync_expert_y_tile(y_ptr, pairs.len(), rt);
-                if !Self::unpack_expert_y_tile(y_ptr, pairs, rt, c.dst.cast(), c.dst_nb1, c.dst_nb2)
-                {
-                    (&*self.npu.unwrap())
-                        .moe_unpack_failures
-                        .fetch_add(1, Relaxed);
-                    w.failed.store(true, Release);
+                Self::dcache_dsb();
+                for ti in (ith..total_tiles).step_by(nth) {
+                    let (wi, rt) = w.tiles[ti];
+                    let local = w.locals[wi];
+                    let pairs = &sh.b_pairs[start + local];
+                    let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                    if !Self::unpack_expert_y_tile(
+                        y_ptr,
+                        pairs,
+                        rt,
+                        c.dst.cast(),
+                        c.dst_nb1,
+                        c.dst_nb2,
+                    ) {
+                        (&*self.npu.unwrap())
+                            .moe_unpack_failures
+                            .fetch_add(1, Relaxed);
+                        w.failed.store(true, Release);
+                    }
                 }
             }
         }
@@ -7570,13 +7602,15 @@ impl Qwen4Experts {
             if ith == 0 {
                 // Unpack errors can originate on any worker. Invalidate once
                 // after the barrier, before the next wave consults the tags.
-                if let Some(cache) = sh
-                    .moe_w_caches
-                    .lock()
-                    .unwrap()
-                    .get_mut(st.w.session as usize)
-                {
-                    cache.invalidate();
+                if c.kind != FG_EXP_VERIFY_WAIT {
+                    if let Some(cache) = sh
+                        .moe_w_caches
+                        .lock()
+                        .unwrap()
+                        .get_mut(st.w.session as usize)
+                    {
+                        cache.invalidate();
+                    }
                 }
                 // Finish the graph collectively. The engine rejects its KV
                 // and logits after all outstanding device work has drained.
@@ -7587,7 +7621,11 @@ impl Qwen4Experts {
             let entries = &sh.b_wave_entries[group % 2];
             let xq_rb = g.gate_w.act().unwrap().bytes(N_EMBD);
             let aq_rb = g.down_w.act().unwrap().bytes(FF_EXP);
-            let xq_base = sh.b_xq.as_ptr();
+            let xq_base = if c.n_tokens as usize <= MAX_DECODE_TOKENS {
+                (*self.dec_verify_xq.get()).as_ptr().cast()
+            } else {
+                sh.b_xq.as_ptr()
+            };
             for wi in (ith..w.locals.len()).step_by(nth) {
                 let local = w.locals[wi];
                 let ent = entries[local];
@@ -7994,15 +8032,20 @@ impl Qwen4Experts {
             }
             FG_EXP_BATCH
             | FG_EXP_BATCH_LAUNCH
+            | FG_EXP_VERIFY_LAUNCH
+            | FG_EXP_VERIFY_WAIT
             | FG_EXP_BATCH_WAIT
             | FG_EXP_BATCH_PREP_STEAL
             | FG_EXP_BATCH_HMX_COLLECT
             | FG_EXP_BATCH_TAIL => {
                 let is_prep_steal = c.kind == FG_EXP_BATCH_PREP_STEAL;
-                let is_launch_only = c.kind == FG_EXP_BATCH_LAUNCH;
+                let is_verify_launch = c.kind == FG_EXP_VERIFY_LAUNCH;
+                let is_launch_only = c.kind == FG_EXP_BATCH_LAUNCH || is_verify_launch;
                 let is_hmx_collect = c.kind == FG_EXP_BATCH_HMX_COLLECT;
                 let is_tail_only = c.kind == FG_EXP_BATCH_TAIL;
-                let is_wait_only = c.kind == FG_EXP_BATCH_WAIT || is_hmx_collect || is_tail_only;
+                let is_verify_wait = c.kind == FG_EXP_VERIFY_WAIT;
+                let is_wait_only =
+                    c.kind == FG_EXP_BATCH_WAIT || is_verify_wait || is_hmx_collect || is_tail_only;
                 let xq_rb = g.gate_w.act().unwrap().bytes(N_EMBD);
                 let aq_rb = g.down_w.act().unwrap().bytes(FF_EXP);
 
@@ -8804,7 +8847,7 @@ impl Qwen4Experts {
                 // Fast-path handshake for schedule-inverted DualPipe: if FG_EXP_BATCH_PREP_STEAL
                 // already ran Step 0 + b_xq quantize for (l, nt), FG_EXP_BATCH_LAUNCH skips straight
                 // to launching HMX MoE waves 0 and 1!
-                if is_launch_only {
+                if c.kind == FG_EXP_BATCH_LAUNCH {
                     let prep_hit = {
                         let sh = &*self.sh.get();
                         sh.b_prep_layer == l && sh.b_prep_nt == nt
@@ -9002,7 +9045,8 @@ impl Qwen4Experts {
                         // Only tiny low-RAM pools where `hmx_prefix` cannot fit in Wave 0
                         // fall back to fixed 16-expert groups (`grouped = true`).
                         #[cfg(feature = "npu-prefill")]
-                        let can_hmx = nt >= 64
+                        let can_hmx = !is_verify_launch
+                            && nt >= 64
                             && self.npu.is_some_and(|p| {
                                 resolve_layer_moe_dispatch(
                                     &g,
@@ -9073,6 +9117,43 @@ impl Qwen4Experts {
                             sh.b_experts.extend_from_slice(&sh.b_resident);
                             sh.b_experts.extend_from_slice(&sh.b_missing);
                         }
+                        #[cfg(feature = "npu-prefill")]
+                        let verify_hot = if is_verify_launch
+                            && self.allow_routed_w4a8.load(Acquire)
+                            && self.npu.is_some_and(|p| {
+                                let npu = &*p;
+                                npu.supports_moe_ffn_slab()
+                                    && npu.moe_staging_for_layer(l).is_some()
+                                    && resolve_layer_moe_dispatch(&g, npu, true)
+                                        .is_some_and(|(_, _, _, w4a8)| w4a8)
+                            }) {
+                            sh.w4a8_hot.get_mut().unwrap().get(l).map(|hot| {
+                                let buckets = &sh.b_buckets;
+                                let rank = |e: u32| {
+                                    let e = e as usize;
+                                    let resident = pool.is_resident(e);
+                                    let packed = hot.exp_to_slot[e] >= 0;
+                                    (!resident, !packed, std::cmp::Reverse(buckets[e].len()), e)
+                                };
+                                sh.b_experts.sort_unstable_by_key(|&e| rank(e));
+                                // Seed the mirror from already resident CPU weights, with
+                                // the same bounded first-touch work as a prefill promotion.
+                                let resident = sh
+                                    .b_experts
+                                    .iter()
+                                    .take_while(|&&e| pool.is_resident(e as usize))
+                                    .count();
+                                let packed = sh.b_experts[..resident]
+                                    .iter()
+                                    .take_while(|&&e| hot.exp_to_slot[e as usize] >= 0)
+                                    .count();
+                                resident
+                                    .min(hot.slots.len())
+                                    .min(packed + MAX_W4A8_PROMOTES_PER_CALL)
+                            })
+                        } else {
+                            None
+                        };
                         if !is_launch_only {
                             self.routes.rendezvous(
                                 &mut sh.b_experts,
@@ -9134,7 +9215,7 @@ impl Qwen4Experts {
                         }
                         let n_waves = sh.b_wave_bounds.len();
                         sh.b_n_waves = n_waves;
-                        if nt <= MAX_DECODE_TOKENS && n_waves == 1 {
+                        if !is_verify_launch && nt <= MAX_DECODE_TOKENS && n_waves == 1 {
                             let need_f = nt * TOP_K * FF_EXP;
                             if sh.t1_gate.len() < need_f {
                                 sh.t1_gate.resize(need_f, 0.0);
@@ -9218,8 +9299,12 @@ impl Qwen4Experts {
                             sh.npu_moe_staging = None;
                             sh.moe_gather_rows = false;
                             sh.moe_waves.clear();
-                            if can_hmx && nd > 0 && (grouped || single_io_wave || hmx_prefix > 0) {
-                                self.plan_hmx_group(sh, &g, l, nt, nth, 0)
+                            if verify_hot.is_some_and(|n| n > 0)
+                                || (can_hmx
+                                    && nd > 0
+                                    && (grouped || single_io_wave || hmx_prefix > 0))
+                            {
+                                self.plan_hmx_group(sh, &g, l, nt, nth, 0, verify_hot)
                             } else {
                                 0
                             }
@@ -9450,24 +9535,22 @@ impl Qwen4Experts {
                             if let Some(st_x) = gather_st_x {
                                 // Pack `[nt, N_EMBD]` row-major fp16 once across all threads before
                                 // wave 0 submits (`launch_moe_wave` provides the join barrier).
+                                let mut wrote_x = false;
                                 for t in t0..t1 {
                                     if skip_active && skip_mask[t] != 0 {
                                         continue;
                                     }
                                     let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                                    if !Self::pack_moe_x_rowmajor_row(
-                                        x,
-                                        N_EMBD,
-                                        st_x.add(t * N_EMBD),
-                                    ) {
+                                    let dst_row = st_x.add(t * N_EMBD);
+                                    if !Self::pack_moe_x_rowmajor_row(x, N_EMBD, dst_row) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    } else {
+                                        Self::clean_moe_bank_nodsb(dst_row.cast(), N_EMBD * 2);
+                                        wrote_x = true;
                                     }
                                 }
-                                if t1 > t0 {
-                                    Self::clean_moe_bank(
-                                        st_x.add(t0 * N_EMBD).cast(),
-                                        (t1 - t0) * N_EMBD * 2,
-                                    );
+                                if wrote_x {
+                                    Self::dcache_dsb();
                                 }
                             }
                             if !(*self.sh.get()).moe_waves.is_empty() {
@@ -9475,6 +9558,8 @@ impl Qwen4Experts {
                             }
                         }
 
+                        #[cfg(feature = "npu-prefill")]
+                        let mut wrote_steal_x = false;
                         for t in t0..t1 {
                             if skip_active && skip_mask[t] != 0 {
                                 if skip_zero_here {
@@ -9497,26 +9582,19 @@ impl Qwen4Experts {
                             #[cfg(feature = "npu-prefill")]
                             if is_prep_steal {
                                 if let Some(st_x) = gather_st_x {
-                                    if !Self::pack_moe_x_rowmajor_row(
-                                        x,
-                                        N_EMBD,
-                                        st_x.add(t * N_EMBD),
-                                    ) {
+                                    let dst_row = st_x.add(t * N_EMBD);
+                                    if !Self::pack_moe_x_rowmajor_row(x, N_EMBD, dst_row) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    } else {
+                                        Self::clean_moe_bank_nodsb(dst_row.cast(), N_EMBD * 2);
+                                        wrote_steal_x = true;
                                     }
                                 }
                             }
                         }
                         #[cfg(feature = "npu-prefill")]
-                        if is_prep_steal {
-                            if let Some(st_x) = gather_st_x {
-                                if t1 > t0 {
-                                    Self::clean_moe_bank(
-                                        st_x.add(t0 * N_EMBD).cast(),
-                                        (t1 - t0) * N_EMBD * 2,
-                                    );
-                                }
-                            }
+                        if wrote_steal_x {
+                            Self::dcache_dsb();
                         }
                         self.barrier.wait(nth);
 
@@ -9538,6 +9616,16 @@ impl Qwen4Experts {
                         }
                     } else if is_prep_steal {
                         return;
+                    }
+                    #[cfg(feature = "npu-prefill")]
+                    if is_verify_launch && nt <= MAX_DECODE_TOKENS {
+                        // Narrow waves use tiled activations, so there is no
+                        // row-major gather buffer to fill before submission.
+                        let count = (*self.sh.get()).moe_waves.len();
+                        debug_assert!(count <= 1);
+                        if count == 1 {
+                            self.launch_moe_wave(c, &g, 0, 0);
+                        }
                     }
                     if is_launch_only {
                         self.barrier.wait(nth);
@@ -9611,7 +9699,12 @@ impl Qwen4Experts {
                 // Non-inverted WAIT or sync BATCH: pipeline waves 2..count across the two banks;
                 // the final two RPCs overlap the CPU expert tail when n_waves == 1.
                 #[cfg(feature = "npu-prefill")]
-                if !is_tail_only && !is_hmx_collect {
+                if is_verify_wait {
+                    let count = (*self.sh.get()).moe_waves.len();
+                    if let Some(idx) = verify_moe_collect_index(count, n_waves, false) {
+                        self.collect_moe_wave(c, &g, 0, idx, ts);
+                    }
+                } else if !is_tail_only && !is_hmx_collect {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in 2..count {
                         self.collect_moe_wave(c, &g, 0, idx - 2, ts);
@@ -9630,7 +9723,17 @@ impl Qwen4Experts {
                 // splits each unique expert into 2 Q8_K-block-aligned halves (256 rows each), computing
                 // gate + up -> SwiGLU -> Q8_K quantize completely in L1 stack buffers without writing
                 // intermediate f32 gate/up matrices to DRAM, cutting 4 barriers/layer down to 2.
-                if !is_tail_only && nt <= MAX_DECODE_TOKENS && n_waves == 1 && nd > 0 {
+                #[cfg(feature = "npu-prefill")]
+                let has_hmx_wave = !(*self.sh.get()).moe_waves.is_empty();
+                #[cfg(not(feature = "npu-prefill"))]
+                let has_hmx_wave = false;
+                if !is_tail_only
+                    && !is_verify_wait
+                    && nt <= MAX_DECODE_TOKENS
+                    && n_waves == 1
+                    && nd > 0
+                    && !has_hmx_wave
+                {
                     let entries = &(&(*self.sh.get()).b_wave_entries)[0];
                     let t1_aq = (*self.sh.get()).t1_aq.as_mut_ptr();
 
@@ -9984,7 +10087,7 @@ impl Qwen4Experts {
                             let next_len = sh.b_wave_entries[(w + 1) % 2].len();
                             #[cfg(feature = "npu-prefill")]
                             let assigned = if drain_groups {
-                                self.plan_hmx_group(sh, &g, l, nt, nth, w + 1)
+                                self.plan_hmx_group(sh, &g, l, nt, nth, w + 1, None)
                             } else {
                                 0
                             };
@@ -9999,7 +10102,12 @@ impl Qwen4Experts {
                 }
 
                 #[cfg(feature = "npu-prefill")]
-                if !is_tail_only && n_waves == 1 {
+                if is_verify_wait {
+                    let count = (*self.sh.get()).moe_waves.len();
+                    if let Some(idx) = verify_moe_collect_index(count, n_waves, true) {
+                        self.collect_moe_wave(c, &g, 0, idx, ts);
+                    }
+                } else if !is_tail_only && n_waves == 1 {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in count.saturating_sub(2)..count {
                         self.collect_moe_wave(c, &g, 0, idx, ts);
@@ -10236,7 +10344,6 @@ struct MoeWave {
     tiles: Vec<(usize, usize)>,
     next_copy: AtomicUsize,
     next_tile: AtomicUsize,
-    next_unpack: AtomicUsize,
     failed: std::sync::atomic::AtomicBool,
 }
 
@@ -10477,6 +10584,7 @@ fn plan_moe_waves_impl(
         w4a8_hot,
         w4a8_host_bank,
         None,
+        false,
     )
 }
 
@@ -10502,7 +10610,9 @@ fn plan_moe_waves_with_limit(
     mut w4a8_hot: Option<&mut W4a8LayerHotCache>,
     mut w4a8_host_bank: Option<&mut W4a8HostBank>,
     exact_limit: Option<usize>,
+    verify_hot_only: bool,
 ) -> Vec<MoeWave> {
+    let multiwave = multiwave && !verify_hot_only;
     if is_w4a8 {
         if let Some(bank) = w4a8_host_bank.as_deref_mut() {
             bank.begin_pass();
@@ -10547,6 +10657,21 @@ fn plan_moe_waves_with_limit(
             overlap,
             multiwave,
         ),
+    };
+    let hmx_limit = if verify_hot_only {
+        let mut tiles = 0;
+        let mut descs = 0;
+        pairs[..hmx_limit]
+            .iter()
+            .take_while(|expert_pairs| {
+                let rows = expert_pairs.len().div_ceil(32);
+                tiles += rows;
+                descs += rows.div_ceil(16);
+                tiles <= xy_half / tile_bytes && d_fits(descs, tiles)
+            })
+            .count()
+    } else {
+        hmx_limit
     };
     if hmx_limit == 0 {
         return waves;
@@ -10725,7 +10850,6 @@ fn plan_moe_waves_with_limit(
             tiles: Vec::new(),
             next_copy: AtomicUsize::new(0),
             next_tile: AtomicUsize::new(0),
-            next_unpack: AtomicUsize::new(0),
             failed: std::sync::atomic::AtomicBool::new(false),
         };
 
@@ -10809,10 +10933,16 @@ fn plan_moe_waves_with_limit(
             if (w.tiles.len() + rows) * tile_bytes > xy_half
                 || !d_fits(w.descs.len() + nd, w.tiles.len() + rows)
             {
-                if w.locals.is_empty() {
+                if verify_hot_only || w.locals.is_empty() {
                     break;
                 }
                 continue;
+            }
+            // Verify can only use the hot slab. Cold staging would overwrite prefill
+            // weights while their cache tags still refer to them. Keep a contiguous
+            // prefix because the CPU marks the first `assigned` experts as claimed.
+            if verify_hot_only && !zc {
+                break;
             }
             if !zc && used_bank_slots >= slots_per_bank {
                 continue;
@@ -10944,7 +11074,7 @@ fn plan_moe_waves_with_limit(
         if !multiwave {
             // Legacy single-bank mode: split into pipelined Batch A + Batch B without bank reuse.
             let n = w.locals.len();
-            if n >= 12 {
+            if !verify_hot_only && n >= 12 {
                 let ea = (n / 4).clamp(4, 14);
                 let da = w
                     .descs
@@ -10998,7 +11128,6 @@ fn plan_moe_waves_with_limit(
                     tiles: b_tiles,
                     next_copy: AtomicUsize::new(0),
                     next_tile: AtomicUsize::new(0),
-                    next_unpack: AtomicUsize::new(0),
                     failed: std::sync::atomic::AtomicBool::new(false),
                 };
                 w.args.experts = da as u32;
@@ -11030,6 +11159,104 @@ fn plan_moe_waves_with_limit(
         waves.push(w);
     }
     waves
+}
+
+#[cfg(feature = "npu-prefill")]
+fn verify_moe_collect_index(count: usize, io_groups: usize, after_cpu: bool) -> Option<usize> {
+    debug_assert!(count <= 1);
+    // Keep the CPU tail overlapped for a single group. With multiple groups,
+    // collect before the CPU releases the first group's expert entries.
+    (count == 1 && after_cpu == (io_groups == 1)).then_some(0)
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn routed_verify_caps_hot_prefix_to_one_staging_wave() {
+    let buf = |slot, len| oxn::Buf {
+        session: 0,
+        slot,
+        ptr: std::ptr::null_mut(),
+        len,
+    };
+    let tile_bytes = N_EMBD * 32 * 2;
+    let nt = MAX_DECODE_TOKENS;
+    let hot_prefix = nt * TOP_K;
+    let pairs: Vec<_> = (0..hot_prefix)
+        .map(|i| vec![((i / TOP_K) as u32, (i % TOP_K) as u32)])
+        .collect();
+    let experts: Vec<_> = (0..hot_prefix as u32).collect();
+    let weight_bytes = 128;
+    let mut hot = W4a8LayerHotCache::empty();
+    let mut ready = Vec::new();
+    let state = AtomicU8::new(READY);
+    for i in 0..hot_prefix {
+        hot.slots.push(HotSlot {
+            slab_slot: 4,
+            slab_off: (i * weight_bytes) as u32,
+            ptr: std::ptr::null_mut(),
+        });
+        hot.slot_to_exp.push(-1);
+        hot.last_used.push(0);
+        hot.commit_packed(i, i);
+        ready.push(Entry {
+            ptr: std::ptr::null_mut(),
+            state: &state,
+            npu_slot: NO_NPU_SLOT,
+            npu_off: 0,
+        });
+    }
+    for tiles in [48, 102] {
+        let st = crate::npu_prefill::MoeStaging::separate(
+            buf(0, tiles * tile_bytes),
+            buf(1, weight_bytes),
+            buf(2, tiles * tile_bytes),
+            buf(3, 8192),
+        );
+        let waves = plan_moe_waves_with_limit(
+            &pairs,
+            &ready,
+            st,
+            true,
+            false,
+            weight_bytes,
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            8,
+            true,
+            true,
+            None,
+            0,
+            &experts,
+            true,
+            Some(&mut hot),
+            None,
+            Some(hot_prefix),
+            true,
+        );
+        let [wave] = waves.as_slice() else {
+            panic!("expected one verify wave for {tiles} staging tiles");
+        };
+        assert_eq!(wave.locals, (0..tiles).collect::<Vec<_>>());
+        assert_eq!(wave.args.d_off, st.d_off);
+        assert_eq!(wave.args.experts as usize, tiles);
+        assert_eq!(wave.tiles, (0..tiles).map(|i| (i, 0)).collect::<Vec<_>>());
+        assert_eq!(
+            wave.x_offs,
+            (0..tiles).map(|i| i * tile_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(wave.y_offs, wave.x_offs);
+        assert!(wave.w4a8_copies.is_empty() && wave.w4a8_packs.is_empty());
+        for io_groups in [1, 3] {
+            assert_eq!(
+                verify_moe_collect_index(waves.len(), io_groups, false),
+                (io_groups > 1).then_some(0),
+            );
+            assert_eq!(
+                verify_moe_collect_index(waves.len(), io_groups, true),
+                (io_groups == 1).then_some(0),
+            );
+        }
+    }
 }
 
 fn mid_verify_drop_enabled_env() -> bool {

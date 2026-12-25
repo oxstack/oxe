@@ -163,7 +163,7 @@ pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option
             return None;
         }
         let leaf = root.join(path);
-        for dir in leaf.ancestors().take_while(|d| *d != root) {
+        for dir in leaf.ancestors().take_while(|d| d.starts_with(root)) {
             let max = match read_to_string(dir.join("memory.max")) {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -185,8 +185,21 @@ pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option
 }
 
 #[cfg(any(feature = "npu-device", test))]
+const DECODE_PRESSURE_RESERVE: usize = 2 << 30;
+
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn surplus(free: usize, working: usize) -> Option<usize> {
     free.checked_sub(working)?.checked_sub(3 << 30)
+}
+
+/// Hysteresis floor for post-prefill decode eviction (`1 GiB` below admission's
+/// `3 GiB` reserve) so a freshly admitted multi-PD W4A8 backend is not immediately
+/// evicted by routine KV/checkpoint allocation on 32 GiB hosts while preserving a
+/// hard `2 GiB` safety reserve under `MemorySwapMax=0`.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn surplus_decode(free: usize, working: usize) -> Option<usize> {
+    free.checked_sub(working)?
+        .checked_sub(DECODE_PRESSURE_RESERVE)
 }
 
 #[cfg(test)]
@@ -206,6 +219,15 @@ fn pressure_admission_and_decode_release() {
     assert_eq!(surplus(12 * g, 9 * g), Some(0));
     assert_eq!(surplus(12 * g - 1, 9 * g), None);
     assert_eq!(surplus(host, usize::MAX), None);
+    assert_eq!(surplus_decode(11 * g, 9 * g), Some(0));
+    assert_eq!(surplus_decode(11 * g - 1, 9 * g), None);
+    assert_eq!(surplus_decode(12 * g, 9 * g), Some(g));
+    let w4a8_cap = 2000usize << 20;
+    let w8_cap = 3200usize << 20;
+    let w4a8_tries: Vec<_> = session_attempts_with_pd_cap(Some(9 * g), 4, None, w4a8_cap).collect();
+    assert_eq!(w4a8_tries, vec![4, 3, 2, 1]);
+    let w8_tries: Vec<_> = session_attempts_with_pd_cap(Some(10 * g), 2, None, w8_cap).collect();
+    assert_eq!(w8_tries, vec![2, 1]);
 }
 
 #[cfg(feature = "npu-device")]
@@ -217,48 +239,46 @@ pub(super) fn live_dma_budget() -> Option<usize> {
     )
 }
 
-// W4A8 MoE experts are ~1.52 MiB each (~6.47 GiB across 27 MiniCPM5 layers + ~2.0 GiB dense
-// and staging across 4 PDs = ~8.5 GiB total, ~2.12 GiB/PD). Budgeting 2.5 GiB per PD unlocks
-// safe 4-PD W4A8 inside 26 GiB MemoryMax/MemorySwapMax=0 scopes while keeping >= 1.5 GiB DMA
-// margin plus the 3 GiB surplus reserve intact and falling back 4->3->2->1 on any shortage.
 #[cfg(any(feature = "npu-device", test))]
 pub(super) const W4A8_PD_CAP: usize = 2560 << 20;
 
-// Budget the full per-PD tier, including staging, dense weights and slab rounding.
-#[cfg(test)]
-fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
-    session_attempts_with_cap(budget, HOT_TIER_PD_CAP)
+// A full W4A8 mirror needs the actual packed bytes, not four maximum
+// per-PD virtual address windows. Keep the native-weight budget rule, and
+// let the live allocators enforce the window, slots and pressure per mapping.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn session_attempts(
+    budget: Option<usize>,
+    max_sessions: usize,
+    w4a8_mirror_bytes: Option<usize>,
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
+    session_attempts_with_pd_cap(budget, max_sessions, w4a8_mirror_bytes, HOT_TIER_PD_CAP)
 }
 
 #[cfg(any(feature = "npu-device", test))]
-fn session_attempts_with_cap(budget: Option<usize>, pd_cap: usize) -> impl Iterator<Item = usize> {
-    let sessions = (budget.unwrap_or_default() / pd_cap.max(1)).clamp(1, 4);
+pub(super) fn session_attempts_with_pd_cap(
+    budget: Option<usize>,
+    max_sessions: usize,
+    w4a8_mirror_bytes: Option<usize>,
+    pd_cap: usize,
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
+    let budget = budget.unwrap_or_default();
+    let full = w4a8_mirror_bytes.map_or(0, |bytes| {
+        budget.saturating_sub(bytes) / super::MOE_PER_PD_STAGING_OVERHEAD_BYTES
+    });
+    let sessions = (budget / pd_cap).max(full).clamp(1, max_sessions);
     (1..=sessions).rev()
 }
 
 #[cfg(any(feature = "npu-device", test))]
-#[allow(dead_code)]
 pub(super) fn prepare<T, R>(
-    budget: Option<usize>,
-    initial: T,
-    session_count: impl Fn(&T) -> usize,
-    open: impl Fn(usize) -> Result<T, String>,
-    build: impl Fn(T) -> Result<R, String>,
-) -> Result<R, String> {
-    prepare_with_cap(budget, HOT_TIER_PD_CAP, initial, session_count, open, build)
-}
-
-#[cfg(any(feature = "npu-device", test))]
-pub(super) fn prepare_with_cap<T, R>(
-    budget: Option<usize>,
-    pd_cap: usize,
+    attempts: impl Iterator<Item = usize>,
     initial: T,
     session_count: impl Fn(&T) -> usize,
     open: impl Fn(usize) -> Result<T, String>,
     build: impl Fn(T) -> Result<R, String>,
 ) -> Result<R, String> {
     let mut initial = Some(initial);
-    for sessions in session_attempts_with_cap(budget, pd_cap) {
+    for sessions in attempts {
         let backend = match initial.take() {
             Some(backend) if session_count(&backend) == sessions => Ok(backend),
             previous => {
@@ -279,6 +299,10 @@ pub(super) fn prepare_with_cap<T, R>(
         }
     }
     unreachable!("at least one PD is attempted");
+}
+
+pub(super) fn calibrated_x_plus() -> bool {
+    sched::calibrated_x_plus()
 }
 
 // On X Plus the primary PD starts failing mappings around 2320 MiB.
@@ -402,23 +426,29 @@ mod tests {
             )
         };
         assert_eq!(
-            session_attempts(budget(16, 0, 0)).collect::<Vec<_>>(),
+            session_attempts(budget(16, 0, 0), 4, None).collect::<Vec<_>>(),
             [3, 2, 1]
         );
         assert_eq!(
-            session_attempts(budget(12, 0, 0)).collect::<Vec<_>>(),
+            session_attempts(budget(12, 0, 0), 4, None).collect::<Vec<_>>(),
             [2, 1]
         );
         assert_eq!(
-            session_attempts(budget(32, 7, 0)).collect::<Vec<_>>(),
+            session_attempts(budget(32, 7, 0), 4, None).collect::<Vec<_>>(),
             [2, 1]
         );
-        assert_eq!(session_attempts(budget(32, 1, 0)).collect::<Vec<_>>(), [1]);
-        assert_eq!(session_attempts(budget(3, 12, 12)).collect::<Vec<_>>(), [1]);
-        assert_eq!(session_attempts(None).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            session_attempts(budget(32, 1, 0), 4, None).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            session_attempts(budget(3, 12, 12), 4, None).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(session_attempts(None, 4, None).collect::<Vec<_>>(), [1]);
         // System DMA heap ignores low CmaFree (movable page cache in CMA) and budgets by MemAvailable.
         assert_eq!(
-            session_attempts(sys_heap_budget(21, 2, 0)).collect::<Vec<_>>(),
+            session_attempts(sys_heap_budget(21, 2, 0), 4, None).collect::<Vec<_>>(),
             [4, 3, 2, 1]
         );
         assert_eq!(sys_heap_budget(21, 2, 0), Some(17 << 30));
@@ -445,7 +475,7 @@ mod tests {
         };
         let attempts = std::cell::RefCell::new(Vec::new());
         let backend = prepare(
-            Some(3 * HOT_TIER_PD_CAP),
+            session_attempts(Some(3 * HOT_TIER_PD_CAP), 4, None),
             open(1).unwrap(),
             |b| b.count,
             open,
@@ -466,18 +496,36 @@ mod tests {
     }
 
     #[test]
+    fn w4a8_uses_packed_bytes_and_staging_for_session_admission() {
+        let mirror = (7 << 30) + (128 << 20);
+        let stage = super::super::MOE_PER_PD_STAGING_OVERHEAD_BYTES;
+        let full = mirror + 4 * stage;
+        assert!(full < 4 * HOT_TIER_PD_CAP);
+        let attempts =
+            |free, max| session_attempts(Some(free), max, Some(mirror)).collect::<Vec<_>>();
+        assert_eq!(attempts(full, 4), [4, 3, 2, 1]);
+        assert_eq!(attempts(full - 1, 4), [3, 2, 1]);
+        assert_eq!(attempts(full, 3), [3, 2, 1]);
+        assert_eq!(attempts(mirror - 1, 4), [2, 1]);
+    }
+
+    #[test]
     fn fourth_session_requires_a_full_tier_and_leaves_command_headroom() {
         assert_eq!(
-            session_attempts(Some(4 * HOT_TIER_PD_CAP - 1)).next(),
-            Some(3)
-        );
-        assert_eq!(session_attempts(Some(4 * HOT_TIER_PD_CAP)).next(), Some(4));
-        assert_eq!(
-            session_attempts_with_cap(Some(4 * W4A8_PD_CAP - 1), W4A8_PD_CAP).next(),
+            session_attempts(Some(4 * HOT_TIER_PD_CAP - 1), 4, None).next(),
             Some(3)
         );
         assert_eq!(
-            session_attempts_with_cap(Some(12999 << 20), W4A8_PD_CAP).collect::<Vec<_>>(),
+            session_attempts(Some(4 * HOT_TIER_PD_CAP), 4, None).next(),
+            Some(4)
+        );
+        assert_eq!(
+            session_attempts_with_pd_cap(Some(4 * W4A8_PD_CAP - 1), 4, None, W4A8_PD_CAP).next(),
+            Some(3)
+        );
+        assert_eq!(
+            session_attempts_with_pd_cap(Some(12999 << 20), 4, None, W4A8_PD_CAP)
+                .collect::<Vec<_>>(),
             [4, 3, 2, 1]
         );
         let mut layers = [0; 4];
@@ -498,7 +546,14 @@ mod tests {
                 Ok,
             );
             assert!(pool.len() <= slots);
-            assert_eq!(pool[0], oxn::MAX_SLOT_BYTES);
+            assert_eq!(
+                pool[0],
+                if calibrated_x_plus() {
+                    128 << 20
+                } else {
+                    oxn::MAX_SLOT_BYTES
+                }
+            );
             assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
             // Compact mode retains 128 MiB cap for fragmented/constrained PDs.
             let compact_pool = allocate_hot_pool(

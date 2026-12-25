@@ -215,6 +215,18 @@ impl WorkspaceSamScope {
         max_len: usize,
         out: &mut Vec<u32>,
     ) -> bool {
+        self.draft_match_len(anchor, min_match, min_avail, max_len, out)
+            .is_some()
+    }
+
+    pub(crate) fn draft_match_len(
+        &self,
+        anchor: &[u32],
+        min_match: usize,
+        min_avail: usize,
+        max_len: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         if let Some(seed) = &self.prior {
             let width = anchor.len().min(SUFFIX);
             if width >= min_match.max(1) && max_len >= min_avail.max(1) {
@@ -227,13 +239,13 @@ impl WorkspaceSamScope {
                         out.extend_from_slice(
                             &seed[end..end.saturating_add(max_len).min(seed.len())],
                         );
-                        return true;
+                        return Some(width);
                     }
                 }
             }
         }
         self.store
-            .try_draft_min_avail(&self.key, anchor, min_match, min_avail, max_len, out)
+            .draft_match_len(&self.key, anchor, min_match, min_avail, max_len, out)
     }
 
     #[inline]
@@ -730,13 +742,25 @@ impl CompactSam {
         max_len: usize,
         out: &mut Vec<u32>,
     ) -> bool {
+        self.draft_match_len(anchor, min_match, min_avail, max_len, out)
+            .is_some()
+    }
+
+    fn draft_match_len(
+        &self,
+        anchor: &[u32],
+        min_match: usize,
+        min_avail: usize,
+        max_len: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         out.clear();
         if min_match == 0 || min_avail == 0 || max_len == 0 || self.tokens.len() < min_match + 1 {
-            return false;
+            return None;
         }
         let (v, l) = self.walk_suffix(anchor);
         if l < min_match {
-            return false;
+            return None;
         }
         let mut cur = v;
         let mut cur_len = l;
@@ -750,7 +774,7 @@ impl CompactSam {
                 let avail = self.avail_after_matched(anchor, ep, max_len, cur_len);
                 if avail >= min_avail {
                     out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + avail]);
-                    return true;
+                    return Some(cur_len);
                 }
             }
             if st.link <= 0 {
@@ -759,7 +783,7 @@ impl CompactSam {
             cur = st.link as usize;
             cur_len = self.states[cur].len as usize;
         }
-        false
+        None
     }
 
     /// Convenience wrapper over [`CompactSam::try_draft_min_avail`] with `min_avail = 1`.
@@ -984,22 +1008,39 @@ impl WorkspaceSamStore {
         max_len: usize,
         out: &mut Vec<u32>,
     ) -> bool {
+        self.draft_match_len(key, anchor, min_match, min_avail, max_len, out)
+            .is_some()
+    }
+
+    fn draft_match_len(
+        &self,
+        key: &WorkspaceSamKey,
+        anchor: &[u32],
+        min_match: usize,
+        min_avail: usize,
+        max_len: usize,
+        out: &mut Vec<u32>,
+    ) -> Option<usize> {
         out.clear();
         if !self.enabled || anchor.is_empty() || max_len == 0 {
-            return false;
+            return None;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.tick = inner.tick.wrapping_add(1);
         let tick = inner.tick;
-        let Some(entry) = inner.entries.iter_mut().find(|e| &e.key == key) else {
-            return false;
-        };
+        let entry = inner.entries.iter_mut().find(|e| &e.key == key)?;
         entry.last_used = tick;
         entry
             .sam
-            .try_draft_min_avail(anchor, min_match, min_avail, max_len, out)
-            || entry.repo.as_ref().is_some_and(|r| {
-                r.try_draft_min_avail(anchor, min_match.max(4), min_avail, max_len, out)
+            .draft_match_len(anchor, min_match, min_avail, max_len, out)
+            .or_else(|| {
+                entry.repo.as_ref()?.draft_match_len(
+                    anchor,
+                    min_match.max(4),
+                    min_avail,
+                    max_len,
+                    out,
+                )
             })
     }
 
@@ -1118,6 +1159,9 @@ mod tests {
         a.match_prior(&prompt);
         let mut out = Vec::new();
         assert!(a.try_draft_min_avail(&[126, 127, 128], 3, 4, 4, &mut out));
+        assert_eq!(out, [129, 130, 131, 132]);
+        let long_anchor: Vec<_> = (117..=128).collect();
+        assert_eq!(a.draft_match_len(&long_anchor, 6, 4, 4, &mut out), Some(12));
         assert_eq!(out, [129, 130, 131, 132]);
         let mut fast = scope(1, "a");
         fast.key.mode = "fast";

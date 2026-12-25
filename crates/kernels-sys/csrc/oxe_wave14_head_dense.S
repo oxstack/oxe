@@ -1,3 +1,10 @@
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX) && !defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
+#define OXE_DECODE_PAIR ldp
+#define OXE_DECODE_PREFETCH pldl1keep
+#else
+#define OXE_DECODE_PAIR ldnp
+#define OXE_DECODE_PREFETCH pldl1strm
+#endif
 #include "oxe_asm_macros.h"
 // Wave 14. Decode ABI matches oxe_vl_*_1lane (K, out, weights, act, N).
 // Verify trials take output and activation pointer arrays and a sixth M argument.
@@ -53,16 +60,15 @@ OXE_FUNC_END(\name)
     sdot v\a\().4s,v23.16b,v21.16b
     sdot v\b\().4s,v\r\().16b,v22.16b
 .endm
-.set temporal_w14,0
 .macro stripe off
-.if temporal_w14
+.if q4_temporal
     ldp q17,q18,[x8,#\off]
     ld1r {v21.2d},[x6],#8
     ldp q19,q20,[x8,#(\off+32)]
 .else
-    ldnp q17,q18,[x8,#\off]
+    OXE_DECODE_PAIR q17,q18,[x8,#\off]
     ld1r {v21.2d},[x6],#8
-    ldnp q19,q20,[x8,#(\off+32)]
+    OXE_DECODE_PAIR q19,q20,[x8,#(\off+32)]
 .endif
     ld1r {v22.2d},[x7],#8
     nibble 17,1,5
@@ -94,26 +100,18 @@ OXE_FUNC_END(\name)
 .macro stripe5 off
     ld1r {v21.2d},[x6],#8
     ld1r {v22.2d},[x7],#8
-.if temporal_w14
-    ldp q17,q18,[x8,#\off]
-.else
-    ldnp q17,q18,[x8,#\off]
-.endif
+    OXE_DECODE_PAIR q17,q18,[x8,#\off]
     ldp q19,q20,[x13,#\off]
     five 17,19,1,5
     five 18,20,2,6
-.if temporal_w14
-    ldp q17,q18,[x8,#(\off+32)]
-.else
-    ldnp q17,q18,[x8,#(\off+32)]
-.endif
+    OXE_DECODE_PAIR q17,q18,[x8,#(\off+32)]
     ldp q19,q20,[x13,#(\off+32)]
     five 17,19,3,7
     five 18,20,4,16
 .endm
 
 .macro asymmetric name,bits,stream=1,fused_min=0,temporal=0
-.set temporal_w14,\temporal
+.set q4_temporal,\temporal
 start \name,8,3
 .if \bits == 5
     movi v30.16b,#1
@@ -131,7 +129,7 @@ start \name,8,3
     .if (\bits == 4) && \stream
     .set hint,1152
     .rept 9
-    prfm pldl1strm,[x2,#hint]
+    prfm OXE_DECODE_PREFETCH,[x2,#hint]
     .set hint,hint+128
     .endr
     .endif
@@ -284,10 +282,10 @@ asymmetric oxe_w14_q5,5
 // 256 * 128 * 128 * 128 = 2^29 bounds the scaled int32 sum.
 // SCVTF #2 cancels the exact factor before the original FP fold.
 .macro sixpair off,shift,a,b,c,d,lo,hi
-    .if apple_q6 || temporal_w14
+    .if apple_q6 || q6_temporal
     ldp q16,q17,[x6,#(\lo+\off)]
     .else
-    ldnp q16,q17,[x6,#(\lo+\off)]
+    OXE_DECODE_PAIR q16,q17,[x6,#(\lo+\off)]
     .endif
     ldp q18,q19,[x7,#(\hi+\off)]
     eor v18.16b,v18.16b,v31.16b
@@ -346,7 +344,7 @@ asymmetric oxe_w14_q5,5
 .endm
 .macro sixkernel name,apple,stream=1,temporal=0
 .set apple_q6,\apple
-.set temporal_w14,\temporal
+.set q6_temporal,\temporal
 start \name,8,3
     movi v31.16b,#170
     movi v30.16b,#252
@@ -360,13 +358,13 @@ start \name,8,3
     // One packed record ahead, covering both planes.
     .set hint,1680
     .rept 14
-    prfm pldl1strm,[x2,#hint]
+    prfm OXE_DECODE_PREFETCH,[x2,#hint]
     .set hint,hint+128
     .endr
     .elseif apple_q6
     .set hint,1680
     .rept 27
-    prfm pldl1strm,[x2,#hint]
+    prfm OXE_DECODE_PREFETCH,[x2,#hint]
     .set hint,hint+64
     .endr
     .endif
@@ -421,7 +419,7 @@ start oxe_w14_q80,5,2
     movi v24.4s,#0
     movi v25.4s,#0
     .irp off,0,32,64,96
-    ldnp q0,q1,[x2,#\off]
+    OXE_DECODE_PAIR q0,q1,[x2,#\off]
     ld1r {v2.2d},[x5],#8
     sdot v24.4s,v0.16b,v2.16b
     sdot v25.4s,v1.16b,v2.16b
@@ -498,10 +496,10 @@ OXE_SYM(oxe_w14_q80_packed):
     ldp q26,q27,[x13,#32]
     ldr d17,[x13,#64]
     add x13,x13,#72
-    ldnp q0,q1,[x2]
-    ldnp q2,q3,[x2,#32]
-    ldnp q4,q5,[x2,#64]
-    ldnp q6,q7,[x2,#96]
+    OXE_DECODE_PAIR q0,q1,[x2]
+    OXE_DECODE_PAIR q2,q3,[x2,#32]
+    OXE_DECODE_PAIR q4,q5,[x2,#64]
+    OXE_DECODE_PAIR q6,q7,[x2,#96]
     zip1 v16.8h,v16.8h,v16.8h
     dup v17.2d,v17.d[0]
     movi v28.4s,#0
@@ -547,14 +545,14 @@ OXE_SYM(oxe_w14_q80_pairs):
 3:  ldr d16,[x2],#8
     ld1r {v17.4h},[x9],#2
     ld1r {v18.4h},[x11],#2
-    ldnp q0,q1,[x2]
-    ldnp q2,q3,[x2,#32]
+    OXE_DECODE_PAIR q0,q1,[x2]
+    OXE_DECODE_PAIR q2,q3,[x2,#32]
     zip1 v17.4h,v17.4h,v18.4h
     zip1 v16.8h,v16.8h,v16.8h
     ldp q20,q21,[x9],#32
     ldp q22,q23,[x11],#32
-    ldnp q4,q5,[x2,#64]
-    ldnp q6,q7,[x2,#96]
+    OXE_DECODE_PAIR q4,q5,[x2,#64]
+    OXE_DECODE_PAIR q6,q7,[x2,#96]
     zip1 v24.2d,v20.2d,v22.2d
     zip2 v25.2d,v20.2d,v22.2d
     zip1 v26.2d,v21.2d,v23.2d
@@ -664,10 +662,10 @@ OXE_SYM(\name):
     movi v31.4s,#0
 .endif
 2:  ldr d16,[x2],#8
-    ldnp q0,q1,[x2]
-    ldnp q2,q3,[x2,#32]
-    ldnp q4,q5,[x2,#64]
-    ldnp q6,q7,[x2,#96]
+    OXE_DECODE_PAIR q0,q1,[x2]
+    OXE_DECODE_PAIR q2,q3,[x2,#32]
+    OXE_DECODE_PAIR q4,q5,[x2,#64]
+    OXE_DECODE_PAIR q6,q7,[x2,#96]
     zip1 v16.8h,v16.8h,v16.8h
     fcvtl2 v17.4s,v16.8h
     fcvtl v16.4s,v16.4h
@@ -725,7 +723,7 @@ q80_wide oxe_w14_q80_eight,4
     fmla v\b\().4s,v8.4s,v18.4s
 .endm
 
-.macro stream_q80 name,lanes,temporal=0
+.macro stream_q80 name,lanes
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
     fmov x17,d8
@@ -756,11 +754,7 @@ OXE_SYM(\name):
     ldp q2,q3,[x2,#32]
     ldp q4,q5,[x2,#64]
     ldp q6,q7,[x2,#96]
-.if \temporal
-    prfm pldl1keep,[x2,#544]
-.else
-    prfm pldl1strm,[x2,#544]
-.endif
+    prfm OXE_DECODE_PREFETCH,[x2,#544]
     add x2,x2,#128
     zip1 v16.8h,v16.8h,v16.8h
     fcvtl2 v17.4s,v16.8h
@@ -841,13 +835,11 @@ OXE_FUNC_END(oxe_k4_v6)
 
 #ifdef __linux__
 asymmetric oxe_w14_q5_fused,5,1,1
-// Oryon temporal (ldp, zero pldl1strm) variants; preserves existing entry offsets.
-asymmetric oxe_w14_q4_oryon,4,0,0,1
-sixkernel oxe_w14_q6_oryon,0,0,1
-.text
+asymmetric oxe_w14_q4_keep,4,0,0,1
+sixkernel oxe_w14_q6_keep,0,0,1
 .p2align 4
-OXE_FUNC_BEGIN(oxe_k4_v6_oryon)
-OXE_SYM(oxe_k4_v6_oryon):
+OXE_FUNC_BEGIN(oxe_k4_v6_keep)
+OXE_SYM(oxe_k4_v6_keep):
     stp x29,x30,[sp,#-48]!
     mov x29,sp
     stp x1,x2,[sp,#16]
@@ -857,16 +849,13 @@ OXE_SYM(oxe_k4_v6_oryon):
     mov x2,x0
     mov w0,#2048
     mov w4,w5
-    bl OXE_SYM(oxe_w14_q4_oryon)
+    bl OXE_SYM(oxe_w14_q4_keep)
     ldp x2,x3,[sp,#16]
     ldp x1,x4,[sp,#32]
     mov w0,#2048
     ldp x29,x30,[sp],#48
-    b OXE_SYM(oxe_w14_q6_oryon)
-OXE_FUNC_END(oxe_k4_v6_oryon)
-.irp n,1,2,3,4,5,6,7,8
-stream_q80 oxe_w14_q80_\n\()lane_oryon,\n,1
-.endr
+    b OXE_SYM(oxe_w14_q6_keep)
+OXE_FUNC_END(oxe_k4_v6_keep)
 #endif
 
 #ifdef __APPLE__
@@ -875,3 +864,6 @@ asymmetric oxe_w14_q4_base,4,0
 sixkernel oxe_w14_q6_base,0,0
 #endif
 #endif
+
+#undef OXE_DECODE_PAIR
+#undef OXE_DECODE_PREFETCH

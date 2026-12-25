@@ -9,8 +9,10 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #if defined(__linux__)
 #include <linux/futex.h>
@@ -32,6 +34,48 @@ inline std::atomic<uint64_t> & fuse_waits() { static std::atomic<uint64_t> v{0};
 // The executor establishes the same policy on every worker for one pool job.
 // No CPU sampling in wait(): migration must never change a group's quorum.
 inline thread_local bool fuse_three_way = false;
+
+inline bool fuse_is_snapdragon_oryon() {
+    static const bool oryon = []() -> bool {
+        FILE * info = std::fopen("/proc/cpuinfo", "r");
+        if (!info) return false;
+        char line[256];
+        unsigned id = 0;
+        bool found = false;
+        while (std::fgets(line, sizeof line, info)) {
+            if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
+            found = (id == 0x51u);
+            if (!found) break;
+        }
+        std::fclose(info);
+        return found;
+    }();
+    return oryon;
+}
+inline bool fuse_is_calibrated_x_plus() {
+    static const bool xplus = [] {
+        FILE * info = std::fopen("/proc/device-tree/compatible", "rb");
+        if (!info) return false;
+        constexpr char id[] = "qcom,x1p42100";
+        char entry[sizeof(id)];
+        size_t length = 0;
+        bool found = false;
+        for (int byte; (byte = std::fgetc(info)) != EOF;) {
+            if (byte == 0) {
+                if (length == sizeof(id) - 1 && std::memcmp(entry, id, length) == 0) {
+                    found = true;
+                    break;
+                }
+                length = 0;
+            } else if (length < sizeof(entry)) {
+                entry[length++] = static_cast<char>(byte);
+            }
+        }
+        std::fclose(info);
+        return found;
+    }();
+    return xplus;
+}
 #endif
 
 struct FuseBarrier {
@@ -97,11 +141,16 @@ struct FuseBarrier {
 
     inline void wait_generation(uint32_t g) {
         static const uint32_t cap = []() -> uint32_t {
+#if defined(__linux__) && defined(__aarch64__)
+            const uint32_t default_spins = fuse_is_calibrated_x_plus() ? 65536u : 2048u;
+#else
+            const uint32_t default_spins = 2048u;
+#endif
             const char * s = std::getenv("OXE_QWEN4_SPINS");
-            if (!s || *s < '0' || *s > '9') return 2048;
+            if (!s || *s < '0' || *s > '9') return default_spins;
             char * end = nullptr;
             const auto value = std::strtoul(s, &end, 10);
-            return *end == 0 && value <= 65536 ? uint32_t(value) : 2048u;
+            return *end == 0 && value <= 65536u ? uint32_t(value) : default_spins;
         }();
         uint32_t spins = 0;
         while (gen.load(std::memory_order_acquire) == g) {

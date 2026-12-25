@@ -50,6 +50,13 @@ six oxe_cpm5_down_q6k_k512_1,1
     add x7,x7,#128
 .endm
 
+.macro scale6 a,b,c
+    fmul v\a\().4s,v\a\().4s,v1.4s
+    scvtf v\b\().4s,v\b\().4s,#2
+    fmul v\b\().4s,v\b\().4s,v\a\().4s
+    fadd v\c\().4s,v\c\().4s,v\b\().4s
+.endm
+
 .macro down6_2 name
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
@@ -118,12 +125,6 @@ OXE_SYM(\name):
     ldp d8,d9,[sp],#64
     ret
 OXE_FUNC_END(\name)
-.endm
-.macro scale6 a,b,c
-    fmul v\a\().4s,v\a\().4s,v1.4s
-    scvtf v\b\().4s,v\b\().4s,#2
-    fmul v\b\().4s,v\b\().4s,v\a\().4s
-    fadd v\c\().4s,v\c\().4s,v\b\().4s
 .endm
 down6_2 oxe_cpm5_down_q6k_k512_2
 
@@ -745,18 +746,15 @@ whole oxe_cpm5_exp_q446_1,oxe_cpm5_down_q6k_k512_1,1
 whole oxe_cpm5_exp_q444_2,oxe_cpm5_down_q4k_k512_np,2,CPM5_PAIR4
 whole oxe_cpm5_exp_q446_2,oxe_cpm5_down_q6k_k512_np,2,oxe_cpm5_down_q6k_k512_2
 #ifdef __linux__
-// Oryon temporal (ldp, zero pldl1strm) variants; leaves Apple/generic offsets intact.
-.set rows,0
-.set oryon_no_strm,1
-asymmetric oxe_cpm5_down_q4k_k512_1_oryon,4,1
-six oxe_cpm5_down_q6k_k512_1_oryon,1
-down6_2 oxe_cpm5_down_q6k_k512_2_oryon
-multi oxe_cpm5_down_q4k_k512_np_oryon,CPM5_PAIR4,oxe_cpm5_down_q4k_k512_1_oryon,1152,4
-multi oxe_cpm5_down_q6k_k512_np_oryon,oxe_cpm5_down_q6k_k512_2_oryon,oxe_cpm5_down_q6k_k512_1_oryon,1680,6
-whole oxe_cpm5_exp_q444_1_oryon,oxe_cpm5_down_q4k_k512_1_oryon,1,0,oxe_w10_gu4
-whole oxe_cpm5_exp_q446_1_oryon,oxe_cpm5_down_q6k_k512_1_oryon,1,0,oxe_w10_gu4
-whole oxe_cpm5_exp_q444_2_oryon,oxe_cpm5_down_q4k_k512_np_oryon,2,CPM5_PAIR4,oxe_w10_gu4
-whole oxe_cpm5_exp_q446_2_oryon,oxe_cpm5_down_q6k_k512_np_oryon,2,oxe_cpm5_down_q6k_k512_2_oryon,oxe_w10_gu4
-.set oryon_no_strm,0
+.set rows,1
+asymmetric oxe_cpm5_down_q4k_k512_1_keep,4,1
+six oxe_cpm5_down_q6k_k512_1_keep,1
+whole oxe_cpm5_exp_q444_1_keep,oxe_cpm5_down_q4k_k512_1_keep,1,0,oxe_w10_gu4
+whole oxe_cpm5_exp_q446_1_keep,oxe_cpm5_down_q6k_k512_1_keep,1,0,oxe_w10_gu4
+down6_2 oxe_cpm5_down_q6k_k512_2_keep
+multi oxe_cpm5_down_q4k_k512_np_keep,CPM5_PAIR4,oxe_cpm5_down_q4k_k512_1_keep,1152,4
+multi oxe_cpm5_down_q6k_k512_np_keep,oxe_cpm5_down_q6k_k512_2_keep,oxe_cpm5_down_q6k_k512_1_keep,1680,6
+whole oxe_cpm5_exp_q444_2_keep,oxe_cpm5_down_q4k_k512_np_keep,2,CPM5_PAIR4,oxe_w10_gu4
+whole oxe_cpm5_exp_q446_2_keep,oxe_cpm5_down_q6k_k512_np_keep,2,oxe_cpm5_down_q6k_k512_2_keep,oxe_w10_gu4
 #endif
 OXE_STACK_NOTE

@@ -288,7 +288,7 @@ pub fn default_oxe_cpu_pools_for(
     };
     let (decode, prefill) = select_pools(&all, root, stride, apple, interrupts.as_deref());
     // On 12-core X Elite:
-    // - MiniCPM5 decode & verify scale +15%..+29% across all 11 quiet cores while
+    // - MiniCPM5 decode & verify scale +15%..+29% across all 10 quiet cores while
     //   Hexagon NPU prefill runs fastest on the 8-core quiet team (avoiding cross-cluster
     //   contention with the DMA pack/RPC cores).
     // - Other models sustain higher device prefill on the shared 8-core team unless

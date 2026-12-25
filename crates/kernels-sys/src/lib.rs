@@ -1145,7 +1145,7 @@ pub unsafe fn try_k4_v6(
                 vo: *mut f32,
                 rows: i32,
             );
-            fn oxe_k4_v6_oryon(
+            fn oxe_k4_v6_keep(
                 k: *const u8,
                 v: *const u8,
                 x: *const u8,
@@ -1155,19 +1155,19 @@ pub unsafe fn try_k4_v6(
             );
         }
         // SAFETY: panel sizes checked above, storage guaranteed by caller.
-        let leaf = if sched::is_snapdragon() {
-            oxe_k4_v6_oryon
+        let kernel = if sched::is_snapdragon() {
+            oxe_k4_v6_keep
         } else {
             oxe_k4_v6
         };
-        unsafe { leaf(k, v, x, ko, vo, rows as i32) };
+        unsafe { kernel(k, v, x, ko, vo, rows as i32) };
         return true;
     }
     false
 }
 
-/// Decode one routed expert. Multi-expert tensors approximate the cold streams
-/// measured in Wave 13. Dense projections and shared experts use the usual path.
+/// Decode one routed expert using the narrow packed-panel kernel when supported.
+/// Dense projections and shared experts use the general projection path.
 ///
 /// # Safety
 /// Same packed matrix, activation and output requirements as [`gemv_1lane_raw`].
@@ -1217,23 +1217,21 @@ unsafe fn try_gemv_expert_1lane(
             fn oxe_w13_q4_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
             fn oxe_w13_q6_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
             #[cfg(target_os = "linux")]
-            fn oxe_w13_q4_oryon(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
+            fn oxe_w13_q4_keep(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
             #[cfg(target_os = "linux")]
-            fn oxe_w13_q6_oryon(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
+            fn oxe_w13_q6_keep(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
         }
-        #[cfg(target_os = "linux")]
-        let oryon = sched::is_snapdragon();
-        #[cfg(not(target_os = "linux"))]
-        let oryon = false;
         let kernel = match ty {
             #[cfg(target_os = "linux")]
-            QType::Q4K if oryon => oxe_w13_q4_oryon,
+            QType::Q4K if sched::is_snapdragon() => oxe_w13_q4_keep,
+            #[cfg(target_os = "linux")]
+            QType::Q6K
+                if sched::is_snapdragon() && !matches!((k, nc), (2560, 256) | (4096, 2048)) =>
+            {
+                oxe_w13_q6_keep
+            }
             QType::Q4K => oxe_w13_q4_4,
             // These two shapes beat v0.6.0 but trailed the Wave 12 schedule.
-            #[cfg(target_os = "linux")]
-            QType::Q6K if oryon && !matches!((k, nc), (2560, 256) | (4096, 2048)) => {
-                oxe_w13_q6_oryon
-            }
             QType::Q6K if !matches!((k, nc), (2560, 256) | (4096, 2048)) => oxe_w13_q6_4,
             _ => return false,
         };

@@ -54,7 +54,7 @@ OXE_VL_INLINE void oxe_vl_q80_1lane_body(int n, float * s0, const void * vx, con
     const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     for (size_t p = 1; p < 4 && p < total_blocks; p++) {
-        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + p);
+        oxe_vl_prfm_weight_block<sizeof(block_q8_0x4), 128>(w_base + p);
     }
     for (int x = 0; x < ng; x++) {
         const block_q8_0x4 * w = w_base + (size_t) x * nb;
@@ -62,7 +62,7 @@ OXE_VL_INLINE void oxe_vl_q80_1lane_body(int n, float * s0, const void * vx, con
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 4 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
+                oxe_vl_prfm_weight_block<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
             }
             int8x16_t x0, x1, x2, x3;
             float32x4_t xd;
@@ -152,7 +152,7 @@ OXE_VL_INLINE void oxe_vl_q80_run_pre(int n, float * const * s, const void * vx,
     const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     for (size_t pr = 1; pr < 4 && pr < total_blocks; pr++) {
-        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + pr);
+        oxe_vl_prfm_weight_block<sizeof(block_q8_0x4), 128>(w_base + pr);
     }
     constexpr bool ACCF_IN_MEM = (NP >= 5);
     for (int x = 0; x < ng; x++) {
@@ -173,7 +173,7 @@ OXE_VL_INLINE void oxe_vl_q80_run_pre(int n, float * const * s, const void * vx,
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 4 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
+                oxe_vl_prfm_weight_block<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
             }
             if constexpr (ACCF_IN_MEM) {
                 asm volatile("" : "+m"(accf_mem));
@@ -269,7 +269,7 @@ static __attribute__((noinline)) void oxe_vl_q80_run_fallback(int n, float * con
     const block_q8_0x4 * w_base = (const block_q8_0x4 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     for (size_t pr = 1; pr < 4 && pr < total_blocks; pr++) {
-        oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + pr);
+        oxe_vl_prfm_weight_block<sizeof(block_q8_0x4), 128>(w_base + pr);
     }
     constexpr bool ACCF_IN_MEM = (NP >= 5);
     for (int x = 0; x < ng; x++) {
@@ -290,7 +290,7 @@ static __attribute__((noinline)) void oxe_vl_q80_run_fallback(int n, float * con
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 4 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
+                oxe_vl_prfm_weight_block<sizeof(block_q8_0x4), 128>(w_base + idx + 4);
             }
             if constexpr (ACCF_IN_MEM) {
                 asm volatile("" : "+m"(accf_mem));

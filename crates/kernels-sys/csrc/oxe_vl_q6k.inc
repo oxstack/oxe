@@ -39,7 +39,7 @@ OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const
     {
         if (oxe_apple_silicon() && n == 2048) return oxe_apple_q6(n, s, w, x, nc);
 #ifdef __linux__
-        return oxe_snapdragon() ? oxe_w14_q6_oryon(n, s, w, x, nc) : oxe_w14_q6_base(n, s, w, x, nc);
+        return (oxe_snapdragon_oryon() ? oxe_w14_q6_keep : oxe_w14_q6_base)(n, s, w, x, nc);
 #else
         return oxe_w14_q6(n, s, w, x, nc);
 #endif
@@ -92,10 +92,10 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
     const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     if (total_blocks > 1) {
-        oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 1);
+        oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + 1);
     }
     if (nb <= 2 && total_blocks > 2) {
-        oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 2);
+        oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + 2);
     }
     for (int x = 0; x < ng; x++) {
         const block_q6_Kx8 * w = w_base + (size_t) x * nb;
@@ -104,10 +104,10 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 2 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
+                oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
             }
             if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
+                oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             int32x4_t I03 = vz;
             int32x4_t I47 = vz;
@@ -372,10 +372,10 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
     const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     if (total_blocks > 1) {
-        oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 1);
+        oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + 1);
     }
     if (nb <= 2 && total_blocks > 2) {
-        oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 2);
+        oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + 2);
     }
     constexpr bool ACCF_IN_MEM = (NP >= 2);
     for (int x = 0; x < ng; x++) {
@@ -398,10 +398,10 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 2 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
+                oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
             }
             if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
+                oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             if constexpr (ACCF_IN_MEM) {
                 // Keep accf_mem in L1 stack across the inner (half, sb, q) loop (frees 4*NP Q-regs).
@@ -557,7 +557,7 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
     const block_q6_Kx8 * w_base = (const block_q6_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     if (!Fused && total_blocks > 1) {
-        oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + 1);
+        oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + 1);
     }
     const int groups = Fused ? gu->blocks * 64 : ng;
     for (int group = 0; group < groups; ++group) {
@@ -572,7 +572,7 @@ OXE_VL_INLINE void oxe_vl_q6k_run_wide_body(
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (!Fused && idx + 2 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
+                oxe_vl_prfm_weight_block<sizeof(block_q6_Kx8), 256>(w_base + idx + 2);
             }
             asm volatile("" : "+m"(accf_mem));
 

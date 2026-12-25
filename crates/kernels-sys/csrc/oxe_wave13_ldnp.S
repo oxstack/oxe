@@ -38,17 +38,24 @@ OXE_FUNC_END(\name)
 
 // The x8 packing places 8 bytes per row in each stripe. Compare
 // two-row D pairs (join before SDOT) with four-row Q pairs.
-// Only use non-temporal hints on single-use code planes.
+// Linux production kernels keep expert panels temporal for reuse across tokens.
+#if !defined(WAVE13_TEST) && defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX)
+#define OXE_W13_PAIR ldp
+#define OXE_W13_PREFETCH pldl1keep
+#else
+#define OXE_W13_PAIR ldnp
+#define OXE_W13_PREFETCH pldl1strm
+#endif
 .macro cold a,b,base,off,tmp=23
 .if rows == 2
-    ldnp d\a,d\tmp,[\base,#\off]
+    OXE_W13_PAIR d\a,d\tmp,[\base,#\off]
     ins v\a\().d[1],v\tmp\().d[0]
-    ldnp d\b,d\tmp,[\base,#(\off+16)]
+    OXE_W13_PAIR d\b,d\tmp,[\base,#(\off+16)]
     ins v\b\().d[1],v\tmp\().d[0]
-.elseif rows == 0
+.elseif rows == 0 || rows == 1
     ldp q\a,q\b,[\base,#\off]
 .else
-    ldnp q\a,q\b,[\base,#\off]
+    OXE_W13_PAIR q\a,q\b,[\base,#\off]
 .endif
 .endm
 
@@ -97,8 +104,6 @@ OXE_FUNC_END(\name)
     five 18,20,4,16
 .endm
 
-.set oryon_no_strm,0
-
 .macro asymmetric name,bits,fixed=0
 start \name,\fixed
 .if \bits == 5
@@ -140,9 +145,9 @@ start \name,\fixed
     add x6,x5,#4
     add x7,x6,#32
 .if \fixed
-.if !oryon_no_strm
-    prfm pldl1strm,[x2,#2304]
-.endif
+    .if rows != 1
+    prfm OXE_W13_PREFETCH,[x2,#2304]
+    .endif
     .if block13
     mov v0.16b,v13.16b
     .else
@@ -189,16 +194,16 @@ start \name,\fixed
     stripe5 128
     stripe5 192
 .else
-.if rows == 0 && !oryon_no_strm
-    prfm pldl1strm,[x8,#1152]
+.if rows == 0
+    prfm OXE_W13_PREFETCH,[x8,#1152]
 .endif
-.if \fixed && !oryon_no_strm
-    prfm pldl1strm,[x8,#2304]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x8,#2304]
 .endif
     stripe 0
     stripe 64
-.if \fixed && !oryon_no_strm
-    prfm pldl1strm,[x8,#2432]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x8,#2432]
 .endif
     stripe 128
     stripe 192
@@ -399,9 +404,9 @@ start \name,\fixed
 .set block13,0
 .rept (1+\fixed)
 2:
-.if \fixed && !oryon_no_strm
-    prfm pldl1strm,[x2,#3360]
-    prfm pldl1strm,[x2,#3488]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x2,#3360]
+    prfm OXE_W13_PREFETCH,[x2,#3488]
 .endif
     add x6,x2,#144
     add x7,x2,#1168
@@ -427,22 +432,22 @@ start \name,\fixed
     // One 512-byte low half shares 256 high bytes. Encode all four
     // displacements in the paired loads and advance only between halves.
     .irp half,0,1
-.if \fixed
-    prfm pldl1strm,[x2,#(3616+768*\half)]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x2,#(3616+768*\half)]
 .endif
     sixgroup 0,0,0
-.if \fixed
-    prfm pldl1strm,[x2,#(3744+768*\half)]
-    prfm pldl1strm,[x2,#(3872+768*\half)]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x2,#(3744+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(3872+768*\half)]
 .endif
     sixgroup 0,128,128
-.if \fixed
-    prfm pldl1strm,[x2,#(4000+768*\half)]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x2,#(4000+768*\half)]
 .endif
     sixgroup 2,256,0
-.if \fixed
-    prfm pldl1strm,[x2,#(4128+768*\half)]
-    prfm pldl1strm,[x2,#(4256+768*\half)]
+.if \fixed && (rows != 1)
+    prfm OXE_W13_PREFETCH,[x2,#(4128+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(4256+768*\half)]
 .endif
     sixgroup 2,384,128
     .if \half == 0
@@ -502,13 +507,14 @@ finish13 \name,\fixed
     six oxe_w13_q6_\width
 .endr
 #ifdef __linux__
-.set rows,0
-.set oryon_no_strm,1
-    asymmetric oxe_w13_q4_oryon,4
-    asymmetric oxe_w13_q5_oryon,5
-    six oxe_w13_q6_oryon
-.set oryon_no_strm,0
+.set rows,1
+    asymmetric oxe_w13_q4_keep,4
+asymmetric oxe_w13_q5_keep,5
+    six oxe_w13_q6_keep
 #endif
 
 OXE_STACK_NOTE
 #endif
+
+#undef OXE_W13_PAIR
+#undef OXE_W13_PREFETCH

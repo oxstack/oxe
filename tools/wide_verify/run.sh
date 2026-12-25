@@ -5,7 +5,10 @@ src=crates/kernels-sys/csrc
 tmp=$(mktemp -d target/wide.XXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 out=$(dirname "$(find target/release/build -name liboxe_ggml_cpp.a -print -quit)")
-git show bbdb118e738453710ca265f187de19c00cb30c8d:"$src"/oxe_vl_q80.inc >"$tmp/old.inc"
+baseline=bbdb118e738453710ca265f187de19c00cb30c8d
+git show "$baseline:$src/oxe_vl.inc" >"$tmp/old.vl"
+git show "$baseline:$src/oxe_vl_q80.inc" >"$tmp/old.inc"
+cp "$src/oxe_vl.inc" "$tmp/new.vl"
 cp "$src/oxe_vl_q80.inc" "$tmp/new.inc"
 for impl in old new; do
     cat >"$tmp/$impl.cpp" <<CPP
@@ -17,7 +20,7 @@ for impl in old new; do
 #define oxe_vl_q80_nlanes ${impl}_dot
 #include "$impl.inc.wrapper"
 CPP
-    sed "s/^#include \"oxe_vl_q80.inc\"/#include \"$impl.inc\"/" "$src/oxe_vl.inc" >"$tmp/$impl.inc.wrapper"
+    sed "s/^#include \"oxe_vl_q80.inc\"/#include \"$impl.inc\"/" "$tmp/$impl.vl" >"$tmp/$impl.inc.wrapper"
     g++ -O3 -w -ffp-contract=off -march=armv8.2-a+dotprod+fp16 -include crates/apple-cpu/dotprod.h \
         -Ivendor/ggml-subset -Ivendor/ggml-subset/generated -I"$src" -c "$tmp/$impl.cpp" -o "$tmp/$impl.o"
     objdump -d "$tmp/$impl.o" >"$tmp/$impl.dis"

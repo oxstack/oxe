@@ -52,22 +52,16 @@ namespace {
     }
 }
 
-// Prefetch cold weights ahead of the active block. Use temporal L1 keep on
-// Snapdragon Oryon (where pldl1strm degrades cache-line throughput) and keep
-// non-temporal streaming prefetch on other platforms.
+// Linux decode reuses packed weight panels across nearby tokens.
 template <int BYTES, int STEP>
-OXE_VL_INLINE void oxe_vl_prfm_block_strm(const void * p) {
+OXE_VL_INLINE void oxe_vl_prfm_weight_block(const void * p) {
     const uint8_t * b = (const uint8_t *) p;
-#ifdef __linux__
-    if (oxe_snapdragon()) {
-        for (int off = 0; off < BYTES; off += STEP) {
-            __builtin_prefetch(b + off, 0, 3);
-        }
-        return;
-    }
-#endif
     for (int off = 0; off < BYTES; off += STEP) {
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX)
+        __builtin_prefetch(b + off, 0, 3);
+#else
         __builtin_prefetch(b + off, 0, 0);
+#endif
     }
 }
 // X operand of lane pair (a, b) for one 8-weight step: [a: 8 codes | b: 8 codes]
@@ -134,33 +128,25 @@ extern "C" void oxe_w14_q6(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q5_fused(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q4_base(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6_base(int, float *, const void *, const void *, int);
-extern "C" void oxe_w14_q4_oryon(int, float *, const void *, const void *, int);
-extern "C" void oxe_w14_q6_oryon(int, float *, const void *, const void *, int);
+extern "C" void oxe_w14_q4_keep(int, float *, const void *, const void *, int);
+extern "C" void oxe_w14_q6_keep(int, float *, const void *, const void *, int);
 #endif
 extern "C" bool oxe_w6_split_quant();
+#include "oxe_cpu_implementer.inc"
 // Resolve once for native callers too (including the standalone VL harness).
 static bool oxe_apple_silicon() {
     static const bool apple = [] {
 #if defined(__APPLE__) && defined(__aarch64__)
         return true;
-#elif defined(__linux__) && defined(__aarch64__)
-        auto *info = std::fopen("/proc/cpuinfo", "r");
-        if (!info) return false;
-        char line[256];
-        unsigned id;
-        bool found = false;
-        while (std::fgets(line, sizeof line, info)) {
-            if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
-            found = id == 0x61;
-            if (!found) break;
-        }
-        std::fclose(info);
-        return found;
 #else
-        return false;
+        return oxe_cpu_implementer(0x61);
 #endif
     }();
     return apple;
+}
+static bool oxe_snapdragon_oryon() {
+    static const bool oryon = oxe_cpu_implementer(0x51);
+    return oryon;
 }
 extern "C" bool oxe_w14_range() {
 #ifdef __APPLE__
@@ -180,17 +166,10 @@ extern "C" bool oxe_w14_slice(int type, int k, float *out, const void *w, const 
     if (nc < 8 || nc % 8 || (k != 2048 && k != 2560 && k != 3072 && k != 4096) ||
         !oxe_w14_range() || !oxe_w6_split_quant()) return false;
 #ifdef __linux__
-    // Oryon loses 1-2% (Q4_K) and 25-32% (Q6_K) with streaming prefetch hints
-    // and non-temporal ldnp loads; dispatch temporal ldp _oryon on Snapdragon
-    // and keep _base on non-Snapdragon Linux.
-    if (oxe_snapdragon()) {
-        if (type == 4) oxe_w14_q4_oryon(k, out, w, x, nc);
-        else if (type == 6) oxe_w14_q6_oryon(k, out, w, x, nc);
-        else return false;
-        return true;
-    }
-    if (type == 4) oxe_w14_q4_base(k, out, w, x, nc);
-    else if (type == 6) oxe_w14_q6_base(k, out, w, x, nc);
+    // Oryon loses throughput with ldnp and streaming prefetch hints on slices;
+    // dispatch temporal ldp (_keep) on Snapdragon Oryon and _base on other Linux hosts.
+    if (type == 4) (oxe_snapdragon_oryon() ? oxe_w14_q4_keep : oxe_w14_q4_base)(k, out, w, x, nc);
+    else if (type == 6) (oxe_snapdragon_oryon() ? oxe_w14_q6_keep : oxe_w14_q6_base)(k, out, w, x, nc);
 #else
     if (type == 4) oxe_w14_q4(k, out, w, x, nc);
     else if (type == 6) oxe_w14_q6(k, out, w, x, nc);
@@ -488,7 +467,7 @@ static int oxe_vl_wide(int type, int n, float * const * s, const void * vx, cons
 #ifdef OXE_VL_HAVE_Q4K
         case 4:
 #if defined(__linux__) && defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
-            if (oxe_snapdragon() && oxe_vl_panel_q4k_oryon(n, s, vx, y, nl, nc)) return 1;
+            if (oxe_snapdragon_oryon() && oxe_vl_panel_q4k_oryon(n, s, vx, y, nl, nc)) return 1;
 #endif
             return oxe_vl_panel<block_q4_Kx8, 8, 256, oxe_vl_gemv_q4_K>(n, s, vx, y, nl, nc);
 #endif
@@ -498,7 +477,7 @@ static int oxe_vl_wide(int type, int n, float * const * s, const void * vx, cons
 #ifdef OXE_VL_HAVE_Q6K
         case 6:
 #if defined(__linux__) && defined(KERNELS_SYS_WIDE)
-            if (oxe_snapdragon() && oxe_vl_panel_q6k_oryon(n, s, vx, y, nl, nc)) return 1;
+            if (oxe_snapdragon_oryon() && oxe_vl_panel_q6k_oryon(n, s, vx, y, nl, nc)) return 1;
 #endif
             return oxe_vl_panel<block_q6_Kx8, 8, 256, oxe_vl_gemv_q6_K>(n, s, vx, y, nl, nc);
 #endif
