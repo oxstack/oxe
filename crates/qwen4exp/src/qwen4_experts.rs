@@ -4095,9 +4095,10 @@ impl Qwen4Experts {
         debug_assert_eq!(aoff, arena_bytes);
 
         let io = Arc::new(IoQueue::new());
-        // Reserve I/O cores only after the actual expert quota is known.
+        // Reserve a second I/O core only on low-residency hosts (quota < 160/256);
+        // 32 GiB hosts keep the seventh quiet compute core and dedicate CPU 0 to I/O.
         let compute = match streamed_width {
-            Some(n) if quota < EXPERTS => &compute[..n.min(compute.len())],
+            Some(n) if quota < 160 => &compute[..n.min(compute.len())],
             _ => compute,
         };
         let io_tuning = match std::env::var("OXF_IO") {
@@ -5501,9 +5502,13 @@ impl Qwen4Experts {
         Self::streaming_cap(self.quota_per_layer, self.avg_expert_bytes())
     }
 
+    /// Scale speculative verification width with Zipfian cold-tail miss pressure.
+    /// High-residency 32 GiB hosts (e.g. quota >= 170/256) keep full Burst-24
+    /// width while 16 GiB SSD-streaming hosts stay bounded by cold read bytes.
     fn streaming_cap(quota: usize, bytes: usize) -> usize {
-        let cold = bytes * TOP_K * (EXPERTS - quota) / EXPERTS;
-        (1 + (32 << 20) / cold.max(1)).min(MAX_DECODE_TOKENS)
+        let miss = (EXPERTS - quota) as u64;
+        let cold = (bytes as u64) * (TOP_K as u64) * miss * miss / ((EXPERTS * EXPERTS) as u64);
+        (1 + ((48u64 << 20) / cold.max(1)) as usize).min(MAX_DECODE_TOKENS)
     }
 
     #[inline]
@@ -7220,6 +7225,50 @@ impl Qwen4Experts {
         let _ = (ptr, bytes);
     }
 
+    /// Invalidate only the active row-pairs of one 32-row HMX output tile in
+    /// parallel across worker threads right before `unpack_expert_y_tile`,
+    /// using runtime `CTR_EL0.DminLine` (`dcache_line_bytes()`).
+    #[cfg(feature = "npu-prefill")]
+    unsafe fn sync_expert_y_tile(src_y: *const u16, np: usize, rt: usize) {
+        const NKT: usize = N_EMBD / 32;
+        let m_base = rt * 32;
+        let p_count = np.saturating_sub(m_base).min(32).div_ceil(2);
+        if p_count == 0 {
+            return;
+        }
+        let tile_rt = src_y.add(rt * NKT * 1024);
+        if p_count == 16 {
+            // Full 32-row tile is contiguous across all `NKT` sub-blocks.
+            Self::sync_moe_bank(tile_rt.cast_mut().cast(), NKT * 2048);
+            return;
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if !Self::sync_banks_enabled() {
+                return;
+            }
+            let active_bytes = p_count * 128;
+            let line = Self::dcache_line_bytes();
+            for kt in 0..NKT {
+                let ptr = tile_rt.add(kt * 1024).cast::<u8>();
+                if let Some((lead, total)) = dcache_sync_offsets(ptr.addr(), active_bytes, line) {
+                    let base = ptr.sub(lead);
+                    let mut off = 0usize;
+                    while off < total {
+                        std::arch::asm!("dc civac, {}", in(reg) base.add(off), options(nostack));
+                        off = match off.checked_add(line) {
+                            Some(next) => next,
+                            None => break,
+                        };
+                    }
+                }
+            }
+            std::arch::asm!("dsb sy", options(nostack));
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = tile_rt;
+    }
+
     #[cfg(feature = "npu-prefill")]
     unsafe fn launch_moe_wave(&self, c: &FgExpertCall, g: &LayerGeom, group: usize, idx: usize) {
         let sh = &*self.sh.get();
@@ -7495,7 +7544,6 @@ impl Qwen4Experts {
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
-            const TILE_BYTES: usize = 32 * N_EMBD * 2;
             loop {
                 let ti = w.next_unpack.fetch_add(1, Relaxed);
                 if ti >= total_tiles {
@@ -7503,17 +7551,13 @@ impl Qwen4Experts {
                 }
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
-                // Clean+invalidate each disjoint 128 KiB output tile in parallel across
-                // all compute workers right before unpacking into `c.dst`.
-                Self::sync_moe_bank(st.y.ptr.add(w.y_offs[wi] + rt * TILE_BYTES), TILE_BYTES);
-                if !Self::unpack_expert_y_tile(
-                    st.y.ptr.add(w.y_offs[wi]).cast(),
-                    &sh.b_pairs[start + local],
-                    rt,
-                    c.dst.cast(),
-                    c.dst_nb1,
-                    c.dst_nb2,
-                ) {
+                let pairs = &sh.b_pairs[start + local];
+                let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                // Clean+invalidate the active row-pairs of each disjoint 32-row
+                // output tile in parallel across compute workers before unpacking.
+                Self::sync_expert_y_tile(y_ptr, pairs.len(), rt);
+                if !Self::unpack_expert_y_tile(y_ptr, pairs, rt, c.dst.cast(), c.dst_nb1, c.dst_nb2)
+                {
                     (&*self.npu.unwrap())
                         .moe_unpack_failures
                         .fetch_add(1, Relaxed);

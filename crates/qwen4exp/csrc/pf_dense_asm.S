@@ -4,8 +4,7 @@
 .text
 .macro step
     ldp q24, q25, [x0]
-    ldnp q28, q29, [x1]
-    add x1, x1, #32
+    ldp q28, q29, [x1], #32
     ldp q26, q27, [x0, #32]
     add x0, x0, #64
     smmla v16.4s, v24.16b, v28.16b
@@ -68,8 +67,6 @@ OXE_SYM(\name):
     movi v22.4s, #0
     movi v23.4s, #0
 
-    prfm pldl1strm, [x1, #1024]
-    prfm pldl1strm, [x1, #1088]
     .rept 4
         step
     .endr
@@ -162,8 +159,6 @@ OXE_SYM(pf_dense_q6):
     mov x5, #8
     movi v31.16b, #32
 1:
-    prfm pldl1strm, [x0, #1680]
-    prfm pldl1strm, [x0, #1808]
     ldr h24, [x0, #208]
     ldr q25, [x0, #192]
     fcvt s24, h24

@@ -113,16 +113,19 @@ fn select_pools(
     }
 }
 
-/// On the quiet eight-core profile MiniCPM5 decode benefits from keeping
-/// the seventh prefill worker. This does not apply to explicit or tuned teams.
+/// On the quiet eight-core profile MiniCPM5 and Nanbeige decode benefit from
+/// keeping the seventh quiet prefill worker (avoiding CPU 0 IRQ contention).
+/// This does not apply to explicit or tuned teams.
 fn model_pools(
     arch: Option<model::desc::Arch>,
     pools: (Vec<usize>, Option<Vec<usize>>),
 ) -> (Vec<usize>, Option<Vec<usize>>) {
     match pools {
         (decode, Some(wide))
-            if arch == Some(model::desc::Arch::MiniCpm5Moe)
-                && decode.len() == 6
+            if matches!(
+                arch,
+                Some(model::desc::Arch::MiniCpm5Moe | model::desc::Arch::Nanbeige)
+            ) && decode.len() == 6
                 && wide.len() == 7
                 && wide.starts_with(&decode)
                 && !wide.contains(&0) =>
@@ -138,13 +141,37 @@ fn mini_uses_all_quiet_cores_only_on_the_split_profile() {
     use model::desc::Arch;
     let wide = vec![4, 1, 5, 2, 6, 3, 7];
     let split = (wide[..6].to_vec(), Some(wide.clone()));
-    assert_eq!(model_pools(Some(Arch::Nanbeige), split.clone()), split);
+    assert_eq!(model_pools(None, split.clone()), split);
+    assert_eq!(model_pools(Some(Arch::Qwen3), split.clone()), split);
+    assert_eq!(
+        model_pools(Some(Arch::Nanbeige), split.clone()),
+        (wide.clone(), None)
+    );
     assert_eq!(
         model_pools(Some(Arch::MiniCpm5Moe), split),
         (wide.clone(), None)
     );
     let narrow = (wide[..6].to_vec(), None);
     assert_eq!(model_pools(Some(Arch::MiniCpm5Moe), narrow.clone()), narrow);
+    assert_eq!(model_pools(Some(Arch::Nanbeige), narrow.clone()), narrow);
+}
+
+// Keep the performance team as a prefix so the PI controller can park
+// efficiency cores in pairs. Never add a CPU outside the allowed set.
+fn order_m2_prefill(decode: &[usize], prefill: &mut [usize]) {
+    if decode == [4, 5, 6, 7] && prefill == [0, 1, 2, 3, 4, 5, 6, 7] {
+        prefill.rotate_left(4);
+    }
+}
+
+#[test]
+fn m2_order_requires_full_allowed_teams() {
+    let mut team = [0, 1, 2, 3, 4, 5, 6, 7];
+    order_m2_prefill(&[4, 5, 6], &mut team);
+    order_m2_prefill(&[4, 5, 6, 7], &mut team[1..]);
+    assert_eq!(team, [0, 1, 2, 3, 4, 5, 6, 7]);
+    order_m2_prefill(&[4, 5, 6, 7], &mut team);
+    assert_eq!(team, [4, 5, 6, 7, 0, 1, 2, 3]);
 }
 
 fn elite_compatible(dt: &[u8]) -> bool {
@@ -232,6 +259,13 @@ pub fn default_oxe_cpu_pools_for(
     #[cfg(target_os = "linux")]
     if apple && model::engine::pf_tiles() & model::engine::PF_DYN_SPLIT == 0 {
         return (decode, None);
+    }
+    if apple && sched::is_linux_m2() {
+        let mut prefill = prefill;
+        if let Some(wide) = &mut prefill {
+            order_m2_prefill(&decode, wide);
+        }
+        return (decode, prefill);
     }
     if all.len() == 8 && interrupts.is_some() {
         return model_pools(arch, (decode, prefill));

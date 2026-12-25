@@ -85,6 +85,15 @@ pub fn gemv(w: &[u8], x: &[f32], y: &mut [f32]) -> Result<(), &'static str> {
         }
         return Ok(());
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "macos"),
+        not(nemo_block_asm)
+    ))]
+    if !y.is_empty() && x.len().is_multiple_of(32) {
+        sched::forbid_fallback("Nano MXFP4 gemv ASM fallback");
+    }
     for (out, row) in y.iter_mut().zip(matrix) {
         #[cfg(target_arch = "aarch64")]
         if x.len().is_multiple_of(32) {
@@ -155,6 +164,18 @@ pub fn gemv_i8(w: &[u8], x: &[i8], multipliers: &[f32], y: &mut [f32]) -> Result
             }
         }
         return Ok(());
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "macos"),
+        not(nemo_block_asm)
+    ))]
+    if !y.is_empty()
+        && x.len().is_multiple_of(32)
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+    {
+        sched::forbid_fallback("Nano MXFP4 gemv_i8 ASM fallback");
     }
     for (out, row) in y.iter_mut().zip(matrix) {
         *out = 0.;
@@ -381,6 +402,33 @@ fn strip_rows(
     }
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn down_strip_eligible(
+    outputs: usize,
+    scales: &[u8],
+    codes: &[u8],
+    a: &[f32],
+    masks: &[u32],
+    offset: usize,
+    dst: &[f32],
+) -> bool {
+    let blocks = masks.len();
+    blocks != 0
+        && !dst.is_empty()
+        && a.len() >= blocks * 32
+        && outputs.is_multiple_of(32)
+        && offset.is_multiple_of(32)
+        && offset < outputs
+        && dst.len() <= outputs - offset
+        && dst.len().is_multiple_of(32)
+        && outputs <= scales.len() / blocks
+        && outputs <= codes.len() / (blocks * 16)
+}
+
 #[cfg(nemo_block_asm)]
 fn down_strip_asm(
     outputs: usize,
@@ -479,6 +527,14 @@ fn strip(
     #[cfg(nemo_block_asm)]
     if down_strip_asm(outputs, scales, codes, a, masks, offset, dst) {
         return;
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if down_strip_eligible(outputs, scales, codes, a, masks, offset, dst) {
+        sched::forbid_fallback("Nano MXFP4 down_strip ASM fallback");
     }
     dst.fill(0.);
     let mut end = 0;
@@ -1573,6 +1629,61 @@ unsafe fn up_rows_kernel(
     true
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn up_rows_1lane_fp_eligible(up: &[u8], stride: usize, x: &Input<'_>, a: &[&mut [f32]]) -> bool {
+    x.blocks.is_empty()
+        && x.x.len().is_multiple_of(32)
+        && stride != 0
+        && stride.is_multiple_of(17)
+        && x.x.len() / 32 == stride / 17
+        && !a.is_empty()
+        && !a[0].is_empty()
+        && a[0].len() <= up.len() / stride
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn up_rows_i8_eligible(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &[&mut [f32]]) -> bool {
+    let n = inputs.len();
+    (1..=8).contains(&n)
+        && stride != 0
+        && stride.is_multiple_of(17)
+        && a.len() >= n
+        && !a[0].is_empty()
+        && a[..n].iter().all(|l| l.len() >= a[0].len())
+        && a[0].len() <= up.len() / stride
+        && inputs.iter().all(|v| v.blocks.len() == stride / 17)
+}
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn up_rows_shared_eligible(
+    up: &[u8],
+    stride: usize,
+    inputs: &[&Input<'_>],
+    a: &[&mut [f32]],
+) -> bool {
+    let n = inputs.len();
+    if !(2..=8).contains(&n) || stride == 0 || !stride.is_multiple_of(17) || a.len() < n {
+        return false;
+    }
+    let blocks = stride / 17;
+    let rows = up.len() / stride;
+    rows != 0
+        && inputs.iter().all(|v| v.x.len() / 32 >= blocks)
+        && a[..n].iter().all(|l| l.len() >= rows)
+}
+
 #[cfg(all(test, nemo_block_asm))]
 thread_local! {
     static UP_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1587,14 +1698,7 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
             return;
         }
         #[cfg(nemo_block_asm)]
-        if x.blocks.is_empty()
-            && x.x.len().is_multiple_of(32)
-            && stride != 0
-            && stride.is_multiple_of(17)
-            && x.x.len() / 32 == stride / 17
-            && !a[0].is_empty()
-            && a[0].len() <= up.len() / stride
-        {
+        if up_rows_1lane_fp_eligible(up, stride, x, a) {
             for (w, dst) in up
                 .chunks_exact(4 * stride)
                 .zip(a[0].as_chunks_mut::<4>().0.iter_mut())
@@ -1626,6 +1730,18 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
         }
         #[cfg(all(test, nemo_block_asm))]
         UP_FALLBACKS.set(UP_FALLBACKS.get() + 1);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if if x.blocks.is_empty() {
+            up_rows_1lane_fp_eligible(up, stride, x, a)
+        } else {
+            dotprod && up_rows_i8_eligible(up, stride, inputs, a)
+        } {
+            sched::forbid_fallback("Nano MXFP4 up_rows 1-lane ASM fallback");
+        }
         a[0].chunks_mut(4).enumerate().for_each(|(i, dst)| {
             let rows: [&[u8]; 4] =
                 std::array::from_fn(|k| &up[(4 * i + k.min(dst.len() - 1)) * stride..][..stride]);
@@ -1671,6 +1787,14 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
         }
         #[cfg(all(test, nemo_block_asm))]
         UP_FALLBACKS.set(UP_FALLBACKS.get() + 1);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if dotprod && up_rows_i8_eligible(up, stride, inputs, a) {
+            sched::forbid_fallback("Nano MXFP4 up_rows Q8 ASM fallback");
+        }
         let sums = up.chunks(4 * stride).map(|tile| {
             let last = tile.len() / stride - 1;
             let rows: [&[u8]; 4] = std::array::from_fn(|i| &tile[i.min(last) * stride..][..stride]);
@@ -1707,6 +1831,14 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
         }
         #[cfg(all(test, nemo_block_asm))]
         UP_FALLBACKS.set(UP_FALLBACKS.get() + 1);
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_endian = "little",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        if up_rows_shared_eligible(up, stride, inputs, a) {
+            sched::forbid_fallback("Nano MXFP4 up_rows shared ASM fallback");
+        }
         let sums = up.chunks_exact(stride).map(|row| {
             let mut sums = [0.; 8];
             {
@@ -2217,6 +2349,37 @@ unsafe extern "C" {
     fn nemo_mx_down_group4(args: *const DownGroupArgs) -> u32;
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    any(target_os = "linux", target_os = "macos")
+))]
+fn grouped_strip_eligible(
+    latent: usize,
+    scales: &[u8],
+    codes: &[u8],
+    hidden: &Hidden<'_>,
+    tile_start: usize,
+    rows: &[&mut [f32]],
+) -> bool {
+    let n = hidden.values.len();
+    let blocks = hidden.masks.len();
+    let tiles = rows.first().map_or(0, |r| r.len() / 32);
+    (1..=GROUP).contains(&n)
+        && rows.len() == n
+        && blocks != 0
+        && tiles != 0
+        && latent.is_multiple_of(32)
+        && tile_start + tiles <= latent / 32
+        && hidden.lanes.len() >= blocks * 32
+        && hidden.values.iter().all(|v| v.len() >= blocks * 32)
+        && rows
+            .iter()
+            .all(|r| r.len() >= tiles * 32 && r.len().is_multiple_of(32))
+        && scales.len() >= blocks * latent
+        && codes.len() >= blocks * 32 * (latent / 2)
+}
+
 fn grouped_strip(
     latent: usize,
     scales: &[u8],
@@ -2326,6 +2489,14 @@ fn grouped_strip(
             }
             return;
         }
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if grouped_strip_eligible(latent, scales, codes, hidden, tile_start, rows) {
+        sched::forbid_fallback("Nano MXFP4 grouped_strip ASM fallback");
     }
     for t in 0..tiles {
         grouped_tile(latent, scales, codes, hidden, tile_start + t, t * 32, rows);
@@ -5764,4 +5935,57 @@ fn certified_w1_matches_integer_cpu_bits() {
     assert!(!certified_panel(&x, &w, &mut got, |_, _| panic!(
         "nonfinite input submitted"
     )));
+}
+
+#[cfg(test)]
+#[test]
+fn mxfp4_shape_guards_skip_forbid_fallback() {
+    // Ineligible alignment/shape calls must never trigger OXE_FORBID_FALLBACK=1.
+    let x13 = vec![1.0f32; 13];
+    let w13 = vec![0u8; 17];
+    let mut y1 = [0.0f32; 1];
+    gemv(&w13, &x13, &mut y1).unwrap();
+    gemv_i8(&w13, &[1i8; 13], &[1.0f32; 1], &mut y1).unwrap();
+
+    // down_strip: blocks == 0 and unaligned outputs / tiles == 0.
+    let mut dst_unaligned = [1.0f32; 16];
+    strip(
+        16,
+        &[127u8; 16],
+        &[0u8; 256],
+        &[1.0f32; 32],
+        &[1u32],
+        0,
+        &mut dst_unaligned,
+    );
+    assert!(dst_unaligned.iter().all(|&v| v == 0.0));
+    let mut dst32 = [1.0f32; 32];
+    strip(32, &[], &[], &[], &[], 0, &mut dst32);
+    assert!(dst32.iter().all(|&v| v == 0.0));
+
+    // grouped_strip: tiles == 0 and n > GROUP.
+    let mut masks = [1u32; 1];
+    let hidden = Hidden {
+        values: vec![vec![0.0f32; 32]; GROUP + 1],
+        masks: &mut masks,
+        lanes: vec![0u16; 32],
+        packed: None,
+    };
+    let mut empty_rows: Vec<Vec<f32>> = (0..GROUP + 1).map(|_| Vec::new()).collect();
+    let mut row_refs: Vec<&mut [f32]> = empty_rows.iter_mut().map(Vec::as_mut_slice).collect();
+    grouped_strip(32, &[127u8; 32], &[0u8; 512], &hidden, 0, &mut row_refs);
+
+    // up_rows: rows == 0 (1-lane FP32, 1-lane Q8, multi-lane Q8, multi-lane FP32) and inputs.len() > 8.
+    let x32 = vec![0.5f32; 32];
+    let fp_in = Input::new(&x32, false);
+    let q8_in = Input::new(&x32, true);
+    let mut empty0: Vec<f32> = Vec::new();
+    up_rows(&[], 17, &[&fp_in], &mut [empty0.as_mut_slice()]);
+    up_rows(&[], 17, &[&q8_in], &mut [empty0.as_mut_slice()]);
+    let fp9 = [&fp_in; 9];
+    let q8_9 = [&q8_in; 9];
+    let mut empty9: Vec<Vec<f32>> = (0..9).map(|_| Vec::new()).collect();
+    let mut refs9: Vec<&mut [f32]> = empty9.iter_mut().map(Vec::as_mut_slice).collect();
+    up_rows(&[], 17, &fp9, &mut refs9);
+    up_rows(&[], 17, &q8_9, &mut refs9);
 }

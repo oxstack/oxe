@@ -580,6 +580,7 @@ pub(super) fn prompt(
         std::panic::resume_unwind(payload);
     }
     if !ok {
+        sched::forbid_fallback("MiniCPM5 Metal resident prompt failed");
         return None;
     }
     eprintln!("oxe Metal: resident MiniCPM5 prompt, {} rows", tokens.len());

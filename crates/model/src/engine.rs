@@ -717,6 +717,10 @@ pub struct FastModeV2Config {
     /// Permit the optional planar sidecar only in the fast preset.
     pub allow_oxq3p: bool,
     pub adaptive_verify: bool,
+    /// Allow fixed-width pruned router during exact-argmax (`relax_delta == 0.0`) SAM copy verify.
+    pub pruned_copy_exact: bool,
+    /// Allow Gap12-relaxed linear copy verify (`verify_copy_relaxed` + two-sided `accepts_child`).
+    pub relaxed_copy_verify: bool,
     /// Candidate width for opt-in MiniCPM5 Metal routing. Zero keeps all experts.
     pub mini_metal_k: u8,
     /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
@@ -764,6 +768,8 @@ impl FastModeV2Config {
             turbo_decode: false,
             allow_oxq3p: false,
             adaptive_verify: false,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             relax_delta: 0.0,
             gap_lock: 0.0,
             moe_prune_tau: 0.0,
@@ -791,6 +797,8 @@ impl FastModeV2Config {
             turbo_decode: false,
             allow_oxq3p: true,
             adaptive_verify: true,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             relax_delta: 0.25,
             gap_lock: 2.0,
             moe_prune_tau: 0.035,
@@ -818,6 +826,8 @@ impl FastModeV2Config {
             turbo_decode: true,
             allow_oxq3p: false,
             adaptive_verify: false,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             relax_delta: 0.45,
             gap_lock: 2.5,
             moe_prune_tau: 0.045,
@@ -2090,6 +2100,8 @@ pub struct Engine<'a> {
     tq4_stale: std::sync::atomic::AtomicBool,
     tq4_tainted: std::sync::atomic::AtomicBool,
     turbo_decode: bool,
+    pruned_copy_exact: bool,
+    relaxed_copy_verify: bool,
     tq_requested: bool,
     /// v0.5.11 batch-aware singleton (`freq[e] == 1`) tail pruning threshold (`0.055` `:fast`, `0.075` `:turbo`).
     moe_tau_solo: f32,
@@ -3371,6 +3383,8 @@ impl<'a> Engine<'a> {
             tq4_stale: std::sync::atomic::AtomicBool::new(false),
             tq4_tainted: std::sync::atomic::AtomicBool::new(false),
             turbo_decode: false,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             tq_requested: opt.kv_type == Some(KvType::Tq4),
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -3504,6 +3518,8 @@ impl<'a> Engine<'a> {
             self.finish_tq4();
         }
         self.turbo_decode = cfg.turbo_decode;
+        self.pruned_copy_exact = cfg.pruned_copy_exact;
+        self.relaxed_copy_verify = cfg.relaxed_copy_verify;
         self.cpm_decode = false;
         self.moe_union_budget = 0;
         self.moe_budget_lane_floor = cfg.moe_budget_lane_floor;
@@ -3597,12 +3613,12 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_expert_used >= 16
     }
 
-    // With relaxation disabled on non-turbo fixed-width routers, SAM verifies
-    // against all target experts. In `:turbo` fixed-width mode (`turbo_decode`),
-    // SAM copies execute at the exact same fixed width (`k=11`) with zero
-    // divergence between cold and warm turns.
+    // With relaxation disabled on fixed-width routers, SAM verifies against
+    // all target experts unless the caller explicitly opts in via
+    // `pruned_copy_exact` (e.g. X Elite DSpark `:turbo` fixed-width `k=11`
+    // where cold and warm turns share the exact same router width).
     fn pruned_copy(&self) -> bool {
-        (self.relax_delta > 0. || self.turbo_decode) && self.fixed_router_width()
+        (self.relax_delta > 0. || self.pruned_copy_exact) && self.fixed_router_width()
     }
 
     fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
@@ -3611,6 +3627,11 @@ impl<'a> Engine<'a> {
 
     pub fn pruned_copy_active(&self) -> bool {
         self.pruned_copy()
+    }
+
+    #[inline]
+    pub fn relaxed_copy_verify_active(&self) -> bool {
+        self.relaxed_copy_verify && self.relax_delta > 0.0 && self.greedy_head_only()
     }
 
     pub fn oxq3p_active(&self) -> bool {
@@ -8633,7 +8654,10 @@ impl<'a> Engine<'a> {
             let slot = usize::from(pool.nthreads() != self.plan.nthreads);
             let p = self.moe_placement[slot]
                 .get_or_init(|| cluster::Placement::probe(pool.pinned_cpus()));
-            p.matches(pool.pinned_cpus()).then_some(p)
+            // Static cluster partitioning helps 3+ cluster topologies, whereas
+            // 2-cluster 7-core Snapdragon hosts run faster with flat dynamic stealing.
+            (p.matches(pool.pinned_cpus()) && (!sched::is_snapdragon() || p.n_l2_clusters > 2))
+                .then_some(p)
         } else {
             None
         };
@@ -8743,12 +8767,17 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")] copy_pf: Option<&prefill::Pf>,
     ) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
-        if self.plan.desc.arch == "minicpm5_moe"
-            && (1..=16).contains(&run.toks.len())
-            && !run.mtp
+        if !run.mtp
             && !self.streams_experts()
+            && (if sched::is_snapdragon() {
+                (1..=64).contains(&run.toks.len())
+            } else {
+                (1..=16).contains(&run.toks.len()) && self.plan.desc.arch == "minicpm5_moe"
+            })
         {
-            // The phase and in-phase barriers share the same wait policy.
+            // On Snapdragon Oryon, share the short-phase wait policy across dense
+            // looped models (e.g. Nanbeige) and 1..=64 MoE decode/verify rows;
+            // keep the pre-existing minicpm5_moe 1..=16 scope on other platforms.
             ctx.use_short_phase_barriers();
         }
         let tid = ctx.tid;
@@ -14665,7 +14694,9 @@ impl<'a> Engine<'a> {
             }
             ad[i] = ts.moe_hq.as_ptr();
         }
-        if native {
+        // Dedicated k=512 down_np only beats wide4/wide6 at Q4_K nu == 16 on
+        // Oryon; nu = 3..15 and Q6_K widths are 10-44% faster via mv_lanes.
+        if native && wd.qtype() == QType::Q4K && nu == 16 {
             // SAFETY: packed down shape checked above, two Q8_K blocks per user.
             assert!(unsafe {
                 kernels_sys::minicpm5::down(wd.qtype(), wd.rows_ptr(e, 0), &ad[..nu], &od[..nu])
@@ -14896,7 +14927,7 @@ impl<'a> Engine<'a> {
             && n == 1
             && ((!self.cpm5_expert && placement.is_none())
                 || (self.cpm5_expert
-                    && self.split_wave2.unwrap_or(matches!(nt, 7 | 9..=12))
+                    && self.split_wave2.unwrap_or(matches!(nt, 9..=12))
                     && !self.planar_active
                     && self.expert_arena.is_none()
                     && self.ws.sidecar.is_none()))
@@ -18899,7 +18930,30 @@ mod w5c_tests {
         e.relax_delta = 0.;
         assert!(!e.use_cpm_store(false, true));
         assert!(!e.pruned_copy());
-        e.relax_delta = cfg.relax_delta;
+        let mut turbo_exact = FastModeV2Config::turbo();
+        turbo_exact.moe_k_mid = 11;
+        turbo_exact.moe_k_floor = 11;
+        turbo_exact.relax_delta = 0.0;
+        e.set_fast_config_v2(turbo_exact);
+        assert!(!e.pruned_copy());
+        turbo_exact.pruned_copy_exact = true;
+        e.set_fast_config_v2(turbo_exact);
+        assert!(e.pruned_copy());
+        let mut relaxed_cfg = FastModeV2Config::fast();
+        relaxed_cfg.relax_delta = 0.55;
+        e.set_fast_config_v2(relaxed_cfg);
+        {
+            let _head = e.argmax_head_scope();
+            assert!(!e.relaxed_copy_verify_active());
+            relaxed_cfg.relaxed_copy_verify = true;
+            e.set_fast_config_v2(relaxed_cfg);
+            assert!(e.relaxed_copy_verify_active());
+            e.set_fast_config_v2(FastModeV2Config::strict());
+            assert!(!e.relaxed_copy_verify_active());
+            assert!(!e.pruned_copy());
+        }
+        e.set_fast_config_v2(cfg);
+        e.cpm_decode = true;
         assert!(!e.use_cpm_store(true, true));
         assert!(!e.use_cpm_store(true, false));
         e.moe_k_floor = 12;

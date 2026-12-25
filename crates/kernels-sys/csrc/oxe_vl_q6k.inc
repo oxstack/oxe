@@ -30,7 +30,10 @@ OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const
 #ifdef KERNELS_SYS_REQUIRE_WIDE
     if (!oxe_w6_split_quant()) __builtin_trap();
 #endif
-    if (!oxe_w6_split_quant()) return ggml_gemv_q6_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
+    if (!oxe_w6_split_quant()) {
+        oxe_vl_forbid_fallback("oxe_vl_q6k_1lane split-quant fallback");
+        return ggml_gemv_q6_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
+    }
     if (oxe_w14_slice(6, n, s, w, x, nc)) return;
     if (oxe_w14_dense(n, nc) || (n == 2048 && (nc == 151936 || nc == 248320)))
     {

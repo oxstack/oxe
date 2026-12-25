@@ -1608,6 +1608,7 @@ dependencies = [
  "half",
  "libc",
  "memmap2",
+ "sched",
  "serde_json",
  "sha2 0.10.9",
 ]
@@ -5632,6 +5633,13 @@ name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
+
+[[package]]
+name = "sched"
+version = "0.9.9"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "schemars"

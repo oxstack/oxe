@@ -1,25 +1,42 @@
-#[cfg(any(test, nemo_batch_asm))]
+#[cfg(any(
+    test,
+    nemo_batch_asm,
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "macos")
+    )
+))]
 use super::Kind;
 use super::{Matrix, Row};
 
 impl Matrix {
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub(super) fn half_rows_eligible(&self, x: &[Row], out: &[f32]) -> bool {
+        let k = self.cols;
+        self.kind == Kind::Half
+            && x.len() == 1
+            && x[0].len() == k
+            && k != 0
+            && k.is_multiple_of(8)
+            && !out.is_empty()
+            && out.len().is_multiple_of(4)
+    }
+
     #[cfg(nemo_batch_asm)]
     pub(super) fn half_rows(&self, x: &[Row], out: &mut [f32]) -> bool {
         use rayon::prelude::*;
         unsafe extern "C" {
             fn nemo_half_rows(w: *const u8, x: *const f32, groups: usize, y: *mut f32);
         }
-        let k = self.cols;
-        if self.kind != Kind::Half
-            || x.len() != 1
-            || x[0].len() != k
-            || k == 0
-            || !k.is_multiple_of(8)
-            || out.is_empty()
-            || !out.len().is_multiple_of(4)
-        {
+        if !self.half_rows_eligible(x, out) {
             return false;
         }
+        let k = self.cols;
         let stride = k.checked_mul(8).expect("four F16 rows");
         let weights = &self.data[..(out.len() / 4).checked_mul(stride).expect("F16 projection")];
         let min = if out.len() <= 72 { out.len() / 4 } else { 4 };

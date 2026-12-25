@@ -64,7 +64,7 @@ limited to 4096 positions. Pending hidden features are budgeted for
 16 rows per slot. Longer bypass runs invalidate the neural snapshot
 and retain the SAM.
 
-## Validation on n0rpan
+## Validation on Linux x86_64
 
 The ARM64 runs use `aarch64-unknown-linux-gnu`, the repository's
 Oryon Rust target, a cross GCC toolchain and `qemu-aarch64-static -cpu max`.

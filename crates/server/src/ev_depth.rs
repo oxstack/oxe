@@ -76,7 +76,14 @@ pub(crate) struct Controller {
     // Neural and copy curves are separate at short and long context.
     curves: [[Curve; 2]; 2],
     copy: bool,
+    short_dspark: bool,
+    relaxed: bool,
+    full_hit: bool,
     planner: crate::spec_cost::Planner,
+}
+
+fn depth_enabled(setting: Option<&std::ffi::OsStr>, short_dspark: bool) -> bool {
+    setting.map_or(short_dspark, |value| value == "1")
 }
 
 impl Controller {
@@ -86,14 +93,21 @@ impl Controller {
         tuned: bool,
         allow_relaxed: bool,
     ) -> Option<Box<Self>> {
+        let short_dspark = allow_relaxed && engine.relaxed_ev_depth();
         (!tuned
-            && (!params.fast_mode.is_fast() || (allow_relaxed && engine.relaxed_ev_depth()))
+            && (!params.fast_mode.is_fast() || short_dspark)
             && params.sampling.temperature <= 0.
             && params.spec_depth.is_none()
             && (2..=MAX).contains(&engine.spec_max_depth())
-            && std::env::var("OXE_EV_DEPTH").as_deref() == Ok("1")
+            && depth_enabled(std::env::var_os("OXE_EV_DEPTH").as_deref(), short_dspark)
             && engine.neural_copy_rounds().is_some())
-        .then(Box::default)
+        .then(|| {
+            Box::new(Self {
+                relaxed: params.fast_mode.is_fast(),
+                short_dspark,
+                ..Self::default()
+            })
+        })
     }
     pub fn plain(&mut self, ms: f64) {
         self.planner.observe_plain(ms);
@@ -104,9 +118,20 @@ impl Controller {
         past: usize,
         engine: &E,
     ) -> usize {
-        let cap = cap.min(MAX);
+        // A depth of six unlocks a full-width DSpark tree. Bound short
+        // relaxed probes and the first strict probe after a local copy.
+        let cap = if self.short_dspark && (self.copy || self.relaxed) && past < 256 {
+            cap.min(5)
+        } else {
+            cap.min(MAX)
+        };
         if cap == 0 {
             return 0;
+        }
+        // Keep productive relaxed blocks below the wide tree threshold.
+        // A miss immediately returns control to the measured cost curve.
+        if self.short_dspark && self.relaxed && self.full_hit && past < 256 {
+            return cap.min(4);
         }
         if self.planner.probe() {
             self.planner.rounds += 1;
@@ -149,6 +174,7 @@ impl Controller {
         accepted: usize,
         ms: f64,
     ) {
+        self.full_hit = attempted >= 3 && attempted == accepted;
         self.copy = copy;
         self.curves[usize::from(past >= 4096)][usize::from(copy)]
             .observe(k, attempted, accepted, ms);
@@ -158,6 +184,49 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_default_respects_explicit_depth_setting() {
+        for qualified in [false, true] {
+            assert_eq!(depth_enabled(None, qualified), qualified);
+            assert!(depth_enabled(Some("1".as_ref()), qualified));
+            assert!(!depth_enabled(Some("0".as_ref()), qualified));
+            assert!(!depth_enabled(Some("invalid".as_ref()), qualified));
+        }
+    }
+    #[test]
+    fn short_dspark_copy_bounds_the_next_probe() {
+        let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
+        for (relaxed, copy, past, expected) in [
+            (true, true, 255, 5),
+            (true, false, 255, 7),
+            (false, true, 255, 7),
+            (true, true, 256, 7),
+        ] {
+            let mut c = Controller {
+                short_dspark: relaxed,
+                ..Controller::default()
+            };
+            c.plain(10.);
+            c.observe(50, copy, 3, 3, 3, 10.);
+            assert_eq!(c.priced(7, past, &engine), expected);
+        }
+    }
+    #[test]
+    fn short_relaxed_retains_productive_depth_until_a_miss() {
+        let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
+        let mut c = Controller {
+            short_dspark: true,
+            relaxed: true,
+            ..Controller::default()
+        };
+        c.plain(10.);
+        c.observe(50, false, 3, 3, 3, 10.);
+        assert_eq!(c.priced(7, 54, &engine), 4);
+        assert_eq!(c.priced(2, 54, &engine), 2);
+        c.observe(54, false, 5, 5, 4, 10.);
+        assert_eq!(c.priced(7, 59, &engine), 1);
+    }
+
     #[test]
     fn spec_cost_engine_prefers_lower_wall_time() {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);

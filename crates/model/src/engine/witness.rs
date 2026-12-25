@@ -96,6 +96,7 @@ impl Engine<'_> {
                 let mut out = [0.; 8];
                 let act = ts.acts.get(w.qtype(), &ts.xn);
                 self.mv(w, 0, base..base + 8, out.as_mut_ptr(), ts.xn.as_ptr(), act);
+                self.plan.desc.cap_logits(&mut out);
                 out
             },
         )
