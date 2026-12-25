@@ -157,8 +157,8 @@ OXE_SYM(nemo_q5_41_exact_list):
 1:
     ldr d3, [x0], #8
     prfm pldl1strm, [x0, #1024]
-    ldnp q16, q17, [x0]
-    ldnp q18, q19, [x0, #32]
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
     add x0, x0, #64
     fcvtl v3.4s, v3.4h
 
@@ -372,8 +372,8 @@ OXE_FUNC_END(nemo_q5_41_exact_list)
     ldr d24, [x0], #8
     fcvtl v24.4s, v24.4h
     prfm pldl1strm, [x0, #1024]
-    ldnp q16, q17, [x0]
-    ldnp q18, q19, [x0, #32]
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
     add x0, x0, #64
     ldr s27, [x1]
     ldr s25, [x1, x5]

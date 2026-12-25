@@ -69,7 +69,6 @@
     mov w7, #0x7fc00000
 2:
     ldrb w4, [x1], #1
-    prfm pldl1strm, [x0, #1024]
     ldnp q6, q7, [x0]
     add x0, x0, #32
     lsl w5, w4, #23

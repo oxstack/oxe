@@ -82,12 +82,12 @@ static void quant(void) {
 }
 
 typedef void tile(const int8_t *, const uint16_t *, const struct block **, size_t, float *);
-extern tile nemo_q8_1, nemo_q8_2, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7, nemo_q8_8;
+extern tile nemo_q8_1, nemo_q8_2, nemo_q8_3, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7, nemo_q8_8;
 
 // Unit integer dots expose the reconstructed scale without overflow.
 // Check both signs of every finite BF16 peak and both infinities.
 static void peaks(void) {
-    tile *tiles[] = {nemo_q8_1, nemo_q8_2, NULL, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7, nemo_q8_8};
+    tile *tiles[] = {nemo_q8_1, nemo_q8_2, nemo_q8_3, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7, nemo_q8_8};
     struct block one = {{1}, 1.f};
     const struct block *x[8];
     for (int j = 0; j < 8; ++j)
@@ -103,8 +103,6 @@ static void peaks(void) {
             memcpy(&value, &bits, sizeof(bits));
             float want = 0.f + value / 127.f;
             for (int m = 1; m <= 8; ++m) {
-                if (m == 3)
-                    continue;
                 tiles[m - 1](codes, full, x, 1, out);
                 for (int j = 0; j < m * 4; ++j)
                     assert(!memcmp(&out[j], &want, sizeof(want)));
@@ -235,6 +233,6 @@ int main(void) {
     gemm();
     q5();
     qsa();
-    puts("128 solves, 256 reflections, 65536 quant blocks, 65282 BF16 peaks x 7 widths, 1 integer and 30 "
+    puts("128 solves, 256 reflections, 65536 quant blocks, 65282 BF16 peaks x 8 widths, 1 integer and 30 "
          "scaled tiles, 32 Q5 prefixes, 20 QSA scans passed");
 }

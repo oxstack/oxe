@@ -12,6 +12,8 @@ All 34 units assembled with each Linux assembler and with Clang targeting arm64 
 
 ### Direct scalar comparisons
 
+After rebasing onto `44a1088e`, the harness also checks the three-wide Q8 kernel added on main. GCC and Clang passed all 65,282 BF16 encodings at all eight widths. The table below records the original seven-width run.
+
 The harness links the kernels below into two Linux executables with the GNU linker. It compiles the reference separately with each compiler and disables implicit multiply-add contraction. The graph reference explicitly uses fused multiply-add where the solve requires it. All checked output bits agreed.
 
 | Workload | GCC | Clang |

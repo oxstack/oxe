@@ -7,7 +7,6 @@
     movi v0.4s, #0
     movi v1.4s, #0
 1:
-    prfm pldl1strm, [x0, #1024]
     ldnp q2, q3, [x0]
     add x0, x0, #32
     ldp q4, q5, [x1], #32

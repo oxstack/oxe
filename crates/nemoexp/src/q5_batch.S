@@ -63,8 +63,8 @@
     ldr q25, [x0], #16
     fcvtl v24.4s, v24.4h
     prfm pldl1strm, [x0, #1024]
-    ldnp q16, q17, [x0]
-    ldnp q18, q19, [x0, #32]
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
     add x0, x0, #64
     // SRI inserts the high nibble into its sign mask before BIF overwrites the source.
     cmtst v26.16b, v25.16b, v8.16b

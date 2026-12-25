@@ -69,7 +69,6 @@
 .p2align 5
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
-    prfm pldl1strm, [x2, #1024]
     prfm pldl1strm, [x2, #1152]
     add x8, x2, #1024
     mov w9, #(4 >> \q4)
