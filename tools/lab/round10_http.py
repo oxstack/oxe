@@ -3,12 +3,14 @@
 usage: round10_http.py --bin BIN --model mini|qwen|nano --arms plain,strict,fast,turbo
        [--passes 3] [--out out.json] [--only prose,code,...]
 """
-import argparse, hashlib, json, os, shutil, signal, statistics, subprocess, sys, tempfile, time
+import argparse, hashlib, json, os, shutil, signal, statistics, subprocess, tempfile, time
+import urllib.error
 import urllib.request
 
 HOME_MODELS = os.path.expanduser("~/models")
 SRC = os.environ.get("R10_SRC", "/tmp/oxe-r10/fix/workspace_sam.rs")
 PORT = int(os.environ.get("R10_PORT", "18410"))
+TMP_BASE = os.environ.get("R10_TMP_DIR", "/tmp/oxe-r10")
 
 PROMPTS = {
     "prose": "Write a clear technical explanation of how suffix automata accelerate lossless speculative decoding in modern LLM engines.",
@@ -17,6 +19,7 @@ PROMPTS = {
 }
 SLICE = {"edit": 3200}
 NPRED = {"prose": 128, "code": 160, "edit": 192, "warm": 192, "p4k": 64, "p16k": 64}
+LONG_TEMPLATE = "Analyze this Rust code carefully:\n\n```rust\n{s}\n```\n\nSummarize the data structures."
 
 
 def api(route, body=None, timeout=900):
@@ -51,7 +54,8 @@ def server_cmd(binp, model, arm):
         alias = "nano"
     env = {k: v for k, v in env.items() if v != ""}
     for kv in filter(None, os.environ.get("R10_EXTRA_ENV", "").split(",")):
-        k, v = kv.split("=", 1); env[k] = v
+        k, v = kv.split("=", 1)
+        env[k] = v
     return base, env, alias
 
 
@@ -61,24 +65,20 @@ def tokens_for(text):
     return r["tokens"]
 
 
-def build_prompts():
-    src = open(SRC).read()
+def build_prompts(include_16k):
+    with open(SRC, encoding="utf-8") as fh:
+        src = fh.read()
     assert hashlib.sha256(src.encode()).hexdigest() == "83b5a3b26d08c0aecbe7cc98547f9d5e9d155fa1449b1334614cc1692534cfbb"
     out = {}
     for k, t in PROMPTS.items():
         out[k] = tokens_for(t.replace("{slice}", src[:SLICE[k]]) if k in SLICE else t)
     out["warm"] = out["edit"]
-    base = "Analyze this Rust code carefully:\n\n```rust\n{s}\n```\n\nSummarize the data structures."
-    def fill(n):
-        big = src * (n // 400 + 2)
-        lo, hi = 100, len(big)
-        while lo < hi:
-            mid = (lo + hi) // 2
-            if len(tokens_for(base.replace("{s}", big[:mid]))) < n: lo = mid + 1
-            else: hi = mid
-        return tokens_for(base.replace("{s}", big[:lo]))[:n]
-    out["p4k"] = fill(4096)
-    if os.environ.get("R10_P16K"): out["p16k"] = fill(16384)  # skipped per model when the context is 8192
+    # Match archived tools/lab/m4-night/live.py::prepare() sequence slicing.
+    long_ids = tokens_for(LONG_TEMPLATE.replace("{s}", src * 2))
+    assert len(long_ids) > 16384, f"doubled source tokenized to only {len(long_ids)} tokens"
+    out["p4k"] = long_ids[: 4096 - 32] + long_ids[-32:]
+    if include_16k:
+        out["p16k"] = long_ids[: 16384 - 32] + long_ids[-32:]
     return out
 
 
@@ -88,13 +88,19 @@ def complete(alias_mode, ids, npred, exact, cache):
     req = urllib.request.Request(f"http://127.0.0.1:{PORT}/completion", json.dumps(body).encode(), {"Content-Type": "application/json"})
     toks, last = [], {}
     with urllib.request.urlopen(req, timeout=900) as r:
-        for line in r:
-            line = line.decode().strip()
-            if not line.startswith("data:") or line.endswith("[DONE]"): continue
+        for raw_line in r:
+            line = raw_line.decode().strip()
+            if not line.startswith("data:") or line.endswith("[DONE]"):
+                continue
             j = json.loads(line[5:])
+            if j.get("error") or j.get("type") == "error":
+                raise RuntimeError(f"SSE error frame on {alias_mode}: {j}")
             toks += j.get("tokens") or []
-            if j.get("timings"): last = j
-    t = last.get("timings", {})
+            if j.get("timings"):
+                last = j
+    t = last.get("timings")
+    if not t or not toks or t.get("prompt_per_second") is None or t.get("predicted_per_second") is None:
+        raise RuntimeError(f"incomplete SSE response on {alias_mode}: tokens={len(toks)} last={last!r}")
     return {"pps": t.get("prompt_per_second"), "dps": t.get("predicted_per_second"), "mode": t.get("mode"),
             "n": t.get("predicted_n"), "cache_n": t.get("cache_n"),
             "sha": hashlib.sha256((",".join(map(str, toks))).encode()).hexdigest(), "ntok": len(toks)}
@@ -107,35 +113,55 @@ def run_arm(args, model, arm, tmp_root):
     # reuse packed weights through APFS copy-on-write clones (0 extra bytes until written)
     os.makedirs(home + "/c", exist_ok=True)
     subprocess.run(["cp", "-cR", os.path.expanduser("~/.cache/local-ai"), home + "/c/local-ai"], check=True)
-    log = open(os.path.join(tmp_root, f"{model}-{arm}.log"), "w")
-    p = subprocess.Popen(cmd, env=e, stdout=log, stderr=subprocess.STDOUT)
-    try:
-        for _ in range(1800):
+    log_path = os.path.join(tmp_root, f"{model}-{arm}.log")
+    with open(log_path, "w", encoding="utf-8") as log:
+        p = subprocess.Popen(cmd, env=e, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            ready = False
+            for _ in range(1800):
+                try:
+                    if api("health", None, 5).get("status") in ("ok", "ready"):
+                        ready = True
+                        break
+                except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                    pass
+                if p.poll() is not None:
+                    log.flush()
+                    with open(log_path, encoding="utf-8", errors="replace") as rf:
+                        tail = rf.read()[-2000:]
+                    raise RuntimeError("server died: " + tail)
+                time.sleep(1)
+            if not ready:
+                raise TimeoutError(f"server failed to become ready within 1800s ({model}/{arm})")
+            include_16k = bool(os.environ.get("R10_P16K")) and model == "qwen"
+            prompts = build_prompts(include_16k)
+            time.sleep(6)
+            a = alias if arm in ("plain", "strict") else f"{alias}:{arm}"
+            # Collect token IDs without enabling exactness receipts during timed runs
+            # (exactness=true disables the argmax fast path in generate.rs).
+            exact = os.environ.get("R10_EXACTNESS") == "1" and arm in ("plain", "strict")
+            res = {}
+            order = [w for w in ("p4k", "p16k", "prose", "code", "edit", "warm") if w != "p16k" or include_16k]
+            order = [w for w in order if not args.only or w in args.only]
+            gap = float(os.environ.get("R10_GAP", "0"))
+            if os.environ.get("R10_PRIME"):
+                complete(a, prompts["prose"], 16, exact, False)
+            for w in order:
+                if gap:
+                    time.sleep(gap)
+                if w == "warm":
+                    complete(a, prompts["edit"], 1, exact, True)  # prime KV without timing
+                res[w] = complete(a, prompts[w], NPRED[w], exact, w == "warm")
+                print(f"  {model}/{arm}/{w}: pps={res[w]['pps']} dps={res[w]['dps']} mode={res[w]['mode']} sha={res[w]['sha'][:10]}", flush=True)
+            return res
+        finally:
+            p.send_signal(signal.SIGTERM)
             try:
-                if api("health", None, 5).get("status") in ("ok", "ready"): break
-            except Exception: pass
-            if p.poll() is not None: raise RuntimeError("server died: " + open(log.name).read()[-2000:])
-            time.sleep(1)
-        prompts = build_prompts()
-        time.sleep(6)
-        a = alias if arm in ("plain", "strict") else f"{alias}:{arm}"
-        exact = arm in ("plain", "strict")
-        res = {}
-        order = [w for w in ("p4k", "p16k", "prose", "code", "edit", "warm") if w != "p16k" or (os.environ.get("R10_P16K") and model != "mini")]
-        order = [w for w in order if not args.only or w in args.only]
-        gap = float(os.environ.get("R10_GAP", "0"))
-        if os.environ.get("R10_PRIME"): complete(a, prompts["prose"], 16, exact, False)
-        for w in order:
-            if gap: time.sleep(gap)
-            if w == "warm": complete(a, prompts["edit"], 1, exact, True)  # prime KV without timing
-            res[w] = complete(a, prompts[w], NPRED[w], exact, w == "warm")
-            print(f"  {model}/{arm}/{w}: pps={res[w]['pps']} dps={res[w]['dps']} mode={res[w]['mode']} sha={res[w]['sha'][:10]}", flush=True)
-        return res
-    finally:
-        p.send_signal(signal.SIGTERM)
-        try: p.wait(30)
-        except Exception: p.kill()
-        shutil.rmtree(home, ignore_errors=True)
+                p.wait(30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(5)
+            shutil.rmtree(home, ignore_errors=True)
 
 
 ROT = [["strict", "fast", "turbo"], ["fast", "turbo", "strict"], ["turbo", "strict", "fast"]]
@@ -143,28 +169,39 @@ ROT = [["strict", "fast", "turbo"], ["fast", "turbo", "strict"], ["turbo", "stri
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--bin", required=True); ap.add_argument("--model", required=True)
-    ap.add_argument("--arms", default=None); ap.add_argument("--passes", type=int, default=1)
-    ap.add_argument("--out", default=None); ap.add_argument("--only", default="")
-    args = ap.parse_args(); args.only = [x for x in args.only.split(",") if x]
-    tmp_root = tempfile.mkdtemp(prefix="r10-", dir="/tmp/oxe-r10")
+    ap.add_argument("--bin", required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--arms", default=None)
+    ap.add_argument("--passes", type=int, default=1)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--only", default="")
+    args = ap.parse_args()
+    args.only = [x for x in args.only.split(",") if x]
+    os.makedirs(TMP_BASE, exist_ok=True)
+    tmp_root = tempfile.mkdtemp(prefix="r10-", dir=TMP_BASE)
     runs = []
     for ps in range(args.passes):
         arms = args.arms.split(",") if args.arms else ROT[ps % 3]
         for arm in arms:
             print(f"pass {ps+1} arm {arm}", flush=True)
             runs.append({"pass": ps + 1, "arm": arm, "res": run_arm(args, args.model, arm, tmp_root)})
-    if args.out: json.dump(runs, open(args.out, "w"), indent=1)
-    if not os.environ.get('R10_KEEP_LOG'): shutil.rmtree(tmp_root, ignore_errors=True)
-    else: print('logs in', tmp_root)
+    if args.out:
+        with open(args.out, "w", encoding="utf-8") as fh:
+            json.dump(runs, fh, indent=1)
+    if not os.environ.get("R10_KEEP_LOG"):
+        shutil.rmtree(tmp_root, ignore_errors=True)
+    else:
+        print("logs in", tmp_root)
     # summary
     for arm in sorted({r["arm"] for r in runs}):
         row = {}
         for w in ("p4k", "p16k", "prose", "code", "edit", "warm"):
             key = "pps" if w in ("p4k", "p16k") else "dps"
-            v = [r["res"][w][key] for r in runs if r["arm"] == arm and w in r["res"] and r["res"][w][key]]
-            if v: row[w] = round(statistics.median(v), 2)
+            v = [r["res"][w][key] for r in runs if r["arm"] == arm and w in r["res"] and r["res"][w][key] is not None]
+            if v:
+                row[w] = round(statistics.median(v), 2)
         print(arm, row)
 
 
-main()
+if __name__ == "__main__":
+    main()

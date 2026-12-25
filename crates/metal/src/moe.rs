@@ -621,8 +621,12 @@ mod decode_gate_tests {
     #[test]
     fn metal_decode_is_opt_in() {
         assert!(!decode_requested(None));
+        assert!(!decode_requested(Some("")));
         assert!(!decode_requested(Some("off")));
         assert!(!decode_requested(Some("0")));
+        assert!(!decode_requested(Some("true")));
+        assert!(!decode_requested(Some("yes")));
+        assert!(!decode_requested(Some("auto")));
         assert!(decode_requested(Some("on")));
         assert!(decode_requested(Some(" 1 ")));
         assert!(decode_requested(Some("ON")));
