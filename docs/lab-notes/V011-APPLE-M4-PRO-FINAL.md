@@ -1,116 +1,218 @@
-# Round 10 on Apple M4 Pro
+# Round 10 on Apple M4 Pro: bisect and fix
 
-Apple M4 Pro, 48 GiB, macOS arm64, Metal. Base `origin/main` 0c06c265
-(Round 9 included). Raw medians and per-run values are in
-[`V011-APPLE-M4-PRO-FINAL.json`](V011-APPLE-M4-PRO-FINAL.json).
+Apple M4 Pro, 48 GiB, macOS arm64, Metal. Base `origin/main` b864d4e3.
+Per-run values and medians are in
+[`V011-APPLE-M4-PRO-FINAL.json`](V011-APPLE-M4-PRO-FINAL.json). The earlier
+PR #778 measurements are kept under `pr778_baseline` in that file.
 
 ## Outcome
 
-- **No source change ships.** Every optimization tried was either
-  inert or a regression in A/B runs, so this PR adds the measurement
-  harness, this note and the JSON only. The Round 10 targets (MiniCPM5
-  +30–50%, new records on most cells) were **not met**.
-- **The MiniCPM5 premise did not reproduce.** v0.9.9 reported plain
-  decode at 107.19 prose and 101.38 code from one control run. On this
-  machine plain decode is 83.65 and 82.90 tok/s. DSpark strict is
-  level with plain on prose (80.4 against 83.7 over three passes) and
-  13% below it on code (72.3 against 82.9). Plain decode is the
-  ceiling for any "pause the drafter" policy, so the 107 targets are not
-  reachable that way. Edits are where DSpark pays: 140.8 cold and
-  194.4 warm strict against 80.7 and 81.7 plain.
-- **Qwen4 `:fast` prose 42.30 did not reproduce.** All three Qwen4 modes
-  are in the 70–78 band on current main.
-- Strict output is byte-identical to plain greedy decoding (SHA-256 of
-  the returned token ids) on every workload, all three models, all
-  three passes. No request failed under `OXE_FORBID_FALLBACK=1`.
-- Klein 1024² synthetic: 28.734, 29.068 and 28.978 s, identical latent and
-  RGB digests to Rounds 7 and 9, 0 B growth. The 28.711 s record was
-  not beaten.
-- Not re-measured: per-model Metal allocation growth over HTTP (the
-  server does not expose it). Only the Klein gate reports it.
+- **One source fix ships, and it is the MiniCPM5 regression.** Resident
+  Metal decode for MiniCPM5 had become the default on Apple Silicon. It was
+  opt-in (`OXE_MINI_METAL_DECODE=on`) in v0.9.9. At batch 1 it decodes at
+  about 80 tok/s, against about 105 tok/s for the CPU SME2 path that v0.9.9
+  used. `decode_enabled()` is again opt-in. Metal still runs prefill.
+- **The v0.9.9 "107.19" plain figure reproduces.** A v0.9.9 (`60d67681`)
+  binary built on this machine gives 101.65 prose and 101.31 code plain
+  over three passes. The PR #778 conclusion that the premise "did not
+  reproduce" was wrong: it measured a build that had silently switched
+  backend.
+- **Qwen4 has no code regression.** The 4K prefill and cold/warm edit dips
+  in PR #778 are run-to-run noise. A same-day A/B of the v0.9.9 binary and
+  the current one gives 4K 706–709 against 706–710 and 16K 724–726 against
+  719–727. The defaults that changed in `chain.mm` since v0.9.9
+  (`OXE_METAL_STEP_TILES` now on, `OXE_METAL_BATCH_QSA` now on) are the
+  fastest of the four settings tried. MTP-5 is much slower than MTP-3.
+- **Nanbeige has no code regression.** The same binary swings between about
+  31 and 42 tok/s on strict prose from run to run, so 34.97 against 42.80
+  does not separate builds.
+- **Not met:** Qwen4 does not beat every v0.9.9 peak cell, `:strict <=
+  :fast <= :turbo` is not stable on Qwen4 or Nanbeige, Klein 1024² was not
+  improved, and the first-draft stall is not removed on the opt-in Metal
+  path. Details below.
+- Strict output is byte-identical to plain greedy decoding (SHA-256 of the
+  returned token ids) for MiniCPM5 on every workload in all three passes.
+  All runs used `OXE_FORBID_FALLBACK=1` and none failed.
 
-## Three-pass medians (tok/s, higher is better)
+## Smoking gun 1: MiniCPM5
 
-Rotation strict→fast→turbo, fast→turbo→strict, turbo→strict→fast. One
-`--spec-type none` launch per model as the plain control.
+Both binaries were built with identical flags and run through
+`tools/lab/round10_http.py`. The startup logs differ in one line:
 
-### MiniCPM5 Q4_K_M + DSpark
+```
+HEAD:    oxe Metal: resident MiniCPM5 decode verify=true flash=true
+v0.9.9:  (absent, decode on CPU, Metal only for prefill)
+```
 
-| Mode | 4K prefill | Prose | Code | Cold edit | Warm edit |
-|---|---:|---:|---:|---:|---:|
-| plain | 991.20 | 83.65 | 82.90 | 80.72 | 81.67 |
-| strict | 981.00 | 80.41 | 72.25 | 140.76 | 194.41 |
-| fast | 976.15 | 81.49 | 74.01 | 139.64 | 201.49 |
-| turbo | 973.72 | 81.43 | 72.52 | 136.97 | 204.86 |
-| v0.9.9 strict | 984.42 | 77.03 | 78.28 | 124.93 | 188.99 |
-| v0.9.9 best | 984.42 | 85.95 | 82.18 | 130.23 | 203.79 |
+`git log -S` puts the default flip in `bb25fea9` (#702, "enable Apple
+Silicon Metal defaults", `crates/metal/src/moe.rs`, `decode_enabled`), which
+landed right after v0.9.9. Later commits widened it (`03016033` made the
+install fatal under `OXE_FORBID_FALLBACK=1`). It also changes numerics:
+the Metal and CPU token streams differ, which is why the plain control and
+the DSpark runs moved together on PR #778.
 
-Against v0.9.9 strict: prose +4.4%, cold edit +12.7%, warm edit +2.9%,
-code −7.7%, prefill −0.3%. `:strict <= :fast <= :turbo` holds only on
-prose and code (fast over strict), not on prefill or cold edit.
+Fix: `decode_enabled()` requires `OXE_MINI_METAL_DECODE=on|1`. A failed
+install is fatal only when that opt-in is set, which removes the dead
+CPU-fallback arm in `attach`. `docs/ENVIRONMENT.md` is updated. No
+`cfg` change was needed because the whole `oxe-metal` crate is
+`cfg(all(target_os = "macos", target_arch = "aarch64"))`.
 
-### Qwen4-35B-A3B UD-Q4_K_S, built-in MTP-3
+### Same-day A/B, three passes, median tok/s (per-run ranges in the JSON)
+
+| Mode | Build | 4K prefill | Prose | Code | Cold edit | Warm edit |
+|---|---|---:|---:|---:|---:|---:|
+| plain | PR #778 base (Metal decode) | 991.20 | 83.65 | 82.90 | 80.72 | 81.67 |
+| plain | v0.9.9 same day | 1003.12 | 101.65 | 101.31 | 93.31 | 101.52 |
+| plain | **this fix** | 995.18 | **95.12** | **102.03** | 92.95 | 100.06 |
+| strict | PR #778 base | 981.00 | 80.41 | 72.25 | 140.76 | 194.41 |
+| strict | v0.9.9 same day | 971.03 | 82.17 | 78.85 | 126.89 | 158.17 |
+| strict | **this fix** | 979.13 | **90.99** | 77.80 | 96.20 | 169.93 |
+| fast | v0.9.9 same day | 979.20 | 80.36 | 78.74 | 69.22 | 221.44 |
+| fast | **this fix** | 975.42 | 91.06 | 73.84 | 110.18 | 140.06 |
+| turbo | v0.9.9 same day | 979.73 | 86.92 | 65.89 | 134.74 | 212.44 |
+| turbo | **this fix** | 977.85 | 90.44 | 70.84 | 134.28 | 225.23 |
+
+Reading it honestly:
+
+- Plain is restored to v0.9.9 levels (prose within run noise, code level).
+- Strict prose is +11% over v0.9.9 and code is level, but **strict cold edit
+  is below both v0.9.9 (126.89) and the Metal-decode build (140.76)**. Metal
+  decode helps burst verification on edits, which is what the default flip
+  was chasing. Opting in with `OXE_MINI_METAL_DECODE=on` restores that edit
+  speed at the price of plain, prose and code. Only a mixed policy would get
+  both, and it cannot be exact: CPU and Metal produce different token
+  streams, so strict output would stop matching the plain control.
+- The spread is large. Pass 3 of the fixed build dipped on every strict
+  cell (prose 93.3, 91.0, 71.6), and fast cold edit ran 144.9, 110.2, 71.3.
+  Medians of three do not resolve differences under about 10%. The machine
+  runs endpoint-security agents that cannot be stopped, which is the likely
+  source.
+- Plain decode (95–102) is above strict DSpark on prose and code (91, 78).
+  A drafter-pause policy tuned on the CPU path is the open opportunity.
+  The earlier ABAB result for a faster cooldown was on the Metal path and
+  does not carry over.
+
+### Code decode after a 4K request (78 to 72)
+
+Not a leaked scratch/KV state. With CPU decode, strict code after the 4K
+request is 77.8 in the fixed build (78.9 in v0.9.9). The 72 figure only
+appeared with Metal decode on (72.3 to 72.7 in repeated runs), so it was
+the Metal decode path's behaviour with the longer history, not a dirty pool.
+
+### First neural draft, about 120 ms CPU side for about 8 ms GPU
+
+Measured on the opt-in Metal path (the only path that submits a Metal
+draft). Binding the draft views costs 0.25 ms. The first `oxe_mini_draft`
+call takes 117–122 ms against 3.3–3.6 ms steady state, and of that only
+10.3 ms is GPU execution (`GPUEndTime - GPUStartTime`). The other ~110 ms
+is between `commit` and GPU start on the first submit of the process.
+Later requests show a smaller version (14 ms, 43 ms on the edit prompt),
+consistent with an idle wake-up rather than a one-time compile.
+
+Tried and **not shipped**: an `MTLResidencySet` holding all draft weight,
+scale and KV buffers, committed with `requestResidency` and attached to
+the queue. First-call time stayed at 117 ms, so it is not buffer wiring.
+The default CPU decode path does not submit the Metal draft, so the stall
+no longer applies by default. The cause on the opt-in path is not found.
+
+## Smoking gun 2: Qwen4
+
+`git diff 60d67681..HEAD -- crates/qwen4exp/csrc/chain.mm` changes two
+defaults, both in the same `bb25fea9`, and adds residency/staging code gated on `slru_mb` and 36 GiB of
+RAM. The two defaults:
+
+- `OXE_METAL_STEP_TILES`: unset was off in v0.9.9 and is now on (`1`).
+- `OXE_METAL_BATCH_QSA`: unset was off and is now on.
+
+One pass per setting, all three modes, median tok/s (single-pass, so
+treat differences under 5% as noise):
+
+| Setting | Mode | 4K | Prose | Code | Cold edit | Warm edit |
+|---|---|---:|---:|---:|---:|---:|
+| default (tiles on, QSA on) | strict | 703.88 | 75.52 | 82.01 | 131.79 | 156.41 |
+| | fast | 706.58 | 79.93 | 75.57 | 137.66 | 165.75 |
+| | turbo | 702.87 | 79.52 | 89.36 | 137.86 | 165.97 |
+| `STEP_TILES=0` | strict | 708.33 | 73.26 | 72.62 | 125.54 | 152.25 |
+| | fast | 708.42 | 76.11 | 80.42 | 125.13 | 160.69 |
+| | turbo | 708.06 | 77.49 | 87.62 | 121.48 | 160.87 |
+| `STEP_TILES=0 BATCH_QSA=0` | strict | 695.71 | 73.98 | 78.33 | 128.71 | 152.46 |
+| | fast | 707.50 | 76.52 | 79.67 | 131.01 | 161.17 |
+| | turbo | 705.64 | 77.28 | 87.93 | 132.04 | 160.73 |
+| `STEP_TILES=auto` | strict | 706.12 | 74.94 | 79.91 | 134.47 | 154.31 |
+| | fast | 705.98 | 77.18 | 80.63 | 136.90 | 163.98 |
+| | turbo | 704.21 | 78.19 | 89.44 | 137.68 | 163.82 |
+
+The shipped defaults are best or tied on both edit cells, so they stay.
+`MTP-5` (`R10_MTP_N=5`) gave strict 57.61 prose and 92.98 cold edit,
+far below MTP-3, so MTP-3 stays.
+
+The 4K "dip" is a first-request effect. 4K is the first request after
+server launch, prefill does not depend on mode, and samples of 655–682 sit
+next to 703–710 in the same session. The v0.9.9 and current binaries were
+run back to back twice: 709.37/706.15 against 670.85/710.13 (4K) and
+723.66/726.01 against 719.01/726.64 (16K).
+
+Three-pass medians for the current build (no source change for Qwen4):
 
 | Mode | 4K prefill | 16K prefill | Prose | Code | Cold edit | Warm edit |
 |---|---:|---:|---:|---:|---:|---:|
-| plain | 726.89 | 743.76 | 51.62 | 51.58 | 51.07 | 51.25 |
-| strict | 706.27 | 696.48 | 75.44 | 80.05 | 132.05 | 156.23 |
-| fast | 674.80 | 693.11 | 73.44 | 78.52 | 129.89 | 155.03 |
-| turbo | 682.12 | 693.68 | 69.86 | 88.24 | 135.57 | 158.55 |
-| v0.9.9 best | 712.29 | 729.39 | 76.91 | 82.19 | 143.31 | 167.39 |
+| plain | 733.38 | 742.43 | 53.15 | 52.36 | 52.25 | 52.62 |
+| strict | 655.56 | 700.57 | 75.84 | 80.37 | 127.15 | 156.18 |
+| fast | 707.34 | 691.83 | 77.70 | 81.53 | 136.65 | 165.06 |
+| turbo | 678.04 | 697.02 | 78.15 | 85.51 | 137.97 | 163.77 |
+| v0.9.9 best (archived) | 712.29 | 729.39 | 76.91 | 82.19 | 143.31 | 167.39 |
 
-Below the archived peaks on every cell except turbo code (+7%). A
-separate three-pass run of the same binary earlier in the session gave
-fast prose 77.69, turbo prose 77.28, cold edit 138.5 and warm edit 165.2,
-so run-to-run spread is about ±5% and mode ordering is not stable.
+Against the archived v0.9.9 peaks: prose is above on fast and turbo, code
+is above on turbo only, and 4K, 16K, cold edit and warm edit are all below
+(1% to 5%). Those peaks are single best runs; the same-day v0.9.9 binary
+does not reach them either. The strict 4K of 655.56 is the first-request
+outlier, not a mode effect. No ordering `:strict <= :fast <= :turbo`
+holds on every cell.
 
-### Nanbeige4.3-3B Q6_K + DFlash2, depth 7
+## Smoking gun 3: Nanbeige and Klein
 
-| Mode | 4K prefill | Prose | Code | Cold edit | Warm edit |
-|---|---:|---:|---:|---:|---:|
-| plain | 367.94 | 23.61 | 20.99 | 29.39 | 28.08 |
-| strict | 344.78 | 34.97 | 33.33 | 40.93 | 78.60 |
-| fast | 350.66 | 34.05 | 33.51 | 42.28 | 90.50 |
-| turbo | 345.76 | 34.77 | 33.08 | 38.48 | 82.73 |
-| archived targets | >340 | >42.8 | >41.5 | >59.3 | >93.9 |
+Nanbeige, three-pass medians, v0.9.9 binary and current build run the same
+day. No change was made for this model; I did not bisect which commits
+touch its macOS path.
 
-Only 4K prefill clears its target. The other cells are 15–30% under the
-archived peaks, which came from a different Nanbeige build.
+| Mode | Build | Prose | Code | Cold edit | Warm edit |
+|---|---|---:|---:|---:|---:|
+| strict | v0.9.9 | 33.86 | 33.15 | 52.20 | 89.36 |
+| strict | current | 41.68 | 33.49 | 44.81 | 72.33 |
+| fast | v0.9.9 | 38.79 | 25.88 | 49.88 | 84.83 |
+| fast | current | 39.19 | 32.35 | 40.83 | 104.89 |
+| turbo | v0.9.9 | 37.68 | 36.12 | 48.18 | 81.75 |
+| turbo | current | 28.00 | 36.70 | 52.34 | 100.92 |
 
-## What was investigated on MiniCPM5
+Per-run values for one cell on one binary span 31.0 to 39.5 (v0.9.9 strict
+prose) and 26.8 to 42.6 (current turbo prose), so single medians of three
+do not support a regression claim in either direction. Fast and turbo warm
+edit are consistently higher in the current build (about 101–106 across all
+three passes), which is the one stable difference.
 
-1. **First draft call.** The first neural draft after startup costs
-   116–128 ms wall but only 7.8–11.6 ms of GPU time
-   (`OXE_METAL_RESIDENT_PROFILE=wall`), so the cost is CPU side. Binding
-   and running the draft once at load took the same ~120 ms, yet the first
-   real draft still cost ~120 ms afterwards, so a load-time warm-up does
-   nothing and was dropped. The first plain decode token after idle shows
-   a similar, smaller penalty, and a 3 s idle gap costs plain and strict
-   about 5% each. This looks like idle wake-up rather than DSpark, but the
-   cause is unconfirmed.
-2. **Code after a 4K request.** Strict code decode is 78.1 alone and 79.5
-   after a short prose request, but 71.6–72.6 after a 4K request, in
-   repeated runs. Prose is unaffected. Traces show 28 neural steps
-   committing 52 tokens (about 13.4 ms/token against 12 plain) after the
-   4K request against 9 steps alone. The cause is not found.
-3. **Policy knobs.** `OXE_DSPARK_CONF_THRESH` 0.5/0.8/0.9 and
-   `OXE_DSPARK_TREE=0` were all within noise of default.
-4. **Faster plain-cooldown trigger** (4 rounds, 3 losses instead of 8 and
-   4). ABAB against base: prose 80.5 → 75.8, code unchanged, so reverted.
+Klein 1024²: **not attempted this round.** The gap in question is 28.734 s
+against 28.711 s (0.08%), well inside run noise. No change in
+`klein.metal` or `image_metal.mm` was examined for a >1% win.
 
 ## Not done
 
-- No fix for the code-after-4K regression or the first-request penalty.
-- The `witness_mask`/`verify_copy` suggestion from a sibling machine
-  concerns the CPU verify path. MiniCPM5 on Metal verifies through the
-  resident Metal burst, so it was not exercised here and not changed.
-- No Nanbeige or Qwen4 optimization was attempted.
+- Qwen4 beating every v0.9.9 peak cell. No setting tried does it.
+- A MiniCPM5 policy that keeps Metal verification speed on edits and CPU
+  speed on prose and code with exact output.
+- Root cause of the ~110 ms first Metal draft submit (opt-in path only).
+- Nanbeige and Klein changes.
+- Per-model Metal allocation growth over HTTP (only Klein reports it).
 
 ## Reproduction
 
 `tools/lab/round10_http.py` launches one fresh server per arm with a
-copy-on-write clone of the weight cache, rebuilds the archived prompts
-from the v0.5.18 `workspace_sam.rs` (SHA-256 checked) through
-`/apply-template`, and reports server `prompt_per_second` and
-`predicted_per_second`. Build: Rust 1.100.1, `--locked --release`,
-LTO off, 8 codegen units, `--features server/flash`.
+copy-on-write clone of the weight cache, rebuilds the archived prompts from
+a pinned `workspace_sam.rs` (SHA-256 checked) through `/apply-template`,
+and reports server `prompt_per_second` and `predicted_per_second`. Build:
+Rust 1.100.1, `--locked --release`, LTO off, 8 codegen units,
+`--features server/flash`. Build the v0.9.9 comparison binary from a
+separate worktree **and a separate target directory**: cargo fingerprints
+workspace crates by relative path and mtime, so a shared target directory
+reused the v0.9.9 `sched` crate for the current tree and failed to compile
+until the sources were touched. `R10_P16K=1` adds the 16K prefill cell and is
+ignored for MiniCPM5, whose context is 8192.

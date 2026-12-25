@@ -78,7 +78,7 @@ def build_prompts():
             else: hi = mid
         return tokens_for(base.replace("{s}", big[:lo]))[:n]
     out["p4k"] = fill(4096)
-    if os.environ.get("R10_P16K"): out["p16k"] = fill(16384)
+    if os.environ.get("R10_P16K"): out["p16k"] = fill(16384)  # skipped per model when the context is 8192
     return out
 
 
@@ -121,7 +121,7 @@ def run_arm(args, model, arm, tmp_root):
         a = alias if arm in ("plain", "strict") else f"{alias}:{arm}"
         exact = arm in ("plain", "strict")
         res = {}
-        order = [w for w in ("p4k", "p16k", "prose", "code", "edit", "warm") if w != "p16k" or os.environ.get("R10_P16K")]
+        order = [w for w in ("p4k", "p16k", "prose", "code", "edit", "warm") if w != "p16k" or (os.environ.get("R10_P16K") and model != "mini")]
         order = [w for w in order if not args.only or w in args.only]
         gap = float(os.environ.get("R10_GAP", "0"))
         if os.environ.get("R10_PRIME"): complete(a, prompts["prose"], 16, exact, False)
