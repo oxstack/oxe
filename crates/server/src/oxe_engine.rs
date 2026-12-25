@@ -4953,6 +4953,15 @@ impl Engine for OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
+            let turbo_misses = self
+                .short_draft_start
+                .filter(|_| self.turbo_copy.is_some() && self.eng.pos() < 256)
+                .map(|(offered, accepted, _)| {
+                    d.stats
+                        .drafted
+                        .saturating_sub(offered)
+                        .saturating_sub(d.stats.accepted.saturating_sub(accepted))
+                });
             d.step_with_short_turbo(
                 &self.eng,
                 &self.pool,
@@ -4960,9 +4969,7 @@ impl Engine for OxeEngine {
                 token,
                 &hint_refs,
                 &mut out,
-                self.short_draft_start.is_some()
-                    && self.turbo_copy.is_some()
-                    && self.eng.pos() < 256,
+                turbo_misses,
             );
             if d.horizon {
                 if let Some(scope) = &self.sam_scope {

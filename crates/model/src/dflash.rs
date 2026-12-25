@@ -5242,7 +5242,7 @@ impl DsparkTreeDraft {
     // the same path. Branches retain the ordinary cost-based selection.
     fn fill_last_lane(&mut self, cand: &CandidateTree, budget: usize) {
         let n = self.len;
-        if n < 2 || n >= MAX_LANES || n + 1 != budget {
+        if !(2..MAX_LANES).contains(&n) || n + 1 != budget {
             return;
         }
         let mut parent = 0;
@@ -21695,10 +21695,10 @@ impl DFlash2Driver {
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
     ) {
-        self.step_with_short_turbo(eng, pool, verify_pool, x, extra_hints, out, false);
+        self.step_with_short_turbo(eng, pool, verify_pool, x, extra_hints, out, None);
     }
 
-    /// Apply short turbo lane selection and control boundaries when requested.
+    /// Use the short turbo policy with the number of misses in this request.
     #[expect(clippy::needless_range_loop)]
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_short_turbo<P: Team + ?Sized>(
@@ -21709,7 +21709,7 @@ impl DFlash2Driver {
         x: u32,
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
-        short_turbo: bool,
+        turbo_misses: Option<u64>,
     ) {
         out.clear();
         let p = eng.pos();
@@ -22085,8 +22085,10 @@ impl DFlash2Driver {
             )
         };
         let mut tree = sel.to_dspark_tree();
-        if short_turbo && !adaptive && !fusion {
-            if budget == 6 {
+        if let Some(misses) = turbo_misses.filter(|_| !adaptive && !fusion) {
+            // Once the request has a miss, respect the narrower cost-based
+            // choice rather than extending a low-acceptance continuation.
+            if misses == 0 && budget == 6 {
                 tree.fill_last_lane(&cand, budget);
             }
             tree.limit_at_control(|id| eng.is_strict_token(id));
