@@ -110,3 +110,37 @@ kernel void klein_flash(device const half *x [[buffer(0)]],device half *y [[buff
     threadgroup half4 kv[1024];
     flash<128>(x,y,4608,d.x,tile,lane,bad,sg,(threadgroup half *)kv);
 }
+
+// Four SIMD groups share a 64x32 input panel and a 64x32 weight panel.
+// Fixed resident shapes are multiples of 64, including the final 128 channels.
+kernel void klein_gemm64(device const half *x, device const half *w, device KleinProjection *y,
+    constant uint4 &d, uint2 tile [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half ax[64*32], bw[64*32];
+    uint row=tile.y*64, col=tile.x*64;
+    uint r=sg/2*32, c=sg%2*32;
+    simdgroup_float8x8 acc[16];
+    for(uint i=0;i<16;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint h=0;h<d.x;h+=32) {
+        if(h) threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint i=tid;i<512;i+=128) {
+            uint off=i/8*d.x+h+i%8*4;
+            *((threadgroup half4 *)(ax+i*4))=*((device const half4 *)(x+row*d.x+off));
+            *((threadgroup half4 *)(bw+i*4))=*((device const half4 *)(w+col*d.x+off));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint u=0;u<32;u+=8) {
+            simdgroup_half8x8 a[4],b[4];
+            for(uint j=0;j<4;j++) {
+                simdgroup_load(a[j],ax+(r+j*8)*32+u,32);
+                simdgroup_load(b[j],bw+(c+j*8)*32+u,32,ulong2(0),true);
+            }
+            for(uint i=0;i<16;i++)
+                simdgroup_multiply_accumulate(acc[i],a[i/4],b[i%4],acc[i]);
+        }
+    }
+    uint2 f=image_coords(lane);
+    for(uint i=0;i<16;i++) for(uint e=0;e<2;e++)
+        y[(row+r+i/4*8+f.x)*d.y+col+c+i%4*8+f.y+e]=KleinProjection(acc[i].thread_elements()[e]);
+}

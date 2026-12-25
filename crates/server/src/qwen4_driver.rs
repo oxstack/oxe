@@ -641,6 +641,25 @@ mod tests {
             engine_status: None,
         };
         let tok = Tokenizer::from_gguf(&model).unwrap();
+        let prompts: Vec<_> = [
+            "map",
+            "filter",
+            "reduce",
+            "zip",
+            "enumerate",
+            "flatten",
+            "take",
+            "skip",
+        ]
+        .iter()
+        .map(|op| {
+            tok.encode(
+                &format!("Explain the Rust iterator method {op} with an example. The method {op}"),
+                true,
+                true,
+            )
+        })
+        .collect();
         let st = Arc::new(State::new(cfg, tok, Worker::new(engine, 64)).unwrap());
         assert!(st.uses_native_batch() && st.batch.max_seqs() == 8);
         let mut gp = crate::tests::greedy();
@@ -650,21 +669,39 @@ mod tests {
         gp.sampling.repetition_penalty = 1.;
         gp.spec_depth = Some(0);
         let request = |st: &Arc<State<_>>, i: usize, gp| {
-            let prompt = (1..=16 + i).map(|t| (t + 100 * i) as u32).collect();
-            run_batched(st, prompt, gp, Instant::now(), |_| true)
+            run_batched(st, prompts[i].clone(), gp, Instant::now(), |_| true)
                 .unwrap()
                 .tokens
         };
         let solo: Vec<_> = (0..8).map(|i| request(&st, i, gp.clone())).collect();
         assert!(solo.iter().all(|row| row.len() == 16));
-        for width in [1, 4, 8] {
+        for row in &solo {
+            for period in 1..=4 {
+                assert!(
+                    !row.windows(4 * period)
+                        .any(|w| w[period..] == w[..3 * period]),
+                    "repetition loop"
+                );
+            }
+        }
+        assert!(solo.windows(2).all(|w| w[0] != w[1]));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for width in [1, 4, 8, 4] {
             st.batch.peak_active.store(0, Ordering::Relaxed);
             let guard = st.lock_worker();
             let jobs: Vec<_> = (0..width)
                 .map(|i| {
                     let st = st.clone();
                     let gp = gp.clone();
-                    std::thread::spawn(move || request(&st, i, gp))
+                    let prompt = prompts[i].clone();
+                    std::thread::spawn(move || {
+                        run_batched(&st, prompt, gp, Instant::now(), |_| true)
+                            .unwrap()
+                            .tokens
+                    })
                 })
                 .collect();
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -674,6 +711,23 @@ mod tests {
             }
             let start = Instant::now();
             drop(guard);
+            let mut probes = 0;
+            while jobs.iter().any(|job| !job.is_finished()) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                let reply = runtime.block_on(crate::service::handle(
+                    st.clone(),
+                    "GET",
+                    "/health",
+                    "",
+                    &[],
+                ));
+                assert!(matches!(reply, crate::service::Reply::Json(200, body)
+                    if body["status"]=="ok" && body["multi_stream"]==true));
+                probes += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(probes > 0);
+            println!("B={width} health checks={probes}");
             for (job, expected) in jobs.into_iter().zip(&solo) {
                 assert_eq!(&job.join().unwrap(), expected);
             }

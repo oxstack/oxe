@@ -202,3 +202,48 @@ fn resident_tile_replay() {
     let mut decode = decoder.resident_metal().unwrap();
     replay("VAE", || decode(&z).unwrap());
 }
+
+/// Run in separate processes with the 32 and 64 tiles in ABBA order.
+/// Compare the digest across all arms, including the final Euler update.
+#[test]
+#[ignore = "full-size seeded Klein trajectory on Apple Silicon"]
+fn resident_projection_trajectory() {
+    use sha2::{Digest, Sha256};
+
+    let (src, mut input) = image_dit::klein_full_fixture();
+    let pool = sched::Pool::new(&[0, 1, 2, 3, 4, 5, 6, 7], Duration::from_millis(2)).unwrap();
+    let mut gpu = ResidentKlein::from_source(&src, &pool).unwrap();
+    drop(src);
+    let (decoder, _) = image_vae::decoder::synthetic_decoder(1024);
+    let mut decode = decoder.resident_metal().unwrap();
+    let sigmas = image_flow::schedule::flux2_sigmas(4, 4096);
+    let bytes = allocated_bytes();
+    let start = Instant::now();
+    for pair in sigmas.windows(2) {
+        input.timestep = pair[0];
+        let v = gpu.step(&input).unwrap();
+        assert_eq!(v.len(), input.img.len());
+        for (x, v) in input.img.iter_mut().zip(v) {
+            *x += (pair[1] - pair[0]) * v;
+        }
+        assert_eq!(bytes, allocated_bytes());
+    }
+    let dit = start.elapsed();
+    let z = latent::tokens_to_nchw(&input.img, 128, 64, 64).unwrap();
+    let z = latent::diffusion_to_vae_latents(&z, 128, 64, 64).unwrap();
+    let vae = Instant::now();
+    let rgb = decode(&z).unwrap();
+    let elapsed = start.elapsed();
+    let decode_time = vae.elapsed();
+    assert_eq!(bytes, allocated_bytes());
+    assert_eq!(rgb.len(), 1024 * 1024 * 3);
+    for (name, values) in [("latent", input.img), ("rgb", rgb)] {
+        let mut hash = Sha256::new();
+        for value in values {
+            assert!(value.is_finite());
+            hash.update(value.to_le_bytes());
+        }
+        eprintln!("{name} sha256={:x}", hash.finalize());
+    }
+    eprintln!("trajectory {elapsed:?} dit={dit:?} vae={decode_time:?} growth=0 B");
+}

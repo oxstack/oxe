@@ -87,6 +87,14 @@ extern "C" void oxe_graph_prepare(const char *source) {
 
 struct Graph {
     unsigned capacity, kvCapacity;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    id<MTLResidencySet> pinned=nil;
+    ~Graph() {
+        if (@available(macOS 15.0,*)) {
+            if (pinned) [queue removeResidencySet:pinned];
+        }
+    }
+#endif
     NSArray *names;
     Buffer tokenIds, expanded;
     id<MTLCommandQueue> queue;
@@ -161,6 +169,28 @@ struct Graph {
                                            options:MTLResourceStorageModeShared deallocator:nil];
         } else {
             kv = [device newBufferWithLength:capacity * perToken options:MTLResourceStorageModeShared];
+        }
+        // Standalone decode retains its own KV until all commands complete.
+        // External prefill views remain under the server's lifetime policy.
+        auto mode=std::getenv("OXE_METAL_RESIDENT_KV");
+        if (!external && mode && !strcmp(mode,"on")) {
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+            if (@available(macOS 15.0,*)) {
+                const auto limit=device.recommendedMaxWorkingSetSize/100*85;
+                if (!resident || !kv || !rope || NSProcessInfo.processInfo.physicalMemory<(36ull<<30)
+                    || ![device respondsToSelector:@selector(newResidencySetWithDescriptor:error:)]
+                    || !fitsResidency(limit,{resident,kv,rope})) return false;
+                pinned=[device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+                if (!pinned) return false;
+                [pinned addAllocation:resident];
+                [pinned addAllocation:kv];
+                [pinned addAllocation:rope];
+                [pinned commit];
+                [queue addResidencySet:pinned];
+            } else return false;
+#else
+            return false;
+#endif
         }
         // The largest eligible dense projection is 3072 x 10752.
         // A failed allocation keeps the direct packed path available.
@@ -342,7 +372,8 @@ struct Graph {
             send(rows * 96);
             if ((audit && rows <= 8) || ((features || rows > 8) && (l == 1 || l == 10 || l == 22 || l == 32 || l == 40))) {
                 bind(Tap, {x, taps});
-                uint32_t tap[] = {rows > 8 ? tapIndex++ : l, rows > 8 ? 5u : 44u};
+                const bool full=audit && rows<=8;
+                uint32_t tap[] = {full ? l : tapIndex++, full ? 44u : 5u};
                 [enc setBytes:tap length:sizeof(tap) atIndex:2];
                 send(96, rows);
             }
@@ -384,6 +415,10 @@ struct Graph {
         if (features && promptRows <= 8) {
             const unsigned layers[] = {1, 10, 22, 32, 40};
             auto base = static_cast<const float *>(taps.contents);
+            if (!audit) {
+                memcpy(features,base,promptRows * 5 * 3072 * sizeof(float));
+                return true;
+            }
             for (unsigned t = 0; t < promptRows; ++t)
                 for (unsigned l : layers) {
                     memcpy(features, base + (t * 44 + l) * 3072, 3072 * 4);

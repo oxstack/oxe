@@ -110,6 +110,45 @@ fn ephemeral_request_reuses_nothing_writes_nothing_and_the_local_session_comes_b
 }
 
 #[test]
+fn ephemeral_switch_preserves_local_prompt_policy_and_taint() {
+    use crate::engine::{FastConfig, FastMode};
+    let dir = tmp("lan-eph-mode");
+    let mut w = worker(&dir);
+    w.engine.isolate_turbo_prompt = true;
+    w.cache.park_budget = 1 << 30;
+    let turbo = FastMode::Turbo(FastConfig::default_turbo());
+    for (local, remote) in [(turbo, FastMode::Strict), (FastMode::Strict, turbo)] {
+        gen(
+            &mut w,
+            &toks(700, 1),
+            &GenParams {
+                fast_mode: local,
+                ..local_params()
+            },
+        );
+        let live = w.cache.tokens.clone();
+        let kv = w.engine.tokens.clone();
+        let parked = w.cache.parked_lengths();
+        let taint = w.cache.fast_taint_pos;
+        let result = gen(
+            &mut w,
+            &toks(900, 2),
+            &GenParams {
+                fast_mode: remote,
+                ..remote_params()
+            },
+        );
+        assert_eq!(result.timings.cache_n, 0);
+        assert_eq!(w.cache.approximate_prompt(), local.is_turbo());
+        assert_eq!(w.cache.tokens, live);
+        assert_eq!(w.engine.tokens, kv);
+        assert_eq!(w.cache.fast_taint_pos, taint);
+        assert_eq!(w.cache.parked_lengths(), parked);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn without_a_ram_budget_the_local_session_resumes_from_the_state_store() {
     let dir = tmp("lan-eph-disk");
     let mut w = worker(&dir);

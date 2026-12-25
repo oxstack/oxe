@@ -1,9 +1,19 @@
 #pragma once
 #include <algorithm>
+#include <initializer_list>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <unistd.h>
+
+static inline bool fitsResidency(uint64_t remaining, std::initializer_list<id<MTLBuffer>> buffers) {
+    for (auto b : buffers) {
+        const auto bytes=std::max(b.length,b.allocatedSize);
+        if (bytes>remaining) return false;
+        remaining-=bytes;
+    }
+    return true;
+}
 
 // Pack only validated tensor extents. No allocation or Metal binding spans
 // the full mapping, and no command outlives the caller's mapped file.

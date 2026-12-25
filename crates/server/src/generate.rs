@@ -663,6 +663,7 @@ impl<E: Engine> Worker<E> {
 
 /// The local live session and its write bookkeeping, held across one ephemeral request.
 struct HeldLocal<S> {
+    mode: FastMode,
     held: Option<crate::cache::Held<S>>,
     live_blocks: Vec<(String, String)>,
     progress_mark: usize,
@@ -4138,6 +4139,8 @@ impl<E: Engine> Worker<E> {
         p: &GenParams,
         on_partial: &mut dyn FnMut(Partial) -> bool,
     ) -> Result<GenResult, GenError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _activity = oxe_metal::InferenceActivity::begin();
         if self.shadow_fallback(tok, prompt, p) {
             let strict = GenParams {
                 fast_mode: FastMode::Strict,
@@ -4252,10 +4255,7 @@ impl<E: Engine> Worker<E> {
                 ..p.clone()
             };
             let r = self
-                .cache
-                .prepare_mode(&mut self.engine, p.fast_mode)
-                .map_err(GenError::from)
-                .and_then(|_| self.generate_inner(tok, prompt, &q, on_partial))
+                .generate_inner(tok, prompt, &q, on_partial)
                 .and_then(|mut result| {
                     if q.verify {
                         if q.cancelled() {
@@ -4338,10 +4338,7 @@ impl<E: Engine> Worker<E> {
         }
         p.check_exactness(prompt.len())
             .map_err(|e| GenError::Engine(EngineError(e.into())))?;
-        let isolated = p.ephemeral || p.verify || p.token_heal;
-        if !isolated {
-            self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
-        }
+        self.cache.prepare_mode(&mut self.engine, p.fast_mode)?;
         self.admit_elastic(prompt.len(), p.n_predict)?;
         p.note_progress(0, Some(prompt.len()));
         self.engine.set_cancel(p.cancel.clone());
@@ -4364,6 +4361,8 @@ impl<E: Engine> Worker<E> {
         sr: &mut SlicedRun<E::Snapshot>,
         mut want: impl FnMut() -> bool,
     ) -> Result<(), GenError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _activity = oxe_metal::InferenceActivity::begin();
         let _qos = sr
             .held
             .is_some()
@@ -4487,6 +4486,8 @@ impl<E: Engine> Worker<E> {
         on_partial: &mut dyn FnMut(Partial) -> bool,
         want_yield: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GenResult>, GenError> {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let _activity = oxe_metal::InferenceActivity::begin();
         let _qos = sr.first_qos.take().unwrap_or_else(|| {
             sched::CpuDmaLatencyGuard::acquire(sched::CpuDmaLatencyGuard::DEFAULT_US)
         });
@@ -4598,6 +4599,7 @@ impl<E: Engine> Worker<E> {
         self.cache.reserved = self.held_bytes;
         self.cache.make_room();
         let local = HeldLocal {
+            mode: self.cache.request_mode,
             held: Some(held),
             live_blocks: std::mem::take(&mut self.live_blocks),
             progress_mark: self.progress_mark,
@@ -4722,6 +4724,8 @@ impl<E: Engine> Worker<E> {
         if self.cache.tokens.is_empty() {
             return None;
         }
+        // A held snapshot is a copy. Clear the original before prepare_mode
+        // can park it under a different prompt policy.
         let held = self.cache.hold_live(&mut self.engine);
         if held.is_none() {
             let local = GenParams {
@@ -4729,9 +4733,11 @@ impl<E: Engine> Worker<E> {
                 ..Default::default()
             };
             let _ = self.park_to_states(&[], &local);
-            return None;
         }
+        self.cache.reset(&mut self.engine);
+        held.as_ref()?;
         Some(HeldLocal {
+            mode: self.cache.request_mode,
             held,
             live_blocks: std::mem::take(&mut self.live_blocks),
             progress_mark: self.progress_mark,
@@ -4754,7 +4760,11 @@ impl<E: Engine> Worker<E> {
         self.last_first_user = None;
         let Some(mut l) = local else { return };
         let Some(h) = l.held.take() else { return };
-        match self.cache.restore_held(&mut self.engine, h) {
+        let restored = self
+            .cache
+            .prepare_mode(&mut self.engine, l.mode)
+            .and_then(|()| self.cache.restore_held(&mut self.engine, h));
+        match restored {
             Ok(n) if n > 0 => {
                 self.live_blocks = l.live_blocks;
                 self.progress_mark = l.progress_mark;
@@ -7052,6 +7062,55 @@ mod v055_ttft_tests {
         let replay = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
         assert_eq!(plain.tokens, replay.tokens);
         assert_eq!(w.engine.n_past(), w.cache.tokens.len());
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires MiniCPM5, DSpark, OXE_EV_DEPTH=1 and OXE_SHADOW_STRICT=on"]
+    fn metal_shadow_and_spec_cost() {
+        let path = std::path::PathBuf::from(std::env::var_os("OXE_TEST_MODEL").unwrap());
+        let draft = std::path::PathBuf::from(std::env::var_os("OXE_TEST_DRAFT").unwrap());
+        let tok = tokenizer::Tokenizer::from_gguf(&path).unwrap();
+        let eng = crate::oxe_engine::OxeEngine::open_head(
+            &path,
+            Some(&draft),
+            &[0, 1, 2, 3, 4, 5, 6, 7],
+            None,
+            512,
+            512,
+            15,
+        )
+        .unwrap();
+        let mut w = Worker::new(eng, 2);
+        let prompt = tok.encode("A boat drifted through the fog.", true, true);
+        let mut params = greedy();
+        params.ignore_eos = true;
+        params.n_predict = 64;
+        params.ephemeral = true;
+        params.cache_prompt = false;
+        params.spec_depth = None;
+        assert!(
+            crate::ev_depth::Controller::for_request(&w.engine, &params, false, false).is_some()
+        );
+        let priced = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        params.spec_depth = Some(0);
+        let plain = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        assert_eq!(priced.tokens, plain.tokens);
+        assert_eq!(plain.tokens.len(), 64);
+        eprintln!(
+            "spec_cost ms={} plain ms={}",
+            priced.timings.predicted_ms, plain.timings.predicted_ms
+        );
+        assert!(w.cache.tokens.is_empty());
+        params.spec_depth = None;
+        params.fast_mode =
+            FastMode::NearLossless(crate::engine::FastConfig::default_near_lossless());
+        let before = crate::shadow_strict::status()["rows"].as_u64().unwrap();
+        w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
+        let after = crate::shadow_strict::status();
+        eprintln!("shadow {after}");
+        assert!(after["rows"].as_u64().unwrap() > before);
+        assert!(w.trace_logits.is_none() && w.cache.tokens.is_empty());
     }
 
     #[test]

@@ -816,7 +816,7 @@ async fn handle(
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
             json_response(StatusCode::OK, host.health_body())
         }
-        (&Method::GET, path @ ("/metrics" | "/slots")) => {
+        (&Method::GET, path @ ("/metrics" | "/slots")) if peer.ip().is_loopback() => {
             let Some(bytes) = host.sample_child(path).await else {
                 return error_body(StatusCode::SERVICE_UNAVAILABLE, "no ready inference worker");
             };
@@ -4408,9 +4408,6 @@ fn prepare_model(
     )
     .map_err(|error| format!("models.{id}: {error}"))?;
     let mut arguments: Vec<OsString> = model.arguments.iter().map(OsString::from).collect();
-    if !model.image() && !arguments.iter().any(|v| v == "--slots") {
-        arguments.push("--slots".into());
-    }
     admission::bind_context(&mut arguments, model.context_window)
         .map_err(|error| format!("models.{id}: {error}"))?;
     let port = free_port().map_err(|e| format!("models.{id}: {e}"))?;
@@ -4464,6 +4461,12 @@ fn prepare_model(
         }
     } else if model.image() {
         arguments.push("--no-image-turbo".into());
+    }
+    if !model.image()
+        && model.audio_kind().is_none()
+        && !arguments.iter().any(|arg| arg == "--slots")
+    {
+        arguments.push("--slots".into());
     }
     let mut child_environment: BTreeMap<OsString, OsString> = environment
         .iter()

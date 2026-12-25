@@ -110,6 +110,7 @@ struct Parsed {
     ctx: Option<usize>,
     cpus: Option<String>,
     prefill_cpus: Option<String>,
+    force_dflash2: bool,
     spec_mtp: Option<bool>,
     draft_n_max: Option<usize>,
     draft_model: Option<String>,
@@ -280,6 +281,7 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--spec-type" => {
                 for t in v.split(',') {
+                    p.force_dflash2 = matches!(t, "draft-dflash" | "draft-dflash2");
                     match t {
                         "mtp" => {
                             p.spec_mtp = Some(true);
@@ -434,7 +436,12 @@ fn qwen4_report(model: &Path, args: &[String], parsed: &Parsed) -> Result<Value,
     if margin == 0 {
         return Err("Qwen4 margin must be positive".into());
     }
-    let companion_draft = model::dflash::resolve_companion_draft(model, draft_model, spec_disabled);
+    let companion_draft = model::dflash::resolve_qwen4_draft(
+        model,
+        draft_model,
+        spec_disabled,
+        parsed.force_dflash2,
+    )?;
     let has_dflash2 = companion_draft
         .as_deref()
         .is_some_and(model::dflash::is_dflash2_gguf);
@@ -788,6 +795,21 @@ fn report_with_memory(
             admission::trained_context(&g.header)?,
             "model context_length",
         ),
+    };
+
+    // Automatic placement must fit the required resident graph even on
+    // machines with enough RAM for a longer CPU context. Preserve pins.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    let ctx = if p.ctx.is_none()
+        && ctx > oxe_metal::moe::MAX_DECODE_CONTEXT
+        && g.header.architecture() == Some("minicpm5_moe")
+        && oxe_metal::moe::decode_enabled()
+        && oxe_metal::moe::decode_required()
+    {
+        ctx_source = "MiniCPM5 Metal decode";
+        oxe_metal::moe::MAX_DECODE_CONTEXT
+    } else {
+        ctx
     };
 
     // MTP depth, as oxe-server resolves it

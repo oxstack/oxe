@@ -773,6 +773,8 @@ pub struct StubEngine {
     #[cfg(test)]
     pub pressure_fallback: bool,
     #[cfg(test)]
+    pub isolate_turbo_prompt: bool,
+    #[cfg(test)]
     pub resident_calls: Option<usize>,
     #[cfg(test)]
     pub resumed: Option<(usize, i64)>,
@@ -870,6 +872,8 @@ impl StubEngine {
             #[cfg(test)]
             pressure_fallback: false,
             #[cfg(test)]
+            isolate_turbo_prompt: false,
+            #[cfg(test)]
             resident_calls: None,
             #[cfg(test)]
             resumed: None,
@@ -916,6 +920,10 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn approximate_prompt(&self, mode: FastMode) -> bool {
+        self.isolate_turbo_prompt && mode.is_turbo()
+    }
     #[cfg(test)]
     fn clear_cow_pool(&mut self) {
         self.cow_entries = 0;

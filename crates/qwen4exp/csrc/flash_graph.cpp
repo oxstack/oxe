@@ -17948,6 +17948,10 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
        !c->kv_paged && m.shape.layers==40 && c->n_ctx<=65536 &&
        (vmode==1 || (vmode==0 && n_tokens==1))) {
         int rc=run_step(c,tokens,n_tokens,p0,ple_pre_rows,ext,logits,chats);
+        if(rc>0 && metal_option(std::getenv("OXE_FORBID_FALLBACK"))=="1") {
+            fprintf(stderr,"Qwen4 Metal step unavailable, CPU fallback forbidden (rows=%d)\n",n_tokens);
+            rc=-3;
+        }
         if(rc<=0) {
             if(rc<0) { c->toks.resize(p0); c->rs_dirty=true; }
             return rc;

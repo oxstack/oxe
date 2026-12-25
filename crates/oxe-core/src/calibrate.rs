@@ -208,7 +208,7 @@ pub fn calibrate() -> io::Result<CalibrationReport> {
     if !cfg!(target_os = "linux") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Linux calibration unavailable",
+            "Linux counters unavailable. On Apple Silicon use calibrate_apple with the system memory and CPU counts.",
         ));
     }
     let online_cpus = online(&fs::read_to_string("/sys/devices/system/cpu/online")?)?;

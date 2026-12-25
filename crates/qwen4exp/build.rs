@@ -169,7 +169,6 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=oxf_flash_graph");
     if darwin {
-        println!("cargo:rerun-if-changed=csrc/fitq.mm");
         let omp_static = PathBuf::from("/opt/homebrew/opt/libomp/lib/libomp.a");
         assert!(omp_static.exists(), "Flash requires static libomp.a");
         println!("cargo:rustc-link-lib=static=omp");
@@ -204,7 +203,6 @@ fn main() {
             .flag("-fobjc-arc")
             .include(&out)
             .include(prod.join("include"))
-            .file(csrc.join("fitq.mm"))
             .file(csrc.join("gdn_audit.mm"))
             .file(csrc.join("grouped.mm"))
             .file(csrc.join("chain.mm"))

@@ -122,15 +122,16 @@ extern "C" bool oxe_klein_step(Klein *p, const float *text, const float *image, 
             [enc setBuffer:y offset:yo atIndex:2];
             [enc setBytes:shape.data() length:16 atIndex:3];
             size_t threads = (op == g.kres || op == g.kgate) ? 256 :
-                             (op == g.kembed || op == g.kflash) ? 128 : 32;
+                             (op == g.kgemm64 || op == g.kembed || op == g.kflash) ? 128 : 32;
             [enc dispatchThreadgroups:MTLSizeMake(cols, rows, 1)
                 threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
         };
         [enc setBuffer:p->bad offset:0 atIndex:5];
         auto gemm = [&](Buffer x, unsigned wi, Buffer y, size_t m, unsigned k, unsigned n,
                         size_t off = 0) {
-            launch(wi < 2 ? g.kembed : g.kgemm, x, p->weights[wi], y,
-                   {k, n, wi < 2 ? InputCount : 0u, wi < 2 ? k * n : 0u}, n / 32, m / 32, off);
+            const unsigned tile = wi >= 2 && g.kgemm64 ? 64 : 32;
+            launch(wi < 2 ? g.kembed : (tile == 64 ? g.kgemm64 : g.kgemm), x, p->weights[wi], y,
+                   {k, n, wi < 2 ? InputCount : 0u, wi < 2 ? k * n : 0u}, n / tile, m / tile, off);
         };
         auto residual = [&](size_t start, size_t m, size_t mod, bool add = true) {
             launch(g.kres, p->projected, p->mods, p->hidden, {unsigned(add)}, H / 1024, m, 0,

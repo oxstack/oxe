@@ -11,10 +11,13 @@ struct Sensor {
     trigger: u32,
 }
 
+#[cfg(not(target_os = "linux"))]
 fn discover() -> Option<Sensor> {
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn discover() -> Option<Sensor> {
     let apple = crate::is_apple_silicon();
     let setting = std::env::var("OXE_THERMAL_PACE").unwrap_or_default();
     let trigger = match setting.trim().to_ascii_lowercase().as_str() {
