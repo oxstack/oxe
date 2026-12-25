@@ -39,7 +39,10 @@ OXE_SYM(nemo_q8_\width):
     ldr x7, [x2, #8]
     movi v1.4s, #0
 .endif
-.if \width >= 4
+.if \width == 3
+    ldr x8, [x2, #16]
+    movi v2.4s, #0
+.elseif \width >= 4
     ldp x8, x9, [x2, #16]
     movi v2.4s, #0
     movi v3.4s, #0
@@ -72,9 +75,6 @@ OXE_SYM(nemo_q8_\width):
     dup v31.4s, w5
 .endif
 1:
-.if \width >= 2
-    prfm pldl1strm, [x0, #1024]
-.endif
     // Reconstruct four scale table entries directly from BF16 peaks.
     ldr d24, [x1], #8
     shll v24.4s, v24.4h, #16
@@ -96,8 +96,10 @@ OXE_SYM(nemo_q8_\width):
 .if \width >= 2
     accumulate x7, v1
 .endif
-.if \width >= 4
+.if \width >= 3
     accumulate x8, v2
+.endif
+.if \width >= 4
     accumulate x9, v3
 .endif
 .if \width >= 5
@@ -118,6 +120,8 @@ OXE_SYM(nemo_q8_\width):
     str q0, [x4]
 .elseif \width == 2
     st2 {v0.4s - v1.4s}, [x4]
+.elseif \width == 3
+    st3 {v0.4s - v2.4s}, [x4]
 .elseif \width == 4
     st4 {v0.4s - v3.4s}, [x4]
 .else
@@ -140,6 +144,7 @@ OXE_FUNC_END(nemo_q8_\width)
 
 q8_tile 1
 q8_tile 2
+q8_tile 3
 q8_tile 4
 q8_tile 5
 q8_tile 6

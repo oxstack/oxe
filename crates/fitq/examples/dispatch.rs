@@ -34,12 +34,17 @@ fn main() -> std::io::Result<()> {
             p.project(&a, &mut y, Backend::Sdot)?;
             let reference = y.clone();
             let mut times = [vec![], vec![]];
-            for _ in 0..21 {
-                for (v, be) in times.iter_mut().zip([Backend::Sdot, Backend::I8mm]) {
+            for _ in 0..11 {
+                for i in [0, 1, 1, 0] {
+                    let be = [Backend::Sdot, Backend::I8mm][i];
+                    let v = &mut times[i];
                     let start = Instant::now();
                     p.project(&a, &mut y, be)?;
                     v.push(start.elapsed().as_secs_f64() * 1e6);
-                    assert_eq!(reference, y);
+                    assert!(reference
+                        .iter()
+                        .zip(&y)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
                 }
             }
             let [dot, mm] = times.map(|mut v| {

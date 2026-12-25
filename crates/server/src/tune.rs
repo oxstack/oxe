@@ -39,6 +39,14 @@ pub fn tune(path: &Path) -> Result<(Pools, usize, bool), Box<dyn std::error::Err
     Ok(((decode, distinct.then_some(pre)), cap, forge == 1))
 }
 pub fn automatic(path: &Path, cap: &mut Option<usize>) -> Pools {
+    automatic_for(path, cap, None)
+}
+
+pub fn automatic_for(
+    path: &Path,
+    cap: &mut Option<usize>,
+    arch: Option<model::desc::Arch>,
+) -> Pools {
     WIDTH.store(0, Ordering::Relaxed);
     if std::env::var("OXE_AUTO_TUNE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("auto")) {
         match tune(path) {
@@ -51,5 +59,5 @@ pub fn automatic(path: &Path, cap: &mut Option<usize>) -> Pools {
             Err(e) => eprintln!("CPU tuning unavailable ({e})"),
         }
     }
-    default_oxe_cpu_pools()
+    crate::cpu_pools::default_oxe_cpu_pools_for(arch)
 }

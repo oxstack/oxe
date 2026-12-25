@@ -541,7 +541,7 @@ wy_func_end nemo_gdp_wy_nt_4x4
 //     float* d,          // x2: [m, 64] output (may alias rhs for in-place solve)
 //     size_t m           // x3: number of rows (>= 1)
 // )
-// Solves (I + A) D = rhs with all 64 columns resident in v16..v31.
+// Solves (I + A) D = rhs in four-row by sixteen-column tiles.
 // Zero callee-saved SIMD registers touched.
 // ============================================================================
 wy_func_begin nemo_gdp_wy_solve64
@@ -578,6 +578,79 @@ wy_func_begin nemo_gdp_wy_solve64
     fmls v31.4s, v3.4s, \reg
 .endm
 
+// Each prior D vector updates four RHS rows in the original dependency
+// order. Solve the diagonal 4x4 block in registers before storing.
+.macro wy_update a,b,c,d, i,j,k,l, factor
+    fmls v\a\().4s, v\i\().4s, \factor
+    fmls v\b\().4s, v\j\().4s, \factor
+    fmls v\c\().4s, v\k\().4s, \factor
+    fmls v\d\().4s, v\l\().4s, \factor
+.endm
+6:
+    sub x9, x3, x5
+    cmp x9, #4
+    b.lo 1f
+    mov x12, #0
+7:
+    add x13, x7, x12
+    ldp q16,q17,[x13]
+    ldp q18,q19,[x13,#32]
+    ldp q20,q21,[x13,#256]
+    ldp q22,q23,[x13,#288]
+    ldp q24,q25,[x13,#512]
+    ldp q26,q27,[x13,#544]
+    ldp q28,q29,[x13,#768]
+    ldp q30,q31,[x13,#800]
+    mov x9, x6
+    add x10, x9, x4
+    add x11, x10, x4
+    add x13, x11, x4
+    add x14, x2, x12
+    mov x15, x5
+    cbz x15, 9f
+8:
+    ldp q0,q1,[x14]
+    ldp q2,q3,[x14,#32]
+    ldr s4,[x9],#4
+    ldr s5,[x10],#4
+    ldr s6,[x11],#4
+    ldr s7,[x13],#4
+    add x14,x14,#256
+    wy_update 16,17,18,19, 0,1,2,3, v4.s[0]
+    wy_update 20,21,22,23, 0,1,2,3, v5.s[0]
+    wy_update 24,25,26,27, 0,1,2,3, v6.s[0]
+    wy_update 28,29,30,31, 0,1,2,3, v7.s[0]
+    subs x15,x15,#1
+    b.ne 8b
+9:
+    ldr s5,[x10]
+    ldr d6,[x11]
+    ldr q7,[x13]
+    wy_update 20,21,22,23, 16,17,18,19, v5.s[0]
+    wy_update 24,25,26,27, 16,17,18,19, v6.s[0]
+    wy_update 28,29,30,31, 16,17,18,19, v7.s[0]
+    wy_update 24,25,26,27, 20,21,22,23, v6.s[1]
+    wy_update 28,29,30,31, 20,21,22,23, v7.s[1]
+    wy_update 28,29,30,31, 24,25,26,27, v7.s[2]
+    stp q16,q17,[x14]
+    stp q18,q19,[x14,#32]
+    stp q20,q21,[x14,#256]
+    stp q22,q23,[x14,#288]
+    stp q24,q25,[x14,#512]
+    stp q26,q27,[x14,#544]
+    stp q28,q29,[x14,#768]
+    stp q30,q31,[x14,#800]
+    add x12,x12,#64
+    cmp x12,#256
+    b.lo 7b
+    add x6,x6,x4,lsl #2
+    add x7,x7,#1024
+    add x8,x8,#1024
+    add x5,x5,#4
+    cmp x5,x3
+    b.lo 6b
+    ret
+    .purgem wy_update
 1: // row_loop
     ldp q16, q17, [x7], #32
     ldp q18, q19, [x7], #32

@@ -942,6 +942,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXN_DEVICE_SESSIONS", Kind::Uint(1, 8)),
     ("OXN_DOORBELL", Kind::Word(&["auto", "off", "on"])),
     ("OXN_POLL_MODE", Kind::Uint(0, u64::MAX)),
+    ("OXN_WAIT_SPINS", Kind::Uint(1, 65536)),
     ("OXN_WAVE16_PASS", Kind::Word(&["auto", "on", "off"])),
     ("OXN_WAVE18_FFN", Kind::Bool01),
     ("OXN_WAVE18_READY", Kind::Bool01),

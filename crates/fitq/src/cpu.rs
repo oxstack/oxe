@@ -53,7 +53,9 @@ mod native {
     // Fq6 did not show a sustained advantage at the larger batch sizes.
     fn faster_mm(code: CodeId, t: usize) -> bool {
         match code {
-            CodeId::Fq2p5 | CodeId::Fq3p5 => t >= 8,
+            CodeId::Fq2p5 => t >= 8,
+            CodeId::Fq3p5 => t >= 8 || (sched::is_snapdragon() && t >= 4),
+            CodeId::T3p5 | CodeId::T4 | CodeId::T5 => sched::is_snapdragon() && t >= 6,
             CodeId::Fq2 | CodeId::Fq3 | CodeId::Fq4 | CodeId::T1p5 => t >= 4,
             // On X Plus the unpaired fifth token still costs more than SDOT.
             CodeId::Fq4p5 | CodeId::Fq5 | CodeId::Fq5p5 | CodeId::Fq6 => t == 4 || t >= 6,
@@ -224,7 +226,8 @@ mod native {
             (p.k / 16 * spec.tile_bytes, spec.tile_bytes)
         };
         out.fill(0.);
-        let mut panel = [[0i32; 16]; 128];
+        // Assembly writes each scratch row before the epilogue reads it.
+        let mut panel = [std::mem::MaybeUninit::<[i32; 16]>::uninit(); 128];
         let width = panel.len() / t;
         for col in (0..len / 16).step_by(width) {
             let strip = Strip {

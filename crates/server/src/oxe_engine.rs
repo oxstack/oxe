@@ -1289,7 +1289,13 @@ fn small_prefill_tokens() -> usize {
         std::env::var("OXE_SMALL_PREFILL")
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or_else(|| if sched::is_apple_silicon() { 63 } else { 0 })
+            .unwrap_or_else(|| {
+                if sched::is_apple_silicon() || sched::is_snapdragon() {
+                    63
+                } else {
+                    0
+                }
+            })
     })
 }
 fn quiet_prefill() -> bool {
@@ -1575,7 +1581,9 @@ fn dflash2_prefill_batched(
 // The mixed Apple team is for wide prompt batches only. Do not price
 // drafts for eight workers or enable an eight-worker verify schedule.
 fn verify_pool(prefill: &Option<DetachedPool>) -> Option<&DetachedPool> {
-    prefill.as_ref().filter(|_| !sched::is_apple_silicon())
+    prefill
+        .as_ref()
+        .filter(|_| !sched::is_apple_silicon() && !sched::is_snapdragon())
 }
 
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).

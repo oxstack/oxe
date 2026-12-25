@@ -71,14 +71,8 @@ fn select_pools(
                     if let Some(mut quiet) =
                         sched::placement::quiet_decode_pool(&data, all_cpus, irq)
                     {
-                        // On 8-core two-cluster Oryon (Snapdragon X Plus), keep
-                        // all 7 quiet non-IRQ0 cores active for decode and
-                        // verification: physical ABBA shows +5%..+39% over 6
-                        // cores across MiniCPM5 and Nanbeige with zero
-                        // regressions, while excluding IRQ-bearing CPU 0 avoids
-                        // spin-barrier preemption cliffs.
                         let decode = if all_cpus.len() == 8 {
-                            7
+                            6
                         } else {
                             DEFAULT_DECODE_MAX
                         };
@@ -119,8 +113,48 @@ fn select_pools(
     }
 }
 
-/// Resolve the same default pools for server launch and CLI memory planning.
+/// On the quiet eight-core profile MiniCPM5 decode benefits from keeping
+/// the seventh prefill worker. This does not apply to explicit or tuned teams.
+fn model_pools(
+    arch: Option<model::desc::Arch>,
+    pools: (Vec<usize>, Option<Vec<usize>>),
+) -> (Vec<usize>, Option<Vec<usize>>) {
+    match pools {
+        (decode, Some(wide))
+            if arch == Some(model::desc::Arch::MiniCpm5Moe)
+                && decode.len() == 6
+                && wide.len() == 7
+                && wide.starts_with(&decode)
+                && !wide.contains(&0) =>
+        {
+            (wide, None)
+        }
+        other => other,
+    }
+}
+
+#[test]
+fn mini_uses_all_quiet_cores_only_on_the_split_profile() {
+    use model::desc::Arch;
+    let wide = vec![4, 1, 5, 2, 6, 3, 7];
+    let split = (wide[..6].to_vec(), Some(wide.clone()));
+    assert_eq!(model_pools(Some(Arch::Nanbeige), split.clone()), split);
+    assert_eq!(
+        model_pools(Some(Arch::MiniCpm5Moe), split),
+        (wide.clone(), None)
+    );
+    let narrow = (wide[..6].to_vec(), None);
+    assert_eq!(model_pools(Some(Arch::MiniCpm5Moe), narrow.clone()), narrow);
+}
+
 pub fn default_oxe_cpu_pools() -> (Vec<usize>, Option<Vec<usize>>) {
+    default_oxe_cpu_pools_for(None)
+}
+
+/// Resolve the same default pools for server launch and CLI memory planning.
+pub fn default_oxe_cpu_pools_for(
+    arch: Option<model::desc::Arch>,
+) -> (Vec<usize>, Option<Vec<usize>>) {
     if let Ok(spec) = std::env::var("OXE_DECODE_CPUS") {
         if let Ok(ids) = sched::parse_cpu_list(&spec) {
             let (allowed, _) = sched::clamp_to_allowed(&ids);
@@ -166,6 +200,9 @@ pub fn default_oxe_cpu_pools() -> (Vec<usize>, Option<Vec<usize>>) {
     if apple && model::engine::pf_tiles() & model::engine::PF_DYN_SPLIT == 0 {
         return (decode, None);
     }
+    if all.len() == 8 && interrupts.is_some() {
+        return model_pools(arch, (decode, prefill));
+    }
     (decode, prefill)
 }
 
@@ -203,6 +240,6 @@ fn quiet_pools_keep_wider_verification_on_two_and_three_clusters() {
         }
     }
     let (decode, prefill) = select_pools(&all[..8], dir.path(), true, false, Some(""));
-    assert_eq!(decode, [4, 1, 5, 2, 6, 3, 7]);
-    assert_eq!(prefill, None);
+    assert_eq!(decode, [4, 1, 5, 2, 6, 3]);
+    assert_eq!(prefill.unwrap(), [4, 1, 5, 2, 6, 3, 7]);
 }

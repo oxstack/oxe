@@ -766,7 +766,9 @@ fn report_with_memory(
             (count, count)
         }
         None => {
-            let (decode, prefill) = server::cpu_pools::default_oxe_cpu_pools();
+            let (decode, prefill) = server::cpu_pools::default_oxe_cpu_pools_for(
+                g.header.architecture().and_then(model::desc::Arch::parse),
+            );
             (
                 decode.len(),
                 prefill.as_ref().map_or(decode.len(), Vec::len),

@@ -152,19 +152,12 @@ fn qwen4_thread_tiers_for_mask(
             }
         }
     }
-    // Leave four cores for the OS and FastRPC on homogeneous X Elite to reduce
-    // spin-barrier contention. Yoga (6455b5f6), 8 vs 12 threads in tok/s:
-    // warm 4K HMX prefill 464.62 vs 338.35, MTP-5 prose 25.67 vs 17.33,
-    // MTP-5 code 39.17 vs 29.34.
-    if total_cpus == 12 {
-        return (8, 8, 8);
-    }
-    // Leave two cores for the OS and FastRPC on homogeneous X Plus.
-    // On snapdragon-x-plus (6455b5f6, 198/256 resident), (6, 6, 6) vs (6, 8, 8)
-    // raised 4K HMX prefill from 139.62 to 202.58 tok/s and cut wall time
-    // across five workloads from 90.28 to 74.53 s.
-    if total_cpus == 8 {
-        return (6, 6, 6);
+    // Reserve the service CPU and widen only for full prefill panels.
+    match total_cpus {
+        8 => return (6, 6, 7),
+        10 => return (8, 8, 9),
+        12 => return (8, 8, 11),
+        _ => {}
     }
     let batch = total_cpus.clamp(1, 64);
     let dec = if batch > 8 {
@@ -1354,6 +1347,7 @@ fn main() {
         }
         .into();
     }
+    let mut model_arch = None;
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
     let mut tight_mini = None;
@@ -1379,6 +1373,7 @@ fn main() {
                             {
                                 mini_npu = model::npu_prefill::native_multi_pd_eligible(&desc);
                             }
+                            model_arch = Some(desc.arch_kind());
                             tight_mini = model::weights::TightMiniCpm5::detect(&desc, &gguf);
                             transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
@@ -1948,9 +1943,11 @@ fn main() {
                     }
                     (cpus, pcpus)
                 }
-                (None, None, None) => {
-                    server::tune::automatic(std::path::Path::new(&model), &mut tuned_width)
-                }
+                (None, None, None) => server::tune::automatic_for(
+                    std::path::Path::new(&model),
+                    &mut tuned_width,
+                    model_arch,
+                ),
             };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
@@ -3378,9 +3375,9 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // Homogeneous X Plus and X Elite use the same worker count across stages.
-        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 6));
-        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 8));
+        // Homogeneous X Plus and X Elite widen only for prefill.
+        assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 7));
+        assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 11));
         let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
             super::qwen4_thread_settings(defaults, None, decode, batch, |key| {
@@ -3392,13 +3389,13 @@ mod default_pool_tests {
             ("OXE_THREADS", 9),
             ("OXE_QWEN4_THREADS", 10),
         ];
-        assert_eq!(settings(None, None, &[]), (8, 8));
+        assert_eq!(settings(None, None, &[]), (8, 11));
         assert_eq!(
             settings(None, super::qwen4_thread_count("12"), &[]),
             (8, 12)
         );
-        assert_eq!(settings(Some(6), None, &[]), (6, 8));
-        assert_eq!(settings(None, None, &pins[..1]), (5, 8));
+        assert_eq!(settings(Some(6), None, &[]), (6, 11));
+        assert_eq!(settings(None, None, &pins[..1]), (5, 11));
         assert_eq!(settings(None, None, &pins[..2]), (9, 9));
         assert_eq!(settings(None, None, &pins), (10, 10));
         assert_eq!(settings(Some(3), Some(7), &pins), (3, 7));

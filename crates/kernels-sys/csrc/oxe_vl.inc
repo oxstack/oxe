@@ -162,7 +162,7 @@ extern "C" bool oxe_w14_slice(int type, int k, float *out, const void *w, const 
 }
 OXE_VL_INLINE bool oxe_w14_dense(int k, int nc) {
     return (k == 2048 || k == 2560 || k == 3072 || k == 4096) &&
-           (nc == 256 || nc == 512 || nc == 2048 || nc == 4096 || nc == 6144);
+           (nc == 256 || nc == 512 || nc == 2048 || nc == 4096 || nc == 6144 || nc == 1024 || nc == 8192 || nc == 10240 || nc == 10752);
 }
 #endif
 

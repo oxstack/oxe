@@ -3,12 +3,12 @@ mod apple_cpu;
 #[path = "../arm-cpu/build.rs"]
 mod arm_flags;
 // Builds the vendored Flash kernel subset (vendor/ggml-flash, see its PROVENANCE.md) with the same
-// ggml-cpu flags as crates/kernels-sys: -O3 -DNDEBUG -std=gnu11 -march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme.
+// ggml-cpu flags as crates/kernels-sys: -O3 -DNDEBUG -std=gnu11 -march=armv8.6-a+dotprod+i8mm+fp16+fp16fml+bf16+nosve+nosme.
 // GCC FMA contraction (-ffp-contract=fast, the GNU default) is part of the numerics.
 use std::path::PathBuf;
 use std::process::Command;
 
-const CPU_ARCH: &str = "-march=armv8.6-a+dotprod+i8mm+fp16+bf16+nosve+nosme";
+const CPU_ARCH: &str = "-march=armv8.6-a+dotprod+i8mm+fp16+fp16fml+bf16+nosve+nosme";
 
 fn main() {
     // Everything below is aarch64-only: the Flash C subset and the prefill tiles are compiled with

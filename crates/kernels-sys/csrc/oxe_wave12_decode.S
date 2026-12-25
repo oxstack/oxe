@@ -26,9 +26,9 @@ OXE_FUNC_END(\name)
     sdot v\b\().4s,v\r\().16b,v22.16b
 .endm
 .macro stripe off
-    ldp q17,q18,[x8,#\off]
+    ldnp q17,q18,[x8,#\off]
     ld1r {v21.2d},[x6],#8
-    ldp q19,q20,[x8,#(\off+32)]
+    ldnp q19,q20,[x8,#(\off+32)]
     ld1r {v22.2d},[x7],#8
     nibble 17,1,5
     nibble 18,2,6
@@ -201,7 +201,8 @@ finish12 oxe_w12_q4
     mla v25.4s,v2.4s,v3.4s
     mla v24.4s,v4.4s,v5.4s
     mla v25.4s,v6.4s,v7.4s
-    prfm pldl1keep,[x6,#1680]
+    prfm pldl1strm,[x6,#1680]
+    prfm pldl1strm,[x6,#1936]
     add x6,x6,#128
     add x7,x7,#128
 .endm

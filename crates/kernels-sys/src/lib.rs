@@ -172,6 +172,7 @@ pub mod ffi {
             experts: u32, expert: u32, row0: u32, k0: u32) -> i32;
 
         pub fn oxe_sizeof_block_q8_K() -> usize;
+        pub fn oxe_mixed_lanes(kind:u32,bytes:usize,k:usize,out:*const *mut f32,w:*const u8,a:*const *const u8,lanes:usize,rows:usize);
         pub fn oxe_mixed(kind:u32,bytes:usize,k:usize,out:*mut f32,stride:usize,w:*const u8,a:*const u8,lanes:usize,rows:usize);
         pub fn oxe_sizeof_block_q3_K() -> usize;
         pub fn oxe_sizeof_block_q4_K() -> usize;
@@ -1788,10 +1789,17 @@ pub unsafe fn gemv_lanes_raw(
         QType::Q6K => 6,
         QType::Q8_0 => 80,
         row_formats!() => {
-            for (&out, &a) in outs.iter().zip(acts) {
-                // SAFETY: each pair spans one validated input and output row.
-                ffi::oxe_mixed(ty.mixed_id(), ty.block_bytes(), k, out, 0, w, a, 1, nc);
-            }
+            // SAFETY: the validated pointer arrays cover nl complete rows, nl <= 128.
+            ffi::oxe_mixed_lanes(
+                ty.mixed_id(),
+                ty.block_bytes(),
+                k,
+                outs.as_ptr(),
+                w,
+                acts.as_ptr(),
+                nl,
+                nc,
+            );
             return true;
         }
     };

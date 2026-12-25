@@ -565,6 +565,10 @@ impl RegisteredReader {
         let thread = std::thread::Builder::new()
             .name("nano-issuer".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Ok(Some(mask)) = crate::affinity::Mask::io() {
+                    let _ = mask.pin();
+                }
                 #[cfg(test)]
                 FAIL_BUFFERS.set(fail_buffers);
                 let Some(mut issuer) = Issuer::new(budget) else {

@@ -663,7 +663,14 @@ impl QuestIndex {
             return kept;
         }
         let n_blocks = self.n_blocks;
-        let mut q_norms = [0.0f32; 8];
+        let mut local = [0.0f32; 8];
+        let mut wide;
+        let q_norms = if n_blocks <= local.len() {
+            &mut local[..n_blocks]
+        } else {
+            wide = vec![0.0; n_blocks];
+            &mut wide[..]
+        };
         Self::query_block_norms(q_rot, n_blocks, &mut q_norms[..n_blocks]);
         let mut order: Vec<(f32, usize)> = (0..n_pages)
             .map(|p| (self.upper_bound(p, q_rot, &q_norms[..n_blocks]) * scale, p))
@@ -699,10 +706,20 @@ impl QuestIndex {
         top_k: usize,
         mut score_page: impl FnMut(usize, &mut [f32]),
     ) -> Vec<(f32, usize)> {
+        if top_k == 0 {
+            return Vec::new();
+        }
         let n_pages = n_keys.div_ceil(PAGE_TOKENS);
         assert!(self.n_pages >= n_pages);
         let n_blocks = self.n_blocks;
-        let mut q_norms = [0.0f32; 8];
+        let mut local = [0.0f32; 8];
+        let mut wide;
+        let q_norms = if n_blocks <= local.len() {
+            &mut local[..n_blocks]
+        } else {
+            wide = vec![0.0; n_blocks];
+            &mut wide[..]
+        };
         Self::query_block_norms(q_rot, n_blocks, &mut q_norms[..n_blocks]);
         let mut order: Vec<(f32, usize)> = (0..n_pages)
             .map(|p| (self.upper_bound(p, q_rot, &q_norms[..n_blocks]), p))
@@ -1161,6 +1178,25 @@ mod tests {
         assert!(
             cluster_cos >= 0.995,
             "expected cluster softmax(QK^T)V cos >= 0.995, got {cluster_cos}"
+        );
+    }
+
+    #[test]
+    fn quest_wide_head() {
+        let blocks = 9;
+        let stride = blocks * BLOCK_BYTES;
+        let keys = QUEST_MIN_CTX;
+        let index = QuestIndex::from_tq4_rows(&vec![0; stride * keys], stride, keys, blocks);
+        let q = vec![0.; blocks * BLOCK_DIM];
+        assert_eq!(
+            index.exact_topk_pages(&q, keys, 3, |_, s| s.fill(0.)).len(),
+            keys // All scores tie, so no page can be pruned.
+        );
+        assert_eq!(
+            index
+                .prune_softmax_pages(&q, keys, 1., 1., |_, s| s.fill(0.))
+                .len(),
+            keys.div_ceil(PAGE_TOKENS)
         );
     }
 

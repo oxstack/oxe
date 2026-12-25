@@ -22,7 +22,9 @@ struct OxeTeam {
   Lane lanes[MAX_TEAM];
   __attribute__((aligned(128))) unsigned epoch;
   __attribute__((aligned(128))) unsigned release;
-  __attribute__((aligned(128))) unsigned count, quit, steps, len, token;
+  __attribute__((aligned(128))) unsigned count;
+  __attribute__((aligned(128))) unsigned quit;
+  __attribute__((aligned(128))) unsigned steps, len, token;
   int status;
   OxeBurstRing *ring;
   const OxeCommand *plan;
@@ -101,7 +103,10 @@ static void layer(Lane *l) {
   if (t->count > 1)
     barrier(l);
   // Each lane owns complete rotary pairs through the residual store.
-  for (size_t i = 2 * l->id; i < m * n; i += 2 * t->count) {
+  const size_t pairs = m * n / 2;
+  const size_t lo = 2 * (pairs * l->id / t->count);
+  const size_t hi = 2 * (pairs * (l->id + 1) / t->count);
+  for (size_t i = lo; i < hi; i += 2) {
     float a = 0, b = 0;
     const float *row = norm + (i / n) * k, *weight = w + (i % n) * k;
     for (size_t j = 0; j < k; j++) {
@@ -144,7 +149,7 @@ static void run(Lane *l) {
           t->gemv(d + lo, (char *)y + (size_t)lo * (k / 32) * 34, x, hi - lo);
       } break;
       case OP_GEMV_F32:
-        for (unsigned i = id; i < n; i += m) {
+        for (size_t i = (size_t)n * id / m; i < (size_t)n * (id+1) / m; ++i) {
           float v = 0;
           for (unsigned h = 0; h < k; h++)
             v += x[h] * y[(size_t)i * k + h];

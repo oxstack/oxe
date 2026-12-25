@@ -53,6 +53,45 @@ fn barrier_single_thread_counts() {
     assert_eq!(b.episodes(), 5);
 }
 
+#[test]
+fn barrier_for_cpus_groups_strided_l2_clusters() {
+    let root = std::env::temp_dir().join(format!("oxe-sched-barrier-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for id in 0..12 {
+        let dir = root.join(format!("cpu{id}/cache/index2"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = (id / 4) * 4;
+        std::fs::write(
+            dir.join("shared_cpu_list"),
+            format!("{first}-{}", first + 3),
+        )
+        .unwrap();
+    }
+    // Cluster-strided 11-core quiet order on a 3x4 SoC: [4,8,1,5,9,2,6,10,3,7,11]
+    let cpus = [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11];
+    let b = Barrier::new_for_cpus_from(&root, &cpus);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(b.cluster_quorum, 3);
+    // Cluster 0 (CPUs 4,5,6,7) -> tids 0,3,6,9 (size 4)
+    // Cluster 1 (CPUs 8,9,10,11) -> tids 1,4,7,10 (size 4)
+    // Cluster 2 (CPUs 1,2,3) -> tids 2,5,8 (size 3)
+    for (tid, &cpu) in cpus.iter().enumerate() {
+        let (idx, sz) = b.cluster_map[tid];
+        let expected_idx = match cpu / 4 {
+            1 => 0,
+            2 => 1,
+            0 => 2,
+            _ => unreachable!(),
+        };
+        let expected_sz = if expected_idx == 2 { 3 } else { 4 };
+        assert_eq!(
+            (idx, sz),
+            (expected_idx, expected_sz),
+            "tid={tid} cpu={cpu}"
+        );
+    }
+}
+
 /// The pool runs every job on every worker exactly once, barriers inside jobs order
 /// writes, and the join barrier is counted once per run.
 #[test]
@@ -600,4 +639,30 @@ fn cluster_quorums_follow_active_prefix() {
     assert_eq!(errors.load(Relaxed), 0);
     // Ten team joins and two full-team jobs with 64 phases each.
     assert_eq!(pool.barrier_episodes(), 138);
+}
+
+#[test]
+fn cached_active_barriers_resume_after_odd_rounds() {
+    let pool = Pool::new(&test_cpus(8), Duration::ZERO).unwrap();
+    let slots: [AtomicUsize; 8] = Default::default();
+    for (job, width) in [6, 7, 6, 7, 6, 7].into_iter().enumerate() {
+        pool.run_active(width, |ctx| {
+            slots[ctx.tid].store(job + 1, Relaxed);
+            ctx.barrier();
+            for slot in &slots[..width] {
+                assert_eq!(slot.load(Relaxed), job + 1);
+            }
+        });
+    }
+}
+
+#[test]
+fn rpc_uses_spare_within_affinity() {
+    assert_eq!(
+        crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5]),
+        Some(6)
+    );
+    assert_eq!(crate::rpc_cpu(&[4, 5, 6, 7], &[4, 5, 6]), Some(7));
+    assert_eq!(crate::rpc_cpu(&[4, 5], &[4, 5]), Some(4));
+    assert_eq!(crate::rpc_cpu(&[], &[]), None);
 }
