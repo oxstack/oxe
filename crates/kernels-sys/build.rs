@@ -45,6 +45,16 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=Foundation");
     }
     let darwin = apple_cpu::darwin();
+    // Linux native kernels keep their ISA floor even when Rust targets Apple Silicon.
+    // Preserve the Apple load policy for those builds despite the native I8MM macro.
+    let apple_linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_ENCODED_RUSTFLAGS")
+            .unwrap_or_default()
+            .split('\x1f')
+            .rev()
+            .find_map(|flag| flag.trim_start_matches("-C").strip_prefix("target-cpu="))
+            .is_some_and(|cpu| cpu.starts_with("apple-"));
+
     let arch = if darwin { apple_cpu::M1 } else { CPU_ARCH };
     let base = |b: &mut cc::Build| {
         b.opt_level(3)
@@ -177,6 +187,9 @@ fn main() {
         // reference split. Match the GCC NEON fold in both builds. Explicit
         // vfmaq operations still fuse. Keep ops and score flags separate.
         cpp.flag("-ffp-contract=off");
+        if apple_linux {
+            cpp.define("KERNELS_SYS_APPLE_LINUX", None);
+        }
         arm_flags::configure(&mut cpp, CPU_ARCH, true);
         cpp.compile("oxe_ggml_cpp");
     }
@@ -232,6 +245,9 @@ fn main() {
     if use_asm {
         println!("cargo:rustc-cfg=draft_asm");
         let mut asm = cc::Build::new();
+        if apple_linux {
+            asm.define("KERNELS_SYS_APPLE_LINUX", None);
+        }
         arm_flags::configure(&mut asm, CPU_ARCH, false);
         asm.clone()
             .file(csrc.join("prefill_glue.S"))

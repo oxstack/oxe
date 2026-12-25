@@ -39,12 +39,12 @@ OXE_FUNC_END(\name)
 // The x8 packing places 8 bytes per row in each stripe. Compare
 // two-row D pairs (join before SDOT) with four-row Q pairs.
 // Linux production kernels keep expert panels temporal for reuse across tokens.
-#if defined(WAVE13_TEST) || !defined(__linux__)
-#define OXE_W13_PAIR ldnp
-#define OXE_W13_PREFETCH pldl1strm
-#else
+#if !defined(WAVE13_TEST) && defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX)
 #define OXE_W13_PAIR ldp
 #define OXE_W13_PREFETCH pldl1keep
+#else
+#define OXE_W13_PAIR ldnp
+#define OXE_W13_PREFETCH pldl1strm
 #endif
 .macro cold a,b,base,off,tmp=23
 .if rows == 2

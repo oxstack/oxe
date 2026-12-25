@@ -7003,15 +7003,21 @@ impl Qwen4Experts {
         };
         let (start, end) = sh.b_wave_bounds[group];
         let nd_total = sh.b_experts.len();
-        let multiwave = hot_prefix.is_none() && moe_multiwave_enabled();
-        let banks = if multiwave { 2 } else { 1 };
-        let stride = exp_bytes.div_ceil(128) * 128;
-        let sess = staging.w.session as usize;
-        let caches = sh.moe_w_caches.get_mut().unwrap();
-        if caches.len() <= sess {
-            caches.resize_with(sess + 1, MoeWBankCache::default);
-        }
-        caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
+        let verify_hot_only = hot_prefix.is_some();
+        let multiwave = !verify_hot_only && moe_multiwave_enabled();
+        let cache = if verify_hot_only {
+            None
+        } else {
+            let banks = if multiwave { 2 } else { 1 };
+            let stride = exp_bytes.div_ceil(128) * 128;
+            let sess = staging.w.session as usize;
+            let caches = sh.moe_w_caches.get_mut().unwrap();
+            if caches.len() <= sess {
+                caches.resize_with(sess + 1, MoeWBankCache::default);
+            }
+            caches[sess].prepare_with_kind(staging, stride, banks, is_w4a8);
+            Some(&caches[sess])
+        };
         let gather_rows = hot_prefix.is_none()
             && can_use_moe_gather_rows(
                 npu.supports_moe_ffn_gather_rows(),
@@ -7067,14 +7073,14 @@ impl Qwen4Experts {
             // the target share. Use the overlapped policy for both.
             true,
             multiwave,
-            hot_prefix.is_none().then_some(&caches[sess]),
+            cache,
             l,
             &sh.b_experts[start..end],
             is_w4a8,
             w4a8_hot,
             w4a8_host_bank,
             exact_limit,
-            hot_prefix.is_none(),
+            verify_hot_only,
         );
 
         let assigned = sh.moe_waves.iter().map(|w| w.locals.len()).sum();
@@ -7504,8 +7510,10 @@ impl Qwen4Experts {
                     for wave in group {
                         wave.failed.store(true, Release);
                     }
-                    if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
-                        cache.invalidate();
+                    if c.kind != FG_EXP_VERIFY_LAUNCH {
+                        if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
+                            cache.invalidate();
+                        }
                     }
                 }
             }
@@ -7543,8 +7551,10 @@ impl Qwen4Experts {
                     eprintln!("qwen4-npu: MoE wave {idx} wait fallback: {e}");
                     w.failed.store(true, Release);
                     let sess = st.w.session as usize;
-                    if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
-                        cache.invalidate();
+                    if c.kind != FG_EXP_VERIFY_WAIT {
+                        if let Some(cache) = sh.moe_w_caches.lock().unwrap().get_mut(sess) {
+                            cache.invalidate();
+                        }
                     }
                 }
             }
@@ -7581,13 +7591,15 @@ impl Qwen4Experts {
             if ith == 0 {
                 // Unpack errors can originate on any worker. Invalidate once
                 // after the barrier, before the next wave consults the tags.
-                if let Some(cache) = sh
-                    .moe_w_caches
-                    .lock()
-                    .unwrap()
-                    .get_mut(st.w.session as usize)
-                {
-                    cache.invalidate();
+                if c.kind != FG_EXP_VERIFY_WAIT {
+                    if let Some(cache) = sh
+                        .moe_w_caches
+                        .lock()
+                        .unwrap()
+                        .get_mut(st.w.session as usize)
+                    {
+                        cache.invalidate();
+                    }
                 }
                 // Finish the graph collectively. The engine rejects its KV
                 // and logits after all outstanding device work has drained.
@@ -9606,8 +9618,9 @@ impl Qwen4Experts {
                         // Narrow waves use tiled activations, so there is no
                         // row-major gather buffer to fill before submission.
                         let count = (*self.sh.get()).moe_waves.len();
-                        for wave in 0..count {
-                            self.launch_moe_wave(c, &g, 0, wave);
+                        debug_assert!(count <= 1);
+                        if count == 1 {
+                            self.launch_moe_wave(c, &g, 0, 0);
                         }
                     }
                     if is_launch_only {
@@ -9682,7 +9695,12 @@ impl Qwen4Experts {
                 // Non-inverted WAIT or sync BATCH: pipeline waves 2..count across the two banks;
                 // the final two RPCs overlap the CPU expert tail when n_waves == 1.
                 #[cfg(feature = "npu-prefill")]
-                if !is_tail_only && !is_hmx_collect {
+                if is_verify_wait {
+                    let count = (*self.sh.get()).moe_waves.len();
+                    if let Some(idx) = verify_moe_collect_index(count, n_waves, false) {
+                        self.collect_moe_wave(c, &g, 0, idx, ts);
+                    }
+                } else if !is_tail_only && !is_hmx_collect {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in 2..count {
                         self.collect_moe_wave(c, &g, 0, idx - 2, ts);
@@ -10080,7 +10098,12 @@ impl Qwen4Experts {
                 }
 
                 #[cfg(feature = "npu-prefill")]
-                if !is_tail_only && n_waves == 1 {
+                if is_verify_wait {
+                    let count = (*self.sh.get()).moe_waves.len();
+                    if let Some(idx) = verify_moe_collect_index(count, n_waves, true) {
+                        self.collect_moe_wave(c, &g, 0, idx, ts);
+                    }
+                } else if !is_tail_only && n_waves == 1 {
                     let count = (*self.sh.get()).moe_waves.len();
                     for idx in count.saturating_sub(2)..count {
                         self.collect_moe_wave(c, &g, 0, idx, ts);
@@ -10558,7 +10581,7 @@ fn plan_moe_waves_impl(
         w4a8_hot,
         w4a8_host_bank,
         None,
-        true,
+        false,
     )
 }
 
@@ -10584,8 +10607,9 @@ fn plan_moe_waves_with_limit(
     mut w4a8_hot: Option<&mut W4a8LayerHotCache>,
     mut w4a8_host_bank: Option<&mut W4a8HostBank>,
     exact_limit: Option<usize>,
-    split_legacy: bool,
+    verify_hot_only: bool,
 ) -> Vec<MoeWave> {
+    let multiwave = multiwave && !verify_hot_only;
     if is_w4a8 {
         if let Some(bank) = w4a8_host_bank.as_deref_mut() {
             bank.begin_pass();
@@ -10630,6 +10654,21 @@ fn plan_moe_waves_with_limit(
             overlap,
             multiwave,
         ),
+    };
+    let hmx_limit = if verify_hot_only {
+        let mut tiles = 0;
+        let mut descs = 0;
+        pairs[..hmx_limit]
+            .iter()
+            .take_while(|expert_pairs| {
+                let rows = expert_pairs.len().div_ceil(32);
+                tiles += rows;
+                descs += rows.div_ceil(16);
+                tiles <= xy_half / tile_bytes && d_fits(descs, tiles)
+            })
+            .count()
+    } else {
+        hmx_limit
     };
     if hmx_limit == 0 {
         return waves;
@@ -10892,10 +10931,16 @@ fn plan_moe_waves_with_limit(
             if (w.tiles.len() + rows) * tile_bytes > xy_half
                 || !d_fits(w.descs.len() + nd, w.tiles.len() + rows)
             {
-                if w.locals.is_empty() {
+                if verify_hot_only || w.locals.is_empty() {
                     break;
                 }
                 continue;
+            }
+            // Verify can only use the hot slab. Cold staging would overwrite prefill
+            // weights while their cache tags still refer to them. Keep a contiguous
+            // prefix because the CPU marks the first `assigned` experts as claimed.
+            if verify_hot_only && !zc {
+                break;
             }
             if !zc && used_bank_slots >= slots_per_bank {
                 continue;
@@ -11027,7 +11072,7 @@ fn plan_moe_waves_with_limit(
         if !multiwave {
             // Legacy single-bank mode: split into pipelined Batch A + Batch B without bank reuse.
             let n = w.locals.len();
-            if split_legacy && n >= 12 {
+            if !verify_hot_only && n >= 12 {
                 let ea = (n / 4).clamp(4, 14);
                 let da = w
                     .descs
@@ -11113,6 +11158,104 @@ fn plan_moe_waves_with_limit(
         waves.push(w);
     }
     waves
+}
+
+#[cfg(feature = "npu-prefill")]
+fn verify_moe_collect_index(count: usize, io_groups: usize, after_cpu: bool) -> Option<usize> {
+    debug_assert!(count <= 1);
+    // Keep the CPU tail overlapped for a single group. With multiple groups,
+    // collect before the CPU releases the first group's expert entries.
+    (count == 1 && after_cpu == (io_groups == 1)).then_some(0)
+}
+
+#[cfg(all(test, feature = "npu-prefill"))]
+#[test]
+fn routed_verify_caps_hot_prefix_to_one_staging_wave() {
+    let buf = |slot, len| oxn::Buf {
+        session: 0,
+        slot,
+        ptr: std::ptr::null_mut(),
+        len,
+    };
+    let tile_bytes = N_EMBD * 32 * 2;
+    let nt = MAX_DECODE_TOKENS;
+    let hot_prefix = nt * TOP_K;
+    let pairs: Vec<_> = (0..hot_prefix)
+        .map(|i| vec![((i / TOP_K) as u32, (i % TOP_K) as u32)])
+        .collect();
+    let experts: Vec<_> = (0..hot_prefix as u32).collect();
+    let weight_bytes = 128;
+    let mut hot = W4a8LayerHotCache::empty();
+    let mut ready = Vec::new();
+    let state = AtomicU8::new(READY);
+    for i in 0..hot_prefix {
+        hot.slots.push(HotSlot {
+            slab_slot: 4,
+            slab_off: (i * weight_bytes) as u32,
+            ptr: std::ptr::null_mut(),
+        });
+        hot.slot_to_exp.push(-1);
+        hot.last_used.push(0);
+        hot.commit_packed(i, i);
+        ready.push(Entry {
+            ptr: std::ptr::null_mut(),
+            state: &state,
+            npu_slot: NO_NPU_SLOT,
+            npu_off: 0,
+        });
+    }
+    for tiles in [48, 102] {
+        let st = crate::npu_prefill::MoeStaging::separate(
+            buf(0, tiles * tile_bytes),
+            buf(1, weight_bytes),
+            buf(2, tiles * tile_bytes),
+            buf(3, 8192),
+        );
+        let waves = plan_moe_waves_with_limit(
+            &pairs,
+            &ready,
+            st,
+            true,
+            false,
+            weight_bytes,
+            oxn::MOE_KIND_W4A8,
+            oxn::MOE_KIND_W4A8,
+            8,
+            true,
+            true,
+            None,
+            0,
+            &experts,
+            true,
+            Some(&mut hot),
+            None,
+            Some(hot_prefix),
+            true,
+        );
+        let [wave] = waves.as_slice() else {
+            panic!("expected one verify wave for {tiles} staging tiles");
+        };
+        assert_eq!(wave.locals, (0..tiles).collect::<Vec<_>>());
+        assert_eq!(wave.args.d_off, st.d_off);
+        assert_eq!(wave.args.experts as usize, tiles);
+        assert_eq!(wave.tiles, (0..tiles).map(|i| (i, 0)).collect::<Vec<_>>());
+        assert_eq!(
+            wave.x_offs,
+            (0..tiles).map(|i| i * tile_bytes).collect::<Vec<_>>()
+        );
+        assert_eq!(wave.y_offs, wave.x_offs);
+        assert!(wave.w4a8_copies.is_empty() && wave.w4a8_packs.is_empty());
+        for io_groups in [1, 3] {
+            assert_eq!(
+                verify_moe_collect_index(waves.len(), io_groups, false),
+                (io_groups > 1).then_some(0),
+            );
+            assert_eq!(
+                verify_moe_collect_index(waves.len(), io_groups, true),
+                (io_groups == 1).then_some(0),
+            );
+        }
+    }
 }
 
 fn mid_verify_drop_enabled_env() -> bool {

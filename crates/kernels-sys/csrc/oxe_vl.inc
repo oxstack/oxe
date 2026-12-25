@@ -57,7 +57,7 @@ template <int BYTES, int STEP>
 OXE_VL_INLINE void oxe_vl_prfm_weight_block(const void * p) {
     const uint8_t * b = (const uint8_t *) p;
     for (int off = 0; off < BYTES; off += STEP) {
-#ifdef __linux__
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX)
         __builtin_prefetch(b + off, 0, 3);
 #else
         __builtin_prefetch(b + off, 0, 0);

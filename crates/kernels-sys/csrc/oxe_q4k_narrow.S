@@ -1,4 +1,4 @@
-#if defined(__linux__) && !defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX) && !defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
 #define OXE_DECODE_PAIR ldp
 #define OXE_DECODE_PREFETCH pldl1keep
 #else
