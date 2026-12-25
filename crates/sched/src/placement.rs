@@ -558,9 +558,9 @@ fn quiet_team(
     avoid: Option<&str>,
     allow: Option<&str>,
 ) -> Option<Vec<usize>> {
-    if !matches!(cpus.len(), 8 | 12)
+    if !matches!(cpus.len(), 8 | 10 | 12)
         || !cpus.contains(&0)
-        || width.is_some_and(|n| n >= cpus.len())
+        || width.is_some_and(|n| n > cpus.len())
         || matches!(avoid, Some("off" | "0"))
         || allow == Some("1")
     {
@@ -621,11 +621,20 @@ pub fn quiet_decode_pool(
         return None;
     }
     let cluster = |id| data.iter().find(|c| c.id == id && c.online)?.l2_cluster;
-    let mut groups = BTreeMap::new();
+    let mut groups = BTreeMap::<_, usize>::new();
     for &id in allowed {
         *groups.entry(cluster(id)?).or_insert(0) += 1;
     }
-    if groups.len() < 2 || groups.values().any(|&n| n != 4) {
+    // Ten-core parts can expose two equal clusters or a 4+3+3 split.
+    let balanced = if allowed.len() == 10 {
+        matches!(groups.len(), 2 | 3)
+            && groups
+                .values()
+                .all(|&n| (n * groups.len()).abs_diff(10) < groups.len())
+    } else {
+        groups.len() >= 2 && groups.values().all(|&n| n == 4)
+    };
+    if !balanced {
         return None;
     }
     let mut cpus = stride_by_cluster(allowed, cluster);
@@ -811,7 +820,7 @@ mod tests {
     }
     #[test]
     fn quiet_cluster_teams() {
-        for (n, width) in [(8, 6), (8, 7), (12, 8), (12, 9), (12, 11)] {
+        for (n, width) in [(8, 6), (8, 7), (10, 9), (12, 8), (12, 9), (12, 11)] {
             let order: Vec<_> = (0..4).flat_map(|i| (i..n).step_by(4)).collect();
             let data: Vec<_> = (0..n)
                 .map(|id| CpuData {
@@ -826,7 +835,10 @@ mod tests {
             assert_eq!(profile, order[1..]);
             let team = quiet_team(placed.cpus, Some(width), None, None).unwrap();
             assert_eq!(team, order[1..=width]);
-            assert!(quiet_team(order.clone(), Some(n), None, None).is_none());
+            assert_eq!(
+                quiet_team(order.clone(), Some(n), None, None).unwrap(),
+                order[1..]
+            );
             let width = Some(width);
             assert!(quiet_team(order.clone(), width, Some("0"), None).is_none());
             assert!(quiet_team(order.clone(), width, Some("off"), None).is_none());
@@ -857,6 +869,12 @@ mod tests {
             quiet_decode_pool(&data, &all, "").unwrap(),
             [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11]
         );
+        assert!(quiet_decode_pool(&data, &all[..10], "").is_none());
+        let mut balanced = data.clone();
+        for cpu in &mut balanced {
+            cpu.l2_cluster = Some(cpu.id / 5);
+        }
+        assert!(quiet_decode_pool(&balanced, &all[..10], "").is_some());
         let irq = "CPU0 CPU1 CPU2 CPU3 CPU4 CPU5 CPU6 CPU7\n 7: 0 5 2 7 8 4 4 9";
         assert_eq!(
             quiet_decode_pool(&data, &all[..8], irq).unwrap(),

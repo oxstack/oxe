@@ -1694,10 +1694,10 @@ impl Drop for PinCpuGuard {
     }
 }
 
-/// One or two rows use the decode team. MTP-3 and wider bursts use the batch team.
+/// On Snapdragon, reserve the wide team for full 64-token prefill panels.
 #[inline]
 pub fn active_threads(n_tokens: usize, dec_threads: usize, verify_threads: usize) -> usize {
-    if n_tokens >= 3 {
+    if n_tokens >= if sched::is_snapdragon() { 64 } else { 3 } {
         verify_threads
     } else {
         dec_threads

@@ -184,6 +184,9 @@ pub fn normalize(rows: &mut crate::Batch, f: impl Fn(&mut [f32]) + Sync) {
             split(pool, rows, &mut [] as &mut [()], (1, 0), |_, row, _| {
                 f(&mut row[0])
             });
+        } else if !ACTIVE.get() && rows.len() > 1 {
+            use rayon::prelude::*;
+            rows.par_iter_mut().for_each(|r| f(r));
         } else {
             for row in rows {
                 f(row)

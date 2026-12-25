@@ -102,10 +102,12 @@ pub fn reload(addr: std::net::SocketAddr) -> Result<()> {
     }
     let http = agent(15);
     for _ in 0..10 {
-        match http
-            .post(format!("http://{addr}/_control/v1/reload"))
-            .send_empty()
-        {
+        let url = format!("http://{addr}/_control/v1/reload");
+        let mut request = http.post(&url);
+        if let Some(auth) = local_auth(&url)? {
+            request = request.header("Authorization", auth);
+        }
+        match request.send_empty() {
             Ok(r) if r.status() == 409 => std::thread::sleep(Duration::from_millis(300)),
             Ok(mut r) => {
                 oxe_control::check_response(&mut r)?;
@@ -149,6 +151,35 @@ fn get_json(http: &ureq::Agent, url: &str) -> Result<Json> {
     get_json_until(http, url, None)
 }
 
+// Never forward local engine credentials to a remote endpoint.
+pub(crate) fn local_auth(url: &str) -> Result<Option<String>> {
+    let uri = url.parse::<ureq::http::Uri>()?;
+    if !uri.host().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }) {
+        return Ok(None);
+    }
+    let Some(path) = std::env::var_os("OXE_API_KEY_FILE").filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let mut keys = String::new();
+    std::fs::File::open(path)?
+        .take(65537)
+        .read_to_string(&mut keys)?;
+    if keys.len() > 65536 {
+        return Err("Oversized key file".into());
+    }
+    let key = keys
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with('#'))
+        .ok_or("Empty key file")?;
+    Ok(Some(format!("Bearer {key}")))
+}
 fn get_json_until(http: &ureq::Agent, url: &str, deadline: Option<Instant>) -> Result<Json> {
     let timeout = deadline
         .map(|end| {
@@ -156,12 +187,11 @@ fn get_json_until(http: &ureq::Agent, url: &str, deadline: Option<Instant>) -> R
                 .ok_or("Discovery timed out")
         })
         .transpose()?;
-    let mut response = http
-        .get(url)
-        .config()
-        .timeout_global(timeout)
-        .build()
-        .call()?;
+    let mut req = http.get(url);
+    if let Some(auth) = local_auth(url)? {
+        req = req.header("Authorization", auth);
+    }
+    let mut response = req.config().timeout_global(timeout).build().call()?;
     oxe_control::check_response(&mut response)?;
     let data = response
         .body_mut()
@@ -368,6 +398,7 @@ fn image_stream(reader: impl Read, tx: &Sender<Event>) -> Result<Json> {
                 )?;
                 if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
                     || bytes.len() < 24
+                    || &bytes[12..16] != b"IHDR"
                     || bytes[16..24]
                         .as_chunks::<4>()
                         .0
@@ -440,14 +471,23 @@ pub fn submit_with_agent(
         http.post(format!("{}/v1/{path}", master.origin))
             .header("Authorization", format!("Bearer {}", master.key))
     } else {
-        http.post(format!("{}/v1/{path}", endpoint(base)?))
+        let req = http.post(format!("{}/v1/{path}", endpoint(base)?));
+        if let Some(auth) = local_auth(base)? {
+            req.header("Authorization", auth)
+        } else {
+            req
+        }
     };
+    let payload = payload.to_string();
+    if path.starts_with("images/") && payload.len() > 32 << 20 {
+        return Err("Image request exceeds 32 MiB".into());
+    }
     let mut response = request
         .config()
         .http_status_as_error(false)
         .build()
         .header("Content-Type", "application/json")
-        .send(payload.to_string())?;
+        .send(payload)?;
     oxe_control::check_response(&mut response)?;
     let sse = response
         .headers()
@@ -456,7 +496,20 @@ pub fn submit_with_agent(
     let body = response.body_mut();
     match path {
         "chat/completions" => stream(body.as_reader(), start, tx),
-        "audio/speech" => play(body.with_config().limit(64 << 20).read_to_vec()?, tx),
+        "audio/speech" => {
+            let wav = body.with_config().limit(64 << 20).read_to_vec()?;
+            // The player owns the last sender until it exits. Releasing the
+            // request here lets the transport close independently of playback.
+            let events = tx.clone();
+            std::thread::Builder::new()
+                .name("audio-playback".into())
+                .spawn(move || {
+                    if let Err(err) = play(wav, &events) {
+                        let _ = events.send_blocking(Event::Failed(err.to_string()));
+                    }
+                })?;
+            Ok(())
+        }
         _ => {
             let reply: Json = if sse {
                 image_stream(body.as_reader(), tx)?
@@ -509,19 +562,25 @@ pub fn submit_with_agent(
 // oxe speech returns mono PCM16 with a canonical WAV header. Sample a
 // short slice at the playback position only while the player is running.
 fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
-    if wav.len() < 44 || &wav[..4] != b"RIFF" || &wav[36..40] != b"data" {
+    if wav.len() < 44 || &wav[..4] != b"RIFF" || &wav[8..12] != b"WAVE" || &wav[36..40] != b"data" {
         return Err("Expected PCM WAV".into());
     }
     let rate = u32::from_le_bytes(wav[24..28].try_into()?) as usize;
+    if rate == 0 || wav[20..24] != [1, 0, 1, 0] || wav[34..36] != [16, 0] {
+        return Err("Expected mono PCM16".into());
+    }
+    let timeout = Duration::from_secs(((wav.len() - 44) / 2).div_ceil(rate) as u64 + 10);
     let mut file = tempfile::Builder::new().suffix(".wav").tempfile()?;
     file.write_all(&wav)?;
-    let mut player = Command::new(if cfg!(target_os = "macos") {
-        "afplay"
+    let players: &[&str] = if cfg!(target_os = "macos") {
+        &["afplay"]
     } else {
-        "aplay"
-    })
-    .arg(file.path())
-    .spawn()?;
+        &["pw-play", "paplay", "aplay"]
+    };
+    let mut player = players
+        .iter()
+        .find_map(|cmd| Command::new(cmd).arg(file.path()).spawn().ok())
+        .ok_or("No supported audio player available")?;
     let start = Instant::now();
     loop {
         if let Some(status) = player.try_wait()? {
@@ -541,7 +600,15 @@ fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
             .step_by(3)
             .map(|v| i16::from_le_bytes([v[0], v[1]]) as f32 / 32768.)
             .collect();
-        if tx.send_blocking(Event::Wave(wave)).is_err() {
+        if start.elapsed() > timeout {
+            let _ = player.kill();
+            let _ = player.wait();
+            return Err("Audio playback timed out".into());
+        }
+        if matches!(
+            tx.try_send(Event::Wave(wave)),
+            Err(async_channel::TrySendError::Closed(_))
+        ) {
             let _ = player.kill();
             let _ = player.wait();
             break;
@@ -1062,13 +1129,19 @@ pub fn cockpit(base: &str) -> Result<Cockpit> {
     let get = |path: &str| get_json_until(&http, &format!("{base}{path}"), Some(end));
     let status = get("/status")?;
     let slots = get("/slots").unwrap_or_default();
-    let metrics = http
-        .get(format!("{base}/metrics"))
-        .config()
-        .timeout_global(Some(Duration::from_secs(2)))
-        .build()
-        .call()
-        .ok()
+    let mut req = http.get(format!("{base}/metrics"));
+    if let Some(auth) = local_auth(&base)? {
+        req = req.header("Authorization", auth);
+    }
+    let metrics = end
+        .checked_duration_since(Instant::now())
+        .and_then(|remaining| {
+            req.config()
+                .timeout_global(Some(remaining))
+                .build()
+                .call()
+                .ok()
+        })
         .filter(|r| r.status().is_success())
         .and_then(|mut r| {
             r.body_mut()
@@ -1105,5 +1178,10 @@ fn preview_does_not_complete_a_job() {
         );
         assert!(image_stream(data.as_bytes(), &tx).is_err());
         assert!(matches!(rx.try_recv(),Ok(Event::Preview(frame)) if frame==png));
+        let mut bad = png.clone();
+        bad[12..16].copy_from_slice(b"IDAT");
+        let bad = data.replace(&STANDARD.encode(&png), &STANDARD.encode(&bad));
+        assert!(image_stream(bad.as_bytes(), &tx).is_err());
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -623,6 +623,7 @@ pub fn pack_budget(
         })
         .transpose()?;
     let mut writer = Writer::new(out)?;
+    writer.checkpoint(model, None)?;
     let mut tensors = Vec::new();
     for (name, t) in obj(&metadata)? {
         if name == "__metadata__" {
@@ -702,6 +703,48 @@ impl<'a> Writer<'a> {
             plan: Default::default(),
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
+    }
+    /// Stage runtime metadata before signing and atomically publishing the folder.
+    pub fn checkpoint(&mut self, source: &Path, arch: Option<&str>) -> Result<()> {
+        use std::io::{Read, Write};
+        let parent = source.parent().ok_or_else(invalid)?;
+        let mut architecture = arch.map(str::to_owned);
+        for (name, limit) in [
+            ("config.json", 4 << 20),
+            ("tokenizer.json", 64 << 20),
+            ("tokenizer_config.json", 1 << 20),
+            ("chat_template.jinja", 1 << 20),
+            ("tiktoken.model", 8 << 20),
+        ] {
+            let path = parent.join(name);
+            if !path.try_exists()? {
+                continue;
+            }
+            let mut options = fs::File::options();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            let file = options.open(path)?;
+            let metadata = file.metadata()?;
+            check(metadata.is_file() && metadata.len() <= limit)?;
+            let mut dest = fs::File::create_new(self.stage.join(name))?;
+            let size = std::io::copy(&mut file.take(limit + 1), &mut dest)?;
+            check(size <= limit)?;
+            dest.flush()?;
+            dest.sync_all()?;
+            if name == "config.json" {
+                let cfg = parse(&fs::read(self.stage.join(name))?)?;
+                if let Some(kind) = cfg["model_type"].as_str() {
+                    check(arch.is_none_or(|a| a == kind))?;
+                    architecture = Some(kind.to_owned());
+                }
+            }
+        }
+        self.root["meta"]["architecture"] = json!(architecture.as_deref().unwrap_or("unknown"));
+        Ok(())
     }
     pub fn finish(mut self) -> Result<()> {
         check(!self.plan.measuring)?;

@@ -663,3 +663,29 @@ fn partial_teams_reuse_odd_phase_sense() {
         assert_eq!(pool.shared.prefixes[active - 1].episodes(), 128);
     }
 }
+
+#[test]
+fn cached_active_barriers_resume_after_odd_rounds() {
+    let pool = Pool::new(&test_cpus(8), Duration::ZERO).unwrap();
+    let slots: [AtomicUsize; 8] = Default::default();
+    for (job, width) in [6, 7, 6, 7, 6, 7].into_iter().enumerate() {
+        pool.run_active(width, |ctx| {
+            slots[ctx.tid].store(job + 1, Relaxed);
+            ctx.barrier();
+            for slot in &slots[..width] {
+                assert_eq!(slot.load(Relaxed), job + 1);
+            }
+        });
+    }
+}
+
+#[test]
+fn rpc_uses_spare_within_affinity() {
+    assert_eq!(
+        crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5]),
+        Some(6)
+    );
+    assert_eq!(crate::rpc_cpu(&[4, 5, 6, 7], &[4, 5, 6]), Some(7));
+    assert_eq!(crate::rpc_cpu(&[4, 5], &[4, 5]), Some(4));
+    assert_eq!(crate::rpc_cpu(&[], &[]), None);
+}

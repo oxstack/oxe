@@ -14,7 +14,6 @@ const QTILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/qtile.spv"));
 const TILE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/tile.spv"));
 const COOP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coop.spv"));
 
-#[cfg(test)]
 const TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/conv_tiled.spv"));
 
 #[cfg(test)]
@@ -372,19 +371,21 @@ impl Convolver {
             bytes * (weights.len() + n),
             4 * rows * w * n,
         ];
-        let kernel = (CONV, (w * rows).div_ceil(32));
+        // A single channel block preserves the tap-major FMA order. Larger
+        // K changes the reduction order in the shared-memory shader.
+        #[cfg(not(test))]
+        let tiled = k == 32 && sched::is_snapdragon();
         #[cfg(test)]
-        let kernel = if self.tiled {
-            assert!(
-                self.half_inputs
-                    && w.is_multiple_of(8)
-                    && k.is_multiple_of(32)
-                    && n.is_multiple_of(32)
-            );
-
+        let tiled = self.tiled;
+        let kernel = if tiled
+            && self.half_inputs
+            && w.is_multiple_of(8)
+            && k.is_multiple_of(32)
+            && n.is_multiple_of(32)
+        {
             (TILED, w / 8 * rows.div_ceil(8))
         } else {
-            kernel
+            (CONV, (w * rows).div_ceil(32))
         };
         let mut slot = resident();
         let Some(q) = acquire(
@@ -432,6 +433,7 @@ impl Convolver {
             if q.dispatch().is_err() {
                 *slot = None;
                 self.unavailable = true;
+                sched::forbid_fallback("Vulkan convolution dispatch");
                 return false;
             }
             #[cfg(test)]
@@ -482,13 +484,11 @@ pub fn klein_qk(qcodes: &[u8], kcodes: &[u8], out: &mut [f32]) -> Option<std::ti
     let start = std::time::Instant::now();
     if q.dispatch().is_err() {
         *slot = None;
+        sched::forbid_fallback("Klein Vulkan QK dispatch");
         return None;
     }
     let elapsed = start.elapsed();
-    if elapsed >= std::time::Duration::from_millis(15) {
-        eprintln!("Klein QK stopped at {elapsed:?}");
-        return None;
-    }
+    // A completed dispatch remains usable after a scheduling delay.
     q.read(0, out);
     out.iter().all(|v| v.is_finite()).then_some(elapsed)
 }
@@ -574,6 +574,7 @@ fn gemm(
         a[input.len()..input.len().next_multiple_of(32 * k)].fill(f16::ZERO);
         if q.dispatch().is_err() {
             *slot = None;
+            sched::forbid_fallback("Vulkan image GEMM dispatch");
             return None;
         }
         q.read(0, output);
@@ -668,16 +669,25 @@ fn attention_panels(
     // Limit each submit to one head and a bounded panel of query rows.
     let panels = if vae { n / 1024 } else { heads };
     let queries = if vae { rows } else { n };
+    let mut over_budget = 0;
     for panel in 0..panels {
         for base in (0..queries).step_by(rows) {
             q.shape([n, heads, if vae { panel * 1024 } else { panel }, base]);
             let start = std::time::Instant::now();
             if q.dispatch().is_err() {
                 *slot = None;
+                sched::forbid_fallback("Vulkan dispatch failed");
                 return None;
             }
-            peak = peak.max(start.elapsed());
-            if peak >= std::time::Duration::from_millis(15) {
+            let elapsed = start.elapsed();
+            peak = peak.max(elapsed);
+            over_budget = if elapsed >= std::time::Duration::from_millis(15) {
+                over_budget + 1
+            } else {
+                0
+            };
+            if over_budget >= 3 {
+                sched::forbid_fallback("Vulkan attention exceeded three consecutive panel budgets");
                 eprintln!("Vulkan attention stopped at {peak:?}");
                 return None;
             }
@@ -898,6 +908,32 @@ mod tests {
         ] {
             let result = project(&vec![0.5; m * k], &vec![w; k * n], k, n).unwrap();
             assert!(result.iter().all(|&y| y == 0.5 * w * k as f32));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires hardware Vulkan"]
+    fn packed_conv_single_block_bits() {
+        let values = |len: usize| {
+            (0..len)
+                .map(|i| ((i * 73 + i / 7) % 151) as f32 / 137.0 - 0.5)
+                .collect::<Vec<_>>()
+        };
+        for (w, h, n) in [(8, 1, 32), (24, 67, 64), (64, 127, 32)] {
+            let x = values(w * h * 32);
+            let weights = values(9 * 32 * n);
+            let bias = values(n);
+            let run = |tiled| {
+                let mut conv = Convolver {
+                    tiled,
+                    ..Convolver::packed_half()
+                };
+                let mut out = vec![f32::NAN; w * h * n];
+                assert!(conv.run(&x, w, 32, &weights, &bias, &mut out));
+                assert!(out.iter().all(|x| x.is_finite()));
+                out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
+            };
+            assert!(run(true) == run(false));
         }
     }
 

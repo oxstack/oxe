@@ -3625,6 +3625,7 @@ impl Qwen4Engine {
         weights: &gguf::qwen4::Weights,
         path: &Path,
         has_mtp: bool,
+        streamed_width: Option<usize>,
         #[cfg(feature = "flash-npu")] npu: Option<&qwen4exp::npu_prefill::Qwen4NpuPrefill>,
     ) -> std::result::Result<Box<qwen4exp::qwen4_experts::Qwen4Experts>, String> {
         let extra_buf = qwen4exp::qwen4_experts::Qwen4Experts::graph_reserve(ctx, has_mtp);
@@ -3634,6 +3635,7 @@ impl Qwen4Engine {
             path,
             extra_buf,
             ctx.executor_cpus(),
+            streamed_width,
             npu,
         );
         #[cfg(not(feature = "flash-npu"))]
@@ -3642,6 +3644,7 @@ impl Qwen4Engine {
             path,
             extra_buf,
             ctx.executor_cpus(),
+            streamed_width,
         );
         let mut exp = exp_res?;
 
@@ -3897,11 +3900,20 @@ impl Qwen4Engine {
         };
         #[cfg(feature = "flash-npu")]
         let (npu, effective_npu_mode) = if let Some(mode) = npu_mode {
-            match qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
+            match qwen4exp::npu_prefill::Qwen4NpuPrefill::open_for_cpus(
                 &weights,
                 mode,
                 qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
                 mtp_attached,
+                &team
+                    .map(|cpus| cpus[..threads.max(threads_batch)].to_vec())
+                    .unwrap_or_else(|| {
+                        qwen4exp::graph::executor_cpus(
+                            Path::new("/sys/devices/system/cpu"),
+                            &sched::online_allowed_cpus(),
+                            threads.max(threads_batch),
+                        )
+                    }),
             ) {
                 Ok(npu) => {
                     for name in npu.tensor_names() {
@@ -4174,6 +4186,42 @@ impl Qwen4Engine {
         } else {
             None
         };
+        // On X Plus the seventh prefill worker would displace the second NVMe reader.
+        let streamed_width = (sched::is_snapdragon()
+            && sched::online_allowed_cpus().len() == 8
+            && threads == 6
+            && threads_batch == 7
+            && ctx.executor_cpus().len() == 7)
+            .then_some(6);
+        let experts = if cfg!(target_arch = "aarch64") {
+            match Self::open_experts(
+                &mut ctx,
+                &weights,
+                path,
+                mtp.is_some(),
+                streamed_width,
+                #[cfg(feature = "flash-npu")]
+                npu.as_deref(),
+            ) {
+                Ok(exp) => Some(exp),
+                Err(e) => {
+                    sched::forbid_fallback("Qwen4 R4 expert admission");
+                    eprintln!("qwen4-r4: disabled ({e}); falling back to mapped experts");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        // Residency is known only after admitting expert slabs.
+        let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
+        let threads_batch = if let Some(width) = streamed_width.filter(|_| !resident) {
+            let cpus = ctx.executor_cpus()[..width].to_vec();
+            ctx.set_executor_cpus(&cpus);
+            width
+        } else {
+            threads_batch
+        };
         let threads_prompt = prompt_width(
             matches!(effective_npu_mode, Some("device" | "auto"))
                 && std::env::var("OXE_QWEN4_QUIET_PREFILL").as_deref() == Ok("1"),
@@ -4212,26 +4260,6 @@ impl Qwen4Engine {
                 }
             }
         }
-        let experts = if cfg!(target_arch = "aarch64") {
-            match Self::open_experts(
-                &mut ctx,
-                &weights,
-                path,
-                mtp.is_some(),
-                #[cfg(feature = "flash-npu")]
-                npu.as_deref(),
-            ) {
-                Ok(exp) => Some(exp),
-                Err(e) => {
-                    eprintln!("qwen4-r4: disabled ({e}); falling back to mapped experts");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        // Residency is known only after admitting expert slabs.
-        let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
         if let Some(df) = &mut dflash2 {
             df.guard.set_resident(resident);
         }
@@ -8351,11 +8379,12 @@ impl Engine for Qwen4Engine {
             let dense_ms = dense_start.elapsed().as_secs_f64() * 1000.;
             #[cfg(feature = "flash-npu")]
             let npu = if let Some((mode, mtp, ..)) = &self.npu_profile {
-                let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_with_mtp(
+                let n = qwen4exp::npu_prefill::Qwen4NpuPrefill::open_for_cpus(
                     &weights,
                     mode,
                     qwen4exp::npu_prefill::DEFAULT_MIN_TOKENS,
                     *mtp,
+                    self.ctx.executor_cpus(),
                 )
                 .map_err(EngineError)?;
                 Some(n)
@@ -8368,6 +8397,7 @@ impl Engine for Qwen4Engine {
                     &weights,
                     path,
                     self.mtp.is_some(),
+                    None,
                     #[cfg(feature = "flash-npu")]
                     npu.as_deref(),
                 )
@@ -13817,7 +13847,11 @@ mod tests {
             for width in [1, 2, 3, 4, 8, 12, 16, 24, 1024] {
                 assert_eq!(
                     active_threads(width, decode, wide),
-                    if width <= 2 { decode } else { wide }
+                    if width <= 2 || (sched::is_snapdragon() && width < 64) {
+                        decode
+                    } else {
+                        wide
+                    }
                 );
             }
         }

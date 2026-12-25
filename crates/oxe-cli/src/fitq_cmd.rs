@@ -47,6 +47,8 @@ pub fn pack_budget(
     let mut writer = fitq::pack::Writer::new(out)?;
     if let Some(db) = gate {
         writer.sidecar(&digest, db)?;
+    } else {
+        writer.checkpoint(path, g.header.architecture())?;
     }
     if budget.is_some() {
         writer.start_rco();

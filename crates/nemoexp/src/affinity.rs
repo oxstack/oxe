@@ -11,7 +11,14 @@ impl Mask {
             .map(|mask| (0..CpuSet::MAX_CPU).filter(|&i| mask.0.is_set(i)).collect()))
     }
     pub fn io() -> Result<Option<Self>> {
-        Self::configured("OXE_NEMO_IO_CPUS")
+        if let Some(mask) = Self::configured("OXE_NEMO_IO_CPUS")? {
+            return Ok(Some(mask));
+        }
+        let allowed = sched::online_allowed_cpus();
+        if sched::is_snapdragon() && matches!(allowed.len(), 8 | 10 | 12) && allowed.contains(&0) {
+            return Self::parse("0").map(Some);
+        }
+        Ok(None)
     }
     pub fn prefill_io() -> Result<Option<Self>> {
         Self::configured("OXE_NEMO_PREFILL_IO_CPUS")

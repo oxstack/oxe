@@ -317,7 +317,10 @@ impl Mark {
 use crate::service::{Reply, State, Tenant};
 use std::sync::Arc;
 
+const MISSING_CALL: &str = "Model stopped without producing the required tool call";
 struct MarkedRequest {
+    require_call: bool,
+    named_tool: Option<String>,
     gp: crate::generate::GenParams,
     prompt: Vec<tokenizer::Token>,
     model: String,
@@ -405,6 +408,8 @@ fn prepare_marked<E: crate::engine::Engine>(
     let inputs = chat::chat_inputs(&b, &st.cfg.chat_opts, tmpl).ok()?;
     let applied = chat::apply(tmpl, &inputs).ok()?;
     let text = &applied.prompt;
+    // Mistral templates need the normal chat path's forced_tool token
+    // schedule. Never bypass it for a cache marker.
     if applied.format.mistral_tools() || st.asst_delim.is_none() {
         return None;
     }
@@ -567,6 +572,11 @@ fn prepare_marked<E: crate::engine::Engine>(
         reasoning: inputs.reasoning_sent,
     };
     Some(MarkedRequest {
+        require_call: inputs.tool_choice == chat::ToolChoice::Required,
+        named_tool: b
+            .pointer("/tool_choice/function/name")
+            .and_then(Json::as_str)
+            .map(str::to_owned),
         gp,
         prompt,
         parser,
@@ -584,6 +594,8 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
     mode: Option<&str>,
 ) -> Option<Reply> {
     let MarkedRequest {
+        require_call,
+        named_tool,
         mut gp,
         prompt,
         mut parser,
@@ -591,6 +603,12 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
         stream,
         history,
     } = prepare_marked(&st, body, session, tenant, mode)?;
+    let missing = move |msg: &chat::ChatMsg, stop| {
+        (require_call && crate::api::finish_reason(stop, !msg.tool_calls.is_empty()) == "stop")
+            || named_tool
+                .as_ref()
+                .is_some_and(|name| msg.tool_calls.iter().any(|call| &call.name != name))
+    };
     let kept = prompt.clone();
     st.interrupt_future_turn(true);
     gp.req_no = Some(st.preempt_idle());
@@ -600,6 +618,9 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
             match crate::http::run_structured_blocking(st.clone(), work, prompt, gp, |_| true).await
             {
                 Ok(r) => match parser.feed(&r.text, true) {
+                    Ok(_) if missing(parser.msg(), r.stop) => {
+                        Reply::Json(500, error(500, MISSING_CALL))
+                    }
                     Ok(_) => {
                         history.record(&st, &kept, parser.msg(), &r, true);
                         Reply::Json(
@@ -676,6 +697,7 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
                 let mut guard = state.lock().unwrap();
                 let (parser, stream, fed) = &mut *guard;
                 match parser.feed(r.text.get(*fed..).unwrap_or_default(), true) {
+                    Ok(_) if missing(parser.msg(), r.stop) => stream_error(MISSING_CALL),
                     Ok(ds) => {
                         history.record(&st, &kept, parser.msg(), &r, *fed == r.text.len());
                         let mut tail = String::new();
@@ -1003,6 +1025,25 @@ mod tests {
                 assert_eq!(c[key], b[key]);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_named_tool_requires_a_call() {
+        let st = srv(false, &["plain"], None);
+        let b = json!({"model":"synth","temperature":0,"max_tokens":32,
+            "system":[{"type":"text","text":"static","cache_control":{"type":"ephemeral"}}],
+            "tools":[{"name":"lookup","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"tool","name":"lookup"},
+            "messages":[{"role":"user","content":"hi"}]});
+        let response = cached(
+            st,
+            &serde_json::to_vec(&b).unwrap(),
+            None,
+            Tenant::LocalLoopback,
+            None,
+        )
+        .await;
+        assert!(matches!(response, Some(Reply::Json(500, _))));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

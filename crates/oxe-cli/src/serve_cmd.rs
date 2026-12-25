@@ -73,6 +73,7 @@ GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
 POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
 Text defaults to Exact. Images default to Fast. Use MODEL:strict for reference images.
 See oxe models --help for speed, memory and quality trade-offs.
+GET /slots and /metrics read the ready chat engine.
 GET /props and /_local/status expose the catalog and resident state.
 Audio models serve POST /v1/audio/speech and realtime models also serve WS /v1/realtime.
 POST /v1/audio/transcriptions supports fixture signals only.
@@ -86,12 +87,19 @@ pub fn image(args: &[String]) -> Result<(), String> {
     if matches!(args.first().map(String::as_str), Some("inspect" | "add")) {
         return models_cmd::image_setup(args);
     }
+    let mut index = 0;
+    while matches!(
+        args.get(index).map(String::as_str),
+        Some("--listen" | "--api-key-file")
+    ) {
+        index += 2;
+    }
     let command = args
-        .first()
+        .get(index)
         .map(String::as_str)
         .filter(|s| matches!(*s, "prompt" | "generate" | "edit"));
     let preview = command == Some("prompt");
-    let args = &args[usize::from(command.is_some())..];
+
     let mut preview_path = None;
     let mut as_json = false;
     let mut prompt = None;
@@ -107,6 +115,10 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let mut pos: Vec<&str> = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        if command.is_some() && i == index {
+            i += 1;
+            continue;
+        }
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!("{usage}");
@@ -308,6 +320,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
                             .map_err(|_| "invalid preview")?;
                         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")
                             || bytes.len() < 24
+                            || &bytes[12..16] != b"IHDR"
                             || bytes[16..24]
                                 .as_chunks::<4>()
                                 .0
@@ -316,7 +329,15 @@ pub fn image(args: &[String]) -> Result<(), String> {
                         {
                             return Err("invalid preview dimensions".into());
                         }
-                        std::fs::write(path, bytes)
+                        let path = std::path::Path::new(path);
+                        let dir = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        let mut tmp =
+                            tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+                        std::io::Write::write_all(&mut tmp, &bytes).map_err(|e| e.to_string())?;
+                        tmp.persist(path)
                             .map_err(|e| format!("cannot save preview: {e}"))?;
                     }
                 }
@@ -1211,6 +1232,7 @@ async fn chat(
         host.acquire(&base_id).await
     };
     let mut active = match acquired {
+        Err(err @ ServeError::TooLarge) => return error_response(messages, err),
         Ok(active) => active,
         Err(error @ (ServeError::Busy | ServeError::InvalidImage(_))) => {
             return error_response(messages, error)
@@ -2353,9 +2375,7 @@ async fn read_body(mut body: Incoming) -> Result<Vec<u8>, ServeError> {
         let frame = frame.map_err(|error| ServeError::Engine(format!("request body: {error}")))?;
         if let Some(data) = frame.data_ref() {
             if out.len() + data.len() > MAX_REQUEST_BYTES {
-                return Err(ServeError::Engine(format!(
-                    "the request body exceeds {MAX_REQUEST_BYTES} bytes"
-                )));
+                return Err(ServeError::TooLarge);
             }
             out.extend_from_slice(data);
         }
@@ -2365,6 +2385,7 @@ async fn read_body(mut body: Incoming) -> Result<Vec<u8>, ServeError> {
 
 #[derive(Debug)]
 enum ServeError {
+    TooLarge,
     Busy,
     Unknown,
     InvalidImage(String),
@@ -2812,6 +2833,9 @@ impl Host {
                     .or_insert_with(|| "1".into());
             }
         }
+        if cfg.environment.contains_key("OXE_MESH_SECRET") {
+            return Err("mesh credentials cannot be set in the catalog".into());
+        }
         base_environment.extend(cfg.environment.clone());
         for (switch, save, path, pack) in [
             (
@@ -2922,11 +2946,23 @@ impl Host {
             }
             launches.insert(&route.child, route);
         }
+        // Accept an explicit strict suffix without duplicating catalog rows.
+        for route in &public {
+            let m = &cfg.models[&route.child];
+            if route.mode == "strict" && !m.image() && m.audio_kind().is_none() {
+                routes
+                    .entry(format!("{}:strict", route.base))
+                    .or_insert_with(|| (route.child.clone(), "strict"));
+            }
+        }
         for (id, route) in launches {
             let model = &cfg.models[id];
             let mut worker_env = base_environment.clone();
             let authorized = if model.image() {
                 worker_env.remove("OXE_MESH_DRAFTER");
+                if !editable_images.contains(id) {
+                    worker_env.remove("OXE_MESH_CFG_PEER");
+                }
                 worker_env.contains_key("OXE_MESH_CFG_PEER")
             } else {
                 worker_env.remove("OXE_MESH_CFG_PEER");
@@ -3052,8 +3088,16 @@ impl Host {
             return None;
         }
         match self.routes.get(requested)? {
+            (_, "strict") if requested.ends_with(":strict") => Some("strict"),
             (_, "turbo") => Some("turbo"),
-            (base, "fast") if !image && base == requested => Some("fast"),
+            (base, "fast")
+                if !image
+                    && (base == requested
+                        || self.cfg.models[base].strict_profile.alias.as_deref()
+                            == Some(requested)) =>
+            {
+                Some("fast")
+            }
             _ => None,
         }
     }
@@ -4391,6 +4435,9 @@ fn prepare_model(
         "--alias".into(),
         model.strict_profile.alias.as_deref().unwrap_or(id).into(),
     ]);
+    if !model.image() && model.audio_kind().is_none() && !arguments.iter().any(|a| a == "--slots") {
+        arguments.push("--slots".into());
+    }
     if let Some(fa) = model.resolved_fast_alias(id) {
         if !arguments.iter().any(|word| {
             word == "--fast-alias" || word.to_string_lossy().starts_with("--fast-alias=")
@@ -4529,6 +4576,13 @@ fn openai_error(
 
 fn error_response(messages: bool, error: ServeError) -> Response<ServeBody> {
     match error {
+        ServeError::TooLarge => request_error(
+            messages,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("the request body exceeds {MAX_REQUEST_BYTES} bytes"),
+            "invalid_request_error",
+            "payload_too_large",
+        ),
         ServeError::Busy => busy_response(messages),
         ServeError::InvalidImage(message) => request_error(
             messages,
@@ -4885,6 +4939,8 @@ mod tests {
         );
         let (addr, worker) = image_endpoint("200 OK", "text/event-stream", reply.into());
         super::image(&[
+            "--listen".into(),
+            addr,
             "generate".into(),
             "art".into(),
             "--caption-file".into(),
@@ -4892,11 +4948,10 @@ mod tests {
             output.display().to_string(),
             "16:9".into(),
             "--progress".into(),
-            "--listen".into(),
-            addr,
         ])
         .unwrap();
         let request = worker.join().unwrap();
+        assert_eq!(request["model"], "art");
         assert_eq!(request["caption"], "{}");
         assert_eq!(request["prompt"], "");
         assert_eq!(request["size"], "16:9");
@@ -5347,6 +5402,33 @@ margin_bytes = 1
     }
 
     #[test]
+    fn bare_fast_route_can_use_its_own_launch() {
+        use oxe_control::advertise::*;
+        let mut cfg = long_context_config();
+        let m = cfg.models.get_mut("demo").unwrap();
+        m.strict_profile.alias = Some("demo:strict".into());
+        m.fast_profile = VariantProfile {
+            enabled: Some(true),
+            alias: Some("demo".into()),
+            prefill: Some(PrefillMode::W4a8Hmx),
+            ..Default::default()
+        };
+        let host = super::Host::new(cfg).unwrap();
+        assert_ne!(host.resolve_base("demo"), host.resolve_base("demo:strict"));
+        assert_eq!(host.default_header("demo", false, false), Some("fast"));
+        assert_eq!(
+            host.default_header("demo:strict", false, false),
+            Some("strict")
+        );
+    }
+    #[test]
+    fn catalog_cannot_supply_mesh_credentials() {
+        let mut cfg = long_context_config();
+        cfg.environment
+            .insert("OXE_MESH_SECRET".into(), "test-only".into());
+        assert!(super::Host::new(cfg).is_err());
+    }
+    #[test]
     fn typed_routes_round_trip_and_isolate_launch_flags() {
         use oxe_control::advertise::*;
         let mut cfg = long_context_config();
@@ -5598,6 +5680,7 @@ margin_bytes = 1
 
         let host = Host::new(cfg).unwrap();
         assert_eq!(host.resolve_base("demo"), Some("demo"));
+        assert_eq!(host.resolve_base("demo:strict"), Some("demo"));
         assert_eq!(host.resolve_base("demo:fast"), Some("demo"));
         assert_eq!(host.resolve_base("unknown"), None);
 

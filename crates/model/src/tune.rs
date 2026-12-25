@@ -119,6 +119,27 @@ fn cached(
     Ok([a, b, cap, forge])
 }
 fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
+    if let Some(n) = measure_team(weights, team, width, false)? {
+        return Ok(n);
+    }
+    // GEMM can accumulate in a different order from single-row GEMV.
+    // Calibrate placement only, using an independently verified four-lane
+    // projection if no GEMM team matches. Never install a different kernel.
+    if width == 4 {
+        eprintln!("tune: no exact GEMM team, testing four-lane GEMV for prefill placement");
+        if let Some(n) = measure_team(weights, team, width, true)? {
+            return Ok(n);
+        }
+    }
+    Err(format!("no exact team for width {width}").into())
+}
+
+fn measure_team(
+    weights: &[u8],
+    team: &[usize],
+    width: usize,
+    lanes: bool,
+) -> Result<Option<usize>> {
     if !matches!(width, 1 | 4) || weights.is_empty() || !weights.len().is_multiple_of(8 * ROW) {
         return Err("invalid calibration panel".into());
     }
@@ -139,7 +160,7 @@ fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
         gemv(ty, K, y, weights, a);
     }
     let mut interleaved = vec![0; 4 * acts[0].len()];
-    if width == 4 {
+    if width == 4 && !lanes {
         let inputs = std::array::from_fn(|i| acts[i].as_ptr());
         // SAFETY: quantized four complete rows and reserved their combined extent.
         unsafe {
@@ -155,7 +176,7 @@ fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
             let start = Instant::now();
             {
                 let inter = &interleaved;
-                let a = &acts[0];
+                let inputs = &acts;
                 std::thread::scope(|scope| -> io::Result<()> {
                     let mut jobs = Vec::new();
                     for (i, y) in out.chunks_mut(chunk * width).enumerate() {
@@ -164,7 +185,27 @@ fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
                         jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                             sched::pin_current_thread(cpu)?;
                             if width == 1 {
-                                gemv(ty, K, y, w, a);
+                                gemv(ty, K, y, w, &inputs[0]);
+                            } else if lanes {
+                                let n = y.len() / 4;
+                                let mut rows = y.chunks_exact_mut(n);
+                                let outputs: [_; 4] =
+                                    std::array::from_fn(|_| rows.next().unwrap().as_mut_ptr());
+                                let acts: [_; 4] = std::array::from_fn(|i| inputs[i].as_ptr());
+                                // SAFETY: four disjoint n-element destinations, four full
+                                // Q8_K rows and n complete repacked rows in groups of eight.
+                                if !unsafe {
+                                    kernels_sys::gemv_lanes_raw(
+                                        ty,
+                                        K,
+                                        &outputs,
+                                        w.as_ptr(),
+                                        &acts,
+                                        n,
+                                    )
+                                } {
+                                    y.fill(f32::NAN);
+                                }
                             } else {
                                 let n = y.len() / 4;
                                 // SAFETY: chunks are disjoint four-row slabs, n is a
@@ -211,7 +252,7 @@ fn measure(weights: &[u8], team: &[usize], width: usize) -> Result<usize> {
             }));
         }
     }
-    Ok(winner.ok_or("no exact candidate")?.1)
+    Ok(winner.map(|(_, threads)| threads))
 }
 // Rotate complete 256-row slabs. Every candidate visits every slab,
 // including the last partial panel. A full sweep separates any two visits.
@@ -312,8 +353,8 @@ fn headroom(bytes: usize) -> Result<()> {
     Ok(())
 }
 pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize; 4]> {
-    if !cfg!(target_arch = "aarch64") {
-        return Err("CPU kernel tuning requires ARM64".into());
+    if !cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+        return Err("CPU kernel tuning requires Linux ARM64".into());
     }
     if decode.is_empty() || prefill.is_empty() || decode.len().max(prefill.len()) > 128 {
         return Err("invalid tuning teams".into());
@@ -460,7 +501,7 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
     if !std::arch::is_aarch64_feature_detected!("dotprod") {
         return Ok(false);
     }
-    if !cfg!(target_arch = "aarch64") {
+    if !cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         return Ok(false);
     }
     let cpu = sched::online_allowed_cpus();

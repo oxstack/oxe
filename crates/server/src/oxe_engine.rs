@@ -71,6 +71,8 @@ pub struct OxeEngine {
     pool: DetachedPool,
     /// prefill team when it differs from the decode cpus
     prefill_pool: Option<DetachedPool>,
+    middle_pool: Option<DetachedPool>,
+    thermal_step: u8,
     ubatch: usize,
     n_vocab: usize,
     /// MTP speculation (None = off)
@@ -114,6 +116,10 @@ pub struct OxeEngine {
     /// Row budget for greedy Nanbeige workspace copies, zero for strict.
     copy_rows: usize,
     prefer_workspace: bool,
+    fast_replay: bool,
+    packed_replay: bool,
+    // Per-request baseline. Driver counters can span multiple prompts.
+    short_draft_start: Option<(u64, u64, u64)>,
     /// End of a fully accepted workspace burst in this request.
     copy_end: Option<usize>,
     copy_horizon: model::dflash::CopyHorizon,
@@ -468,6 +474,20 @@ impl OxeEngine {
                     .map_err(|e| format!("prefill thread pool: {e}"))?,
             ),
             _ => None,
+        };
+        // Reuse the existing decode team at the lowest power level.
+        // Only opt in for the explicit M2 performance-first topology.
+        let middle_pool = if cpus == [4, 5, 6, 7]
+            && prefill_cpus == Some(&[4, 5, 6, 7, 0, 1, 2, 3][..])
+            && sched::thermal::pi_enabled()
+            && is_linux_m2()
+        {
+            Some(
+                DetachedPool::new(&[4, 5, 6, 7, 0, 1], Duration::from_micros(200))
+                    .map_err(|e| format!("thermal thread pool: {e}"))?,
+            )
+        } else {
+            None
         };
         let cfg = EngineConfig {
             n_ctx,
@@ -886,6 +906,8 @@ impl OxeEngine {
             eng,
             pool,
             prefill_pool,
+            middle_pool,
+            thermal_step: 0,
             ubatch: ubatch.max(1),
             mtp,
             dspark,
@@ -910,6 +932,9 @@ impl OxeEngine {
             copy_budget: 64,
             copy_rows: 0,
             prefer_workspace: false,
+            fast_replay: false,
+            packed_replay: false,
+            short_draft_start: None,
             copy_end: None,
             copy_horizon: Default::default(),
             logit_pool: Default::default(),
@@ -1280,7 +1305,13 @@ fn small_prefill_tokens() -> usize {
         std::env::var("OXE_SMALL_PREFILL")
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            .unwrap_or_else(|| if sched::is_apple_silicon() { 63 } else { 0 })
+            .unwrap_or_else(|| {
+                if sched::is_apple_silicon() || sched::is_snapdragon() {
+                    63
+                } else {
+                    0
+                }
+            })
     })
 }
 fn quiet_prefill() -> bool {
@@ -1570,7 +1601,9 @@ fn dflash2_prefill_batched(
 // The mixed Apple team is for wide prompt batches only. Do not price
 // drafts for eight workers or enable an eight-worker verify schedule.
 fn verify_pool(prefill: &Option<DetachedPool>) -> Option<&DetachedPool> {
-    prefill.as_ref().filter(|_| !sched::is_apple_silicon())
+    prefill
+        .as_ref()
+        .filter(|_| !sched::is_apple_silicon() && !sched::is_snapdragon())
 }
 
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).
@@ -1729,6 +1762,15 @@ fn try_workspace_sam_bypass(
     scope.try_draft_min_avail(&tail_buf[..tail_len], 6, 4, max_draft, out)
 }
 
+fn is_linux_m2() -> bool {
+    static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(target_os = "linux")
+        && *M2.get_or_init(|| {
+            std::fs::read("/proc/device-tree/compatible")
+                .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
+        })
+}
+
 fn prefer_workspace_replay(
     replay: bool,
     dense: bool,
@@ -1736,6 +1778,28 @@ fn prefer_workspace_replay(
     m2: impl FnOnce() -> bool,
 ) -> bool {
     replay && dense && pos < 256 && m2()
+}
+
+// The longer fast probe preserves productive short edit drafts. Restore
+// full width when cumulative acceptance recovers or a copy takes over.
+fn short_draft_budget(offered: u64, accepted: u64, turbo: bool) -> usize {
+    if turbo && offered >= 8 && accepted <= offered / 2 {
+        3
+    } else if !turbo && offered >= 12 && accepted <= offered / 3 {
+        4
+    } else {
+        usize::MAX
+    }
+}
+
+// A rejected dense copy costs a full target pass. Probe short edits with
+// eight rows, retaining the ordinary ramp after a complete first match.
+fn dense_copy_width(width: usize, pos: usize, locked: bool, m2: impl FnOnce() -> bool) -> usize {
+    if !locked && pos < 256 && m2() {
+        width.min(8)
+    } else {
+        width
+    }
 }
 
 fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
@@ -1885,7 +1949,15 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
+            let (g, active) = if self.fast_replay
+                && greedy
+                && prefer_wide
+                && copy_src == model::dflash::LinearCopySource::WorkspaceSam
+            {
+                self.eng.verify_fast_replay(vteam, &vt[..n], &surv[..n])
+            } else {
+                self.eng.verify_copy(vteam, &vt[..n], &surv[..n])
+            };
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
@@ -1893,6 +1965,12 @@ impl OxeEngine {
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            if std::env::var_os("OXE_DSPARK_LOG").is_some() {
+                eprintln!(
+                    "copy source={copy_src:?} rows={n} active={active} accepted={a} verify_us={}",
+                    (t2 - t1).as_micros()
+                );
+            }
             d.copy_survivals.observe(copy_src, k, a);
             let surv_at_active = if active < n { surv[active] } else { 1.0 };
             let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
@@ -1998,7 +2076,7 @@ impl OxeEngine {
             }
             let width = self.turbo_copy.map_or_else(
                 || self.copy_horizon.width(),
-                |r| r.width().min(self.copy_budget),
+                |r| dense_copy_width(r.width(), p, locked, is_linux_m2).min(self.copy_budget),
             );
             let rows = self
                 .copy_rows
@@ -2016,9 +2094,16 @@ impl OxeEngine {
                 && rows > 16
                 && cfg!(target_os = "linux");
             let live = if ramp && live_turbo && d.sam.len() == p {
+                // An adjacent live match can point at a different occurrence.
+                // Require evidence for the wider continuation on short edits.
+                let min_match = if locked && p < 256 && is_linux_m2() {
+                    live_min_match.max(rows.min(16))
+                } else {
+                    live_min_match
+                };
                 d.sam.try_draft_with_match_len(
                     token,
-                    live_min_match,
+                    min_match,
                     4,
                     if wide { rows - 1 } else { sam_k_max },
                     &mut self.ws_sam_draft_buf,
@@ -2096,7 +2181,12 @@ impl OxeEngine {
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let mut g = [u32::MAX; 64];
-            let packed = if wide && n > 16 {
+            let packed = if (wide
+                || (greedy
+                    && self.packed_replay
+                    && copy_src == model::dflash::LinearCopySource::WorkspaceSam))
+                && n > 16
+            {
                 self.eng.verify_nanbeige_copy(vteam, &vt[..n])
             } else {
                 None
@@ -2122,6 +2212,12 @@ impl OxeEngine {
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
+            if std::env::var_os("OXE_DSPARK_LOG").is_some() {
+                eprintln!(
+                    "copy source={copy_src:?} rows={n} active={active} accepted={a} verify_us={}",
+                    (t2 - t1).as_micros()
+                );
+            }
             d.copy_survivals.observe(copy_src, k, a);
             let surv_at_active = if active < n { surv[active] } else { 1.0 };
             let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
@@ -3683,20 +3779,39 @@ impl Engine for OxeEngine {
         self.sam_scope_new_turn = scope.is_some();
         self.sam_scope = scope;
     }
+    fn relaxed_ev_depth(&self) -> bool {
+        self.fixed_dspark_target() && self.eng.pos() < 256 && is_linux_m2()
+    }
+    fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
+        self.set_strict_greedy(greedy && !mode.is_fast());
+        self.short_draft_start = None;
+        if greedy
+            && mode.is_fast()
+            && self.eng.pos() < 256
+            && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify)
+            && is_linux_m2()
+        {
+            let (offered, accepted) = self.spec_counters();
+            self.short_draft_start = self
+                .neural_copy_rounds()
+                .map(|copies| (offered, accepted, copies));
+        }
+    }
     fn set_prompt_replay(&mut self, replay: bool) {
-        static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if replay {
+            self.short_draft_start = None;
+        }
         self.prefer_workspace = prefer_workspace_replay(
             replay,
             self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify),
             self.eng.pos(),
-            || {
-                cfg!(target_os = "linux")
-                    && *M2.get_or_init(|| {
-                        std::fs::read("/proc/device-tree/compatible")
-                            .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
-                    })
-            },
+            is_linux_m2,
         );
+        self.fast_replay = replay
+            && self.fixed_dspark_target()
+            && self.eng.pos() < 256
+            && is_linux_m2()
+            && std::env::var("OXE_M2_REPLAY_K14").as_deref() == Ok("1");
     }
     fn set_copy_budget(&mut self, rows: usize) {
         self.copy_budget = rows.clamp(1, 64);
@@ -3716,6 +3831,8 @@ impl Engine for OxeEngine {
             0
         };
         let mode = if copy { FastMode::Strict } else { request };
+        self.packed_replay = self.prefer_workspace && mode.is_turbo();
+        self.fast_replay &= mode.is_fast() && !mode.is_turbo();
         self.set_decode_mode(mode);
         if let Some(a) = &mut self.advisory {
             a.calibrate(mode.is_turbo());
@@ -3910,6 +4027,13 @@ impl Engine for OxeEngine {
         self.observe_sam_scope(tokens);
         Ok(self.eng.logits())
     }
+    fn thermal_teams(&self) -> bool {
+        self.middle_pool.is_some()
+    }
+    fn set_thermal_step(&mut self, step: u8) {
+        self.thermal_step = step;
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
         #[cfg(feature = "npu-device")]
         self.enter_prompt()?;
@@ -3930,7 +4054,11 @@ impl Engine for OxeEngine {
         }
         self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
-        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        let team = match self.thermal_step {
+            1 => team_for(&self.middle_pool, &self.pool, tokens.len()),
+            2 => &self.pool,
+            _ => team_for(&self.prefill_pool, &self.pool, tokens.len()),
+        };
         if let Some(d) = &mut self.dspark {
             if tokens.len() == 1 {
                 let mut out = Vec::new();
@@ -4006,7 +4134,11 @@ impl Engine for OxeEngine {
         }
         self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
-        let team = team_for(&self.prefill_pool, &self.pool, tokens.len());
+        let team = match self.thermal_step {
+            1 => team_for(&self.middle_pool, &self.pool, tokens.len()),
+            2 => &self.pool,
+            _ => team_for(&self.prefill_pool, &self.pool, tokens.len()),
+        };
         if let Some(d) = &mut self.dspark {
             dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true, None);
         } else if let Some(d) = &mut self.dflash2 {
@@ -4924,6 +5056,20 @@ impl Engine for OxeEngine {
             rows: vec![],
         }))
     }
+    fn spec_budget(&self, _predict: i64, _decoded: usize) -> usize {
+        let Some((offered, accepted, copies)) = self.short_draft_start else {
+            return usize::MAX;
+        };
+        if self.eng.pos() >= 256 || self.neural_copy_rounds() != Some(copies) {
+            return usize::MAX;
+        }
+        let (n, a) = self.spec_counters();
+        short_draft_budget(
+            n.saturating_sub(offered),
+            a.saturating_sub(accepted),
+            self.turbo_copy.is_some(),
+        )
+    }
     fn spec_max_depth(&self) -> usize {
         if self.metal_chain {
             7
@@ -5603,6 +5749,26 @@ HugePages_Total:       0
     }
 
     #[test]
+    fn short_drafts_back_off_and_recover() {
+        assert_eq!(short_draft_budget(7, 0, true), usize::MAX);
+        assert_eq!(short_draft_budget(8, 4, true), 3);
+        assert_eq!(short_draft_budget(8, 4, false), usize::MAX);
+        assert_eq!(short_draft_budget(11, 2, false), usize::MAX);
+        assert_eq!(short_draft_budget(12, 4, false), 4);
+        assert_eq!(short_draft_budget(15, 7, false), usize::MAX);
+        assert_eq!(short_draft_budget(11, 7, false), usize::MAX);
+    }
+
+    #[test]
+    fn short_m2_copy_probes_respect_budget_and_recovery() {
+        assert_eq!(dense_copy_width(16, 69, false, || true), 8);
+        assert_eq!(dense_copy_width(4, 69, false, || true), 4);
+        assert_eq!(dense_copy_width(16, 69, true, || true), 16);
+        assert_eq!(dense_copy_width(16, 256, false, || true), 16);
+        assert_eq!(dense_copy_width(16, 69, false, || false), 16);
+    }
+
+    #[test]
     fn nanbeige_decode_only_caps_draft_vocabulary() {
         use crate::engine::FastConfig;
         for (cfg, cap) in [
@@ -5936,6 +6102,8 @@ mod tests_sampled_tree;
 impl OxeEngine {
     fn clear_copy_state(&mut self) {
         self.prefer_workspace = false;
+        self.fast_replay = false;
+        self.packed_replay = false;
         self.turbo_copy = None;
         self.copy_rows = 0;
         self.copy_end = None;

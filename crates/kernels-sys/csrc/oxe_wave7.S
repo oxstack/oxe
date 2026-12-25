@@ -790,7 +790,7 @@ wide16 oxe_w7_q4_m16_dot,4,16
 wide16 oxe_w7_q6_m5_dot,6,5,1
 wide16 oxe_w7_q6_m7_dot,6,7,1
 wide16 oxe_w7_q6_m8_dot,6,8,1
-wide16 oxe_w7_q6_m6_dot,6,6
+wide16 oxe_w7_q6_m6_dot,6,6,1
 wide16 oxe_w7_q6_m10_dot,6,10
 wide16 oxe_w7_q6_m12_dot,6,12
 wide16 oxe_w7_q6_m14_dot,6,14

@@ -116,7 +116,7 @@ fn fitq_shaders() {
             ("_head16", 16),
         ] {
             let head = suffix.starts_with("_head");
-            if head && id != "fq6" {
+            if (head && id != "fq6") || (rows == 1 && id == "fq3p5_m2") {
                 continue;
             }
             let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())

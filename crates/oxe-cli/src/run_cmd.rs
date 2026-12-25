@@ -30,7 +30,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             _ => pos.push(arg),
         }
     }
-    let model = pull_cmd::alias(pos.first().ok_or(HELP)?)?.to_owned();
+    let requested = pos.first().ok_or(HELP)?.as_str();
+    let (preset, suffix) = [":fast", ":turbo", ":strict", ":1m"]
+        .into_iter()
+        .find_map(|s| requested.strip_suffix(s).map(|p| (p, s)))
+        .unwrap_or((requested, ""));
+    let preset = pull_cmd::alias(preset)?;
+    let model = format!("{preset}{suffix}");
     let prompt = (pos.len() > 1).then(|| {
         pos[1..]
             .iter()
@@ -52,7 +58,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // on a failed chat request or expose a temporary listener off loopback.
     let local = base
         .strip_prefix("http://")
-        .and_then(|s| s.parse::<SocketAddr>().ok())
+        .and_then(|s| {
+            s.strip_prefix("localhost:").map_or_else(
+                || s.parse::<SocketAddr>().ok(),
+                |port| Some(SocketAddr::from(([127, 0, 0, 1], port.parse().ok()?))),
+            )
+        })
         .filter(|a| a.ip().is_loopback());
     // A direct path is local to this process. Never send it as a model
     // alias to an existing (possibly remote) endpoint.
@@ -78,13 +89,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Only a temporary server uses the local catalog.
     if let Some(listener) = listener {
         let mut cfg = models_cmd::load_or_empty(&config)?;
-        let registered = cfg
-            .models
-            .iter()
-            .any(|(id, m)| m.routes(id).iter().any(|(route, _)| route == &model));
-        if !registered && pull_cmd::curated(&model) {
+        let registered = cfg.models.iter().any(|(id, m)| {
+            m.routes(id).iter().any(|(route, _)| route == &model)
+                || (id == preset
+                    && (suffix == ":1m" && m.long_ctx_1m
+                        || suffix == ":strict" && m.strict_profile.enabled.unwrap_or(true)))
+        });
+        if !registered && pull_cmd::curated(preset) && !cfg.models.contains_key(preset) {
             eprintln!("{model} is not installed. Pulling model and companion...");
-            pull_cmd::install(&model, &config)?;
+            pull_cmd::install(preset, &config)?;
             cfg = models_cmd::Config::load(&config)?;
         } else if !registered {
             return Err(format!(
@@ -113,8 +126,55 @@ fn line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
     Ok((n != 0).then_some(buf))
 }
 
+fn is_loopback_endpoint(base: &str) -> bool {
+    if base.contains('#') || base.contains('\\') {
+        return false;
+    }
+    let Ok(uri) = base.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    if uri.query().is_some()
+        || !uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') {
+        return false;
+    }
+    let host = authority.host();
+    let expected = match authority.port() {
+        Some(port) => format!("{host}:{}", port.as_str()),
+        None => host.to_owned(),
+    };
+    if authority.as_str() != expected {
+        return false;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn chat(base: &str, model: &str, prompt: Option<String>) -> Result<(), String> {
+    let keys = if is_loopback_endpoint(base) {
+        oxe_supervisor::client_auth::load_keys(None, "oxe run")?
+    } else {
+        Vec::new()
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .timeout_per_read(Some(std::time::Duration::from_secs(300)))
+        .timeout_global(Some(std::time::Duration::from_secs(1800)))
         .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
@@ -166,10 +226,20 @@ fn chat(base: &str, model: &str, prompt: Option<String>) -> Result<(), String> {
         if body.len() as u64 > LIMIT {
             return Err("chat history too large, start a new chat".into());
         }
-        let mut response = agent
+        let mut request = agent
             .post(format!("{base}/v1/chat/completions"))
             .header("Content-Type", "application/json")
-            .header("Accept", "text/event-stream")
+            .header("Accept", "text/event-stream");
+        if let Some(key) = keys.first() {
+            request = request.header(
+                "Authorization",
+                format!(
+                    "Bearer {}",
+                    std::str::from_utf8(key).map_err(|_| "invalid API key")?
+                ),
+            );
+        }
+        let mut response = request
             .send(body.as_bytes())
             .map_err(|e| format!("{base}: {e}"))?;
         if !response.status().is_success() {
@@ -227,5 +297,43 @@ fn chat(base: &str, model: &str, prompt: Option<String>) -> Result<(), String> {
             return Ok(());
         }
         history.push(json!({"role":"assistant","content":reply}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_loopback_endpoint;
+
+    #[test]
+    fn loopback_endpoint_rejects_remote_and_ambiguous_urls() {
+        for ok in [
+            "http://127.0.0.1:8090",
+            "HTTP://127.0.0.1:8090",
+            "http://localhost:8090",
+            "http://LOCALHOST",
+            "https://[::1]:8090",
+            "http://[::1]",
+            "http://127.0.0.2:8090/v1",
+        ] {
+            assert!(is_loopback_endpoint(ok), "expected loopback: {ok}");
+        }
+        for bad in [
+            "http://evil.com?@127.0.0.1:8090",
+            "http://evil.com?@localhost:8090",
+            "http://evil.com#@127.0.0.1:8090",
+            "http://evil.com\\@127.0.0.1:8090",
+            "http://user@127.0.0.1:8090",
+            "http://localhost@evil.com:8090",
+            "http://localhost.evil.com:8090",
+            "http://[::1]evil.com:8090",
+            "http://127.0.0.1:notaport",
+            "http://localhost:99999",
+            "http://192.168.1.5:8090",
+            "https://example.com",
+            "ftp://127.0.0.1:8090",
+            "127.0.0.1:8090",
+        ] {
+            assert!(!is_loopback_endpoint(bad), "expected non-loopback: {bad}");
+        }
     }
 }

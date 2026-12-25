@@ -13,7 +13,9 @@ pub fn emit(root: &Path, out: &Path, mut compiler: Command, apple: bool, macho: 
     );
     let mut asm = String::from(".text\n");
     let (l1, l2) = if apple { (256, 1024) } else { (512, 2048) };
-    for k in [512, 2048, 2560, 3072, 4096, 6144, 8192, 10752] {
+    for k in [
+        512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 10752, 12288, 14336,
+    ] {
         for (fmt, name, block, ptr) in [
             ("q4", "q4_K_8x8_q8_K", 256, "(q4_ptr+b)"),
             ("q6", "q6_K_8x8_q8_K", 256, "(q6_ptr+b)"),
@@ -153,7 +155,9 @@ pub fn emit(root: &Path, out: &Path, mut compiler: Command, apple: bool, macho: 
     assert!(definitions.contains(".rept \\blocks") && !definitions.contains("b.ne 2b"));
     asm.push_str(&definitions);
     let prefix = if macho { "_" } else { "" };
-    for k in [512, 2048, 2560, 3072, 4096, 6144, 8192, 10752] {
+    for k in [
+        512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 10752, 12288, 14336,
+    ] {
         for q in [4, 6] {
             for m in 1..=4 {
                 writeln!(
@@ -253,7 +257,10 @@ pub fn emit_gemm(root: &Path, out: &Path, mut compiler: Command) {
             .split_once(&format!("ggml_gemm_{name}_generic("))
             .unwrap()
             .0;
-        for k in [512, 2048, 2560, 3072, 4096, 6144, 8192, 10752] {
+        for k in [
+            512, 1024, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 8192, 10240, 10752, 12288,
+            14336,
+        ] {
             writeln!(cpp,r#"extern "C" void forge_mm{q}_{k}(float * __restrict s,size_t bs,const void * __restrict vx,const void * __restrict vy,int nr,int nc) {{ constexpr int n={k}; {body} }}"#).unwrap();
         }
     }

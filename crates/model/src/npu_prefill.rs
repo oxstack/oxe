@@ -4489,6 +4489,7 @@ impl Prefill {
         pd_usage: Arc<PdUsage>,
         cmd_bufs: Arc<Vec<Option<oxn::Buf>>>,
         vtcm_bytes: usize,
+        _rpc_cpu: Option<usize>,
     ) -> (
         Arc<Mutex<AsyncSlot>>,
         Arc<Condvar>,
@@ -4502,7 +4503,9 @@ impl Prefill {
             .name("oxe-npu-rpc".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                sched::pin_helper(0);
+                if let Some(svc_cpu) = _rpc_cpu {
+                    let _ = sched::pin_current_thread(svc_cpu);
+                }
                 loop {
                     enum Work {
                         Dense(DenseJob),
@@ -4608,6 +4611,7 @@ impl Prefill {
 
     fn latch_error(&self, err: String) {
         if !self.failed.swap(true, Ordering::AcqRel) {
+            sched::forbid_fallback("HMX projection failure");
             eprintln!("oxe: npu-prefill disabled: {err}; overwrite projection on CPU");
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.stats.first_error.is_none() {
@@ -6919,6 +6923,7 @@ impl Prefill {
             Arc::clone(&pd_usage),
             Arc::clone(&cmd_bufs),
             vtcm_bytes,
+            sched::rpc_cpu(&sched::online_allowed_cpus(), pack_cpus),
         );
         let host_bank_bytes = w4a8_host_bank.as_ref().map_or(0, |b| b.buf.len());
         Ok(Self {
@@ -9753,6 +9758,7 @@ impl Prefill {
                 true
             }
             Err(e) => {
+                sched::forbid_fallback("HMX projection failure");
                 eprintln!("oxe: npu-prefill disabled: {e}; overwrite projection on CPU");
                 inner.stats.first_error = Some(e);
                 self.failed.store(true, Ordering::Release);
@@ -10029,6 +10035,7 @@ mod tests {
             Arc::clone(&pd_usage),
             Arc::clone(&cmd_bufs),
             8 << 20,
+            None,
         );
         let p = Prefill {
             cfg: Config::default(),
@@ -17318,6 +17325,7 @@ mod tests {
             Arc::clone(&pd_usage),
             Arc::clone(&cmd_bufs),
             8 << 20,
+            None,
         );
         Prefill {
             cfg: Config {

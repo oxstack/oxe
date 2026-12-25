@@ -36,8 +36,11 @@ impl CodeId {
     fn shader(self, m: usize, m2: bool) -> &'static [u8] {
         macro_rules! shader {
             ($id:literal) => {
+                shader!($id, $id)
+            };
+            ($id:literal, $gemv:literal) => {
                 if m == 1 {
-                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_gemv.spv"))
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $gemv, "_gemv.spv"))
                 } else if m == 6 {
                     include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_six.spv"))
                 } else if m == 12 {
@@ -58,7 +61,7 @@ impl CodeId {
             Self::Fq2 => shader!("fq2"),
             Self::Fq2p5 => shader!("fq2p5"),
             Self::Fq3 => shader!("fq3"),
-            Self::Fq3p5 if m2 => shader!("fq3p5_m2"),
+            Self::Fq3p5 if m2 => shader!("fq3p5_m2", "fq3p5"),
             Self::Fq3p5 => shader!("fq3p5"),
             Self::Fq4 => shader!("fq4"),
             Self::Fq6 => shader!("fq6"),
@@ -126,7 +129,10 @@ impl Shape {
             || !self.k.is_multiple_of(128)
             || !(16..=248320).contains(&self.n)
             || !self.n.is_multiple_of(16)
-            || self.k * self.n > 512 * 1024 * 1024
+            || self
+                .k
+                .checked_mul(self.n)
+                .is_none_or(|size| size > 512 * 1024 * 1024)
         {
             return Err(
                 "FITQ requires M=1..64, K=128..2048 (Fq3p5 up to 16384) by 128, N=16..248320 by 16, at most 536870912 weights"
@@ -240,6 +246,7 @@ impl Panel {
     }
 }
 pub struct Plan {
+    qualification: bool,
     scales: Vec<u32>,
     commands: Vec<ash::vk::CommandBuffer>,
     shape: Shape,
@@ -302,6 +309,28 @@ impl From<bool> for PackedOutput {
     }
 }
 impl OwnedResidentPlan {
+    #[cfg(all(test, feature = "jit", target_arch = "aarch64", target_os = "linux"))]
+    pub(crate) fn stack_projection(
+        previous: Option<&Self>,
+        shape: Shape,
+        words: &[u32],
+        scales: &[f32],
+    ) -> R<Self> {
+        if !matches!(shape.code, CodeId::Fq3p5) || shape.stream_words()? != words.len() {
+            return Err("invalid Fq3p5 stack projection".into());
+        }
+        let plan = Plan::load_sibling(
+            shape,
+            Mode::Scaled,
+            shape.n,
+            previous.map(|p| &p.plan),
+            |start, dst| {
+                dst.copy_from_slice(&words[start..start + dst.len()]);
+                Ok(())
+            },
+        )?;
+        Self::new(plan.for_qualification(), scales)
+    }
     pub fn new(plan: Plan, scales: &[f32]) -> R<Self> {
         if scales.len() != plan.shape.n {
             return Err("FITQ row scale count".into());
@@ -505,9 +534,19 @@ impl Plan {
         shape: Shape,
         mode: Mode,
         prefix: usize,
+        read: impl FnMut(usize, &mut [u32]) -> R<()>,
+    ) -> R<Self> {
+        Self::load_sibling(shape, mode, prefix, None, read)
+    }
+
+    fn load_sibling(
+        shape: Shape,
+        mode: Mode,
+        prefix: usize,
+        sibling: Option<&Self>,
         mut read: impl FnMut(usize, &mut [u32]) -> R<()>,
     ) -> R<Self> {
-        let mut plan = Self::allocate(shape, mode, None, prefix)?;
+        let mut plan = Self::allocate(shape, mode, None, prefix, sibling)?;
         let stride = shape.n / 16 * shape.code.tile_words();
         let mut offset = 0;
         for panel in &mut plan.panels {
@@ -533,9 +572,15 @@ impl Plan {
         if shape.stream_words()? != streams.len() {
             return Err("FITQ stream length".into());
         }
-        Self::allocate(shape, mode, Some(streams), shape.n)
+        Self::allocate(shape, mode, Some(streams), shape.n, None)
     }
-    fn allocate(shape: Shape, mode: Mode, mut host: Option<Box<[u32]>>, prefix: usize) -> R<Self> {
+    fn allocate(
+        shape: Shape,
+        mode: Mode,
+        mut host: Option<Box<[u32]>>,
+        prefix: usize,
+        sibling: Option<&Self>,
+    ) -> R<Self> {
         shape.stream_words()?;
         let Shape { code, m, k, n } = shape;
         let blocks = k / 128;
@@ -611,7 +656,19 @@ impl Plan {
                     } else {
                         External::Fitq(host.take())
                     };
-                    Queue::init(Some(source), kernel_for(1, false))
+                    if let Some(previous) = sibling {
+                        // The serial benchmark shares the device only. Every projection
+                        // owns its own input, command buffers, output and fence.
+                        Queue::on_device(
+                            previous.panels[0].queue.owner.clone(),
+                            Some(source),
+                            kernel_for(1, false),
+                            None,
+                            0,
+                        )
+                    } else {
+                        Queue::init(Some(source), kernel_for(1, false))
+                    }
                 }
             }
             .map_err(|e| {
@@ -643,6 +700,7 @@ impl Plan {
         let input = &panels[0].queue.buffers[1];
         unsafe { input.mapped.unwrap().as_ptr().write_bytes(0, input.len) };
         Ok(Self {
+            qualification: false,
             scales: Vec::new(),
             commands: Vec::with_capacity(panels.len()),
             shape,
@@ -654,6 +712,14 @@ impl Plan {
     pub fn run(&mut self, x: &Input<'_>, out: Output<'_>) -> R<()> {
         self.submit_async(self.shape.m, x, false)?.finish(out)
     }
+    /// Explicitly exercise unqualified projection widths for parity and timing.
+    /// This never changes the shader, encoding or fallback policy.
+    #[must_use]
+    pub fn for_qualification(mut self) -> Self {
+        self.qualification = true;
+        self
+    }
+
     pub fn weight_bytes(&self) -> usize {
         self.panels.iter().map(|p| p.queue.buffers[0].len).sum()
     }
@@ -765,6 +831,15 @@ impl Plan {
         }
         let blocks = k / 128;
         let mb = rows * blocks;
+        // Q6_K and Fq3p5 are different encodings. Reject before touching
+        // mapped buffers. A caller cannot reinterpret this payload as Q6_K.
+        if self.panels[0].queue.owner.m2_fitq
+            && !self.qualification
+            && self.mode == Mode::Scaled
+            && !m2_projection_qualified(self.shape, rows)
+        {
+            return Err("unqualified Apple M2 Fq3p5 projection shape or width".into());
+        }
         let (index, batch) = self.shape.bucket(rows, self.mode);
         let input = &self.panels[0].queue.buffers[1];
         // SAFETY: exclusive initialized coherent mapping. All prior fences completed.
@@ -835,9 +910,11 @@ impl Plan {
         let q = &mut self.panels[0].queue;
         q.failed = true;
         let submits = [ash::vk::SubmitInfo::default().command_buffers(&self.commands)];
-        // SAFETY: Plan exclusively owns every command, buffer and queue.
+        // SAFETY: The plan owns its commands and buffers. The device lock
+        // serializes submissions and idle waits across sibling plans.
         // Only a completed fence clears failed and allows input reuse.
         unsafe {
+            let _lock = q.owner.queue_lock.lock().unwrap_or_else(|e| e.into_inner());
             q.device
                 .reset_fences(&[q.done])
                 .and_then(|_| q.device.queue_submit(q.queue, &submits, q.done))
@@ -852,9 +929,32 @@ impl Plan {
     }
 }
 
+// The stack trial has a different workload. Only admit standalone
+// widths with an isolated win. Never round an unmeasured M up to a bucket.
+fn m2_projection_qualified(shape: Shape, rows: usize) -> bool {
+    !matches!(shape.code, CodeId::Fq3p5)
+        || (shape.k == 2048 && shape.n == 16384 && matches!(rows, 1 | 4))
+}
+
+#[test]
+fn m2_admission_uses_actual_width() {
+    let shape = Shape {
+        code: CodeId::Fq3p5,
+        m: 16,
+        k: 2048,
+        n: 16384,
+    };
+    for m in 1..=16 {
+        assert_eq!(m2_projection_qualified(shape, m), matches!(m, 1 | 4));
+    }
+    assert!(!m2_projection_qualified(Shape { n: 8192, ..shape }, 1));
+}
+
 fn projection_rows(batch: usize, shape: Shape, m2: bool) -> usize {
     let n = shape.n;
-    if m2 && matches!(shape.code, CodeId::Fq3p5) && batch == 8 {
+    // Two eight-row workgroups reduce register pressure at M=16. Four-row
+    // groups repeat too much weight decoding on Apple M2.
+    if m2 && matches!(shape.code, CodeId::Fq3p5) && matches!(batch, 8 | 16) {
         return 8;
     }
     if batch == 1 {
@@ -1080,7 +1180,7 @@ fn exact_head_buckets_are_restricted_to_scaled_full_width() {
 }
 
 #[test]
-fn fq3p5_verify_uses_one_row_tile() {
+fn fq3p5_m2_splits_sixteen_into_two_eights() {
     for m in 1..=16 {
         let shape = Shape {
             code: CodeId::Fq3p5,
@@ -1090,7 +1190,15 @@ fn fq3p5_verify_uses_one_row_tile() {
         };
         assert_eq!(shape.stream_words().unwrap(), 10752 * 3072 / 256 * 28);
         let batch = shape.bucket(m, Mode::Scaled).1;
-        assert_eq!(projection_rows(batch, shape, true), batch);
+        let rows = projection_rows(batch, shape, true);
+        assert_eq!(rows, if batch == 16 { 8 } else { batch });
+        assert_eq!(batch % rows, 0);
+        assert!(Shape {
+            n: usize::MAX,
+            ..shape
+        }
+        .stream_words()
+        .is_err());
         assert!(Shape {
             code: CodeId::Fq6,
             ..shape

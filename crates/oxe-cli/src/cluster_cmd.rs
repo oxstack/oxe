@@ -1454,7 +1454,10 @@ impl Router {
                 | "/v1/messages/count_tokens"
                 | "/v1/completions"
                 | "/v1/responses"
-                | "/v1/images/generations",
+                | "/v1/images/generations"
+                | "/v1/images/edits"
+                | "/v1/audio/speech"
+                | "/v1/audio/transcriptions",
             ) => {}
             _ => return error(StatusCode::NOT_FOUND, "unknown endpoint"),
         }
@@ -1465,7 +1468,7 @@ impl Router {
         let (parts, body) = req.into_parts();
         let body = match timeout(
             Duration::from_secs(30),
-            Limited::new(body, 8 * 1024 * 1024).collect(),
+            Limited::new(body, 32 * 1024 * 1024).collect(),
         )
         .await
         {
@@ -1473,7 +1476,28 @@ impl Router {
             Ok(Err(_)) => return error(StatusCode::PAYLOAD_TOO_LARGE, "invalid or oversized body"),
             Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "body timeout"),
         };
-        let Ok(input) = serde_json::from_slice::<Input>(&body) else {
+        let content_type = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json");
+        let multipart = matches!(
+            parts.uri.path(),
+            "/v1/images/edits" | "/v1/audio/transcriptions"
+        ) && content_type.starts_with("multipart/form-data");
+        let input = if multipart {
+            match server::realtime::multipart_model(content_type, body.clone()).await {
+                Ok(model) => Input {
+                    model,
+                    messages: None,
+                    prompt: None,
+                    input: None,
+                },
+                Err(e) => return error(StatusCode::BAD_REQUEST, e),
+            }
+        } else if let Ok(input) = serde_json::from_slice::<Input>(&body) {
+            input
+        } else {
             return error(StatusCode::BAD_REQUEST, "expected JSON with model");
         };
         let key = input.key(&parts.headers);
@@ -1488,7 +1512,7 @@ impl Router {
         // A stale first-message pin must not outlive a long-prompt eviction.
         let key = key.filter(|_| prefix.is_none() || parts.headers.contains_key("x-oxe-session"));
         let mut ids = self.candidates(actual, key, prefix.as_ref());
-        if ids.is_empty() {
+        if ids.is_empty() && !multipart {
             if let Some(f) = self.fallbacks.get(actual) {
                 for m in f.models() {
                     ids = self.candidates(m, key, None);
@@ -1554,7 +1578,7 @@ impl Router {
                 }
             }
             let mut request = Request::post(parts.uri.path_and_query().unwrap().as_str())
-                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::CONTENT_TYPE, content_type)
                 .body(Full::new(body.clone()))
                 .unwrap();
             for name in crate::serve_cmd::FORWARD_HEADERS

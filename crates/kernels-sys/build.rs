@@ -101,6 +101,7 @@ fn main() {
     base(&mut c1);
     if use_asm {
         c1.define("KERNELS_SYS_WAVE2", None);
+        c1.file(csrc.join("oxe_mixed_dot.S"));
     }
     let actual = arm_flags::configure(&mut c1, arch, true);
     c1.include(&vendor)
@@ -175,9 +176,7 @@ fn main() {
         // Clang can contract vmlaq/vmlsq in some lanes but leave the
         // reference split. Match the GCC NEON fold in both builds. Explicit
         // vfmaq operations still fuse. Keep ops and score flags separate.
-        if cpp.get_compiler().is_like_clang() {
-            cpp.flag("-ffp-contract=off");
-        }
+        cpp.flag("-ffp-contract=off");
         arm_flags::configure(&mut cpp, CPU_ARCH, true);
         cpp.compile("oxe_ggml_cpp");
     }
@@ -186,9 +185,7 @@ fn main() {
     let mut ops = cc::Build::new();
     base(&mut ops);
     // Wave 6 score scaling requires a single rounding, unlike quantized GEMV.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        ops.flag("-ffp-contract=fast");
-    }
+    ops.flag("-ffp-contract=fast");
     ops.cpp(true)
         .include(upstream.join("src"))
         .include(upstream.join("src/ggml-cpu"))
@@ -234,12 +231,12 @@ fn main() {
 
     if use_asm {
         println!("cargo:rustc-cfg=draft_asm");
-        cc::Build::new()
+        let mut asm = cc::Build::new();
+        arm_flags::configure(&mut asm, CPU_ARCH, false);
+        asm.clone()
             .file(csrc.join("prefill_glue.S"))
             .compile("oxe_prefill_glue");
-        cc::Build::new()
-            .flag(CPU_ARCH)
-            .define("KERNELS_SYS_WAVE2", None)
+        asm.define("KERNELS_SYS_WAVE2", None)
             .define("KERNELS_SYS_WAVE4", None)
             .define("KERNELS_SYS_WAVE4_KV", None)
             .file(csrc.join("oxe_wave4_kv_quant.S"))

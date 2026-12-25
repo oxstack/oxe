@@ -2749,6 +2749,8 @@ pub enum WarmStepStatus {
 pub(crate) struct PrewarmCtl {
     #[cfg(target_os = "linux")]
     collapse: Mutex<Option<sched::thp::Worker>>,
+    #[cfg(target_os = "linux")]
+    streamed_x_plus: bool,
     pauses: AtomicUsize,
     stop: AtomicBool,
     in_step: AtomicBool,
@@ -2767,6 +2769,8 @@ impl PrewarmCtl {
         Self {
             #[cfg(target_os = "linux")]
             collapse: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            streamed_x_plus: false,
             pauses: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
@@ -3501,7 +3505,7 @@ fn place_io_override(t: &mut io::IoTuning, allowed: &[usize], compute: &[usize])
         t.cpus = expert_io_cpus(allowed, compute);
         t.cpus.truncate(workers);
     }
-    if t.cpus.is_empty() {
+    if expert_io_cpus(allowed, compute).len() <= 1 {
         t.idle_spins = 0;
         t.sqpoll = false;
     }
@@ -3538,7 +3542,7 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
     ) -> Result<Box<Self>, String> {
-        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[])
+        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[], None)
     }
 
     /// Open with the persistent graph team's CPU reservation.
@@ -3547,12 +3551,14 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
     ) -> Result<Box<Self>, String> {
         Self::open_inner(
             weights,
             model_path,
             kv_budget_bytes,
             compute,
+            streamed_width,
             #[cfg(feature = "npu-prefill")]
             None,
         )
@@ -3570,7 +3576,7 @@ impl Qwen4Experts {
         kv_budget_bytes: u64,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, &[], npu)
+        Self::open_inner(weights, model_path, kv_budget_bytes, &[], None, npu)
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -3579,9 +3585,17 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, compute, npu)
+        Self::open_inner(
+            weights,
+            model_path,
+            kv_budget_bytes,
+            compute,
+            streamed_width,
+            npu,
+        )
     }
 
     #[cfg_attr(feature = "npu-prefill", expect(clippy::manual_checked_ops))]
@@ -3590,6 +3604,7 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
         #[cfg(feature = "npu-prefill")] npu_opt: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
         let mut by_name = std::collections::HashMap::with_capacity(weights.tensors.len());
@@ -4062,6 +4077,11 @@ impl Qwen4Experts {
         debug_assert_eq!(aoff, arena_bytes);
 
         let io = Arc::new(IoQueue::new());
+        // Reserve I/O cores only after the actual expert quota is known.
+        let compute = match streamed_width {
+            Some(n) if quota < EXPERTS => &compute[..n.min(compute.len())],
+            _ => compute,
+        };
         let io_tuning = match std::env::var("OXF_IO") {
             Ok(_) => {
                 let mut t = io::IoTuning::flash_from_env()
@@ -4219,7 +4239,11 @@ impl Qwen4Experts {
             sidecar_fd: sidecar.into_raw_fd(),
             io,
             io_thread: Some(io_thread),
-            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm: Arc::new(PrewarmCtl {
+                #[cfg(target_os = "linux")]
+                streamed_x_plus: streamed_width.is_some() && quota < EXPERTS,
+                ..PrewarmCtl::new()
+            }),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -4556,6 +4580,12 @@ impl Qwen4Experts {
     #[cfg(target_os = "linux")]
     fn collapse_preloaded(&self, pools: &[LayerPool]) {
         let Some(arena) = &self._arena else { return };
+        // Avoid competing with both NVMe readers for a rotating partial cache.
+        if self.prewarm.streamed_x_plus
+            && !std::env::var("OXE_THP_COLLAPSE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("on"))
+        {
+            return;
+        }
         let mut worker = self.prewarm.collapse.lock().unwrap();
         let bytes = pools.iter().map(|p| (p.main_n - p.hot_n) * p.slot).sum();
         if worker.is_some() || !sched::thp::enabled(bytes) {
@@ -5483,6 +5513,8 @@ impl Qwen4Experts {
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
+                // A timer sleep adds wakeup latency to every cold expert. Yield
+                // to the I/O worker and recheck as soon as it releases the CPU.
                 std::thread::yield_now();
                 if spins.is_multiple_of(64) && t0.elapsed() > WAIT_TIMEOUT {
                     panic!("qwen4_experts: timed out waiting for expert read");
@@ -7323,6 +7355,7 @@ impl Qwen4Experts {
                 // Finish the graph collectively. The engine rejects its KV
                 // and logits after all outstanding device work has drained.
                 (&*self.npu.unwrap()).moe_cpu_retries.fetch_add(1, Release);
+                sched::forbid_fallback("Qwen4 HMX MoE wave");
                 eprintln!("qwen4-npu: recomputing MoE wave {idx} on CPU");
             }
             let entries = &sh.b_wave_entries[group % 2];

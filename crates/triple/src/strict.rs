@@ -222,7 +222,7 @@ pub fn serve() -> R<()> {
                 .map_err(|e| e.to_string())?;
         }
         if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+            let status = if cfg!(target_os="linux") { std::fs::read_to_string("/proc/self/status").unwrap_or_default() } else {String::new()};
             let hwm = status
                 .lines()
                 .find_map(|l| l.strip_prefix("VmHWM:"))

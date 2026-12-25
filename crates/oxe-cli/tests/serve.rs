@@ -74,6 +74,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             self.reply(200, b'{"status":"ok","active_backend":"fixture-backend","hexagon_v73":{"hmx_w4a8":true,"dsa":false,"vtcm_draft":true}}')
+        elif self.path in ("/status","/slots","/metrics"):
+            key = open(os.environ["OXE_API_KEY_FILE"]).read().strip()
+            if self.headers.get("Authorization") != "Bearer " + key:
+                return self.reply(401, b'{}')
+            self.reply(200, {"/status": b'{"shadow_strict":{"enabled":true},"elastic_memory":{"mode":"on"}}',"/slots": b'[{"id":0}]',"/metrics":b'oxe_requests_total 1\n'}[self.path])
         elif self.path.startswith("/_control/v1/decisions?") and alias == "routes":
             key = open(os.environ["OXE_API_KEY_FILE"]).read().strip()
             if self.headers.get("Authorization") != "Bearer " + key:
@@ -199,6 +204,7 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             mark(".cancel")
 
+ThreadingHTTPServer.allow_reuse_address = True
 ThreadingHTTPServer(("127.0.0.1", port), Handler).serve_forever()
 "#;
 
@@ -407,11 +413,20 @@ fn agent() -> ureq::Agent {
 }
 
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    // The router and child are separate processes. Keep fixture listeners out of
+    // the usual ephemeral range used by children between reservation and bind.
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    for _ in 0..12000 {
+        let offset = std::process::id()
+            .wrapping_mul(97)
+            .wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed));
+        let port = 18000 + (offset % 12000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
+    panic!("no free fixture port")
 }
 
 fn chat(listen: u16, model: &str) -> (u16, String) {
@@ -685,6 +700,19 @@ fn router_discovery_before_and_after_chat() {
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let status = get("/_local/status");
     assert_eq!(status["active_model"], "tiny");
+    assert_eq!(get("/status")["shadow_strict"]["enabled"], true);
+    assert_eq!(get("/v1/status")["elastic_memory"]["mode"], "on");
+    assert_eq!(get("/slots")[0]["id"], 0);
+    assert_eq!(
+        agent()
+            .get(format!("http://127.0.0.1:{}/metrics", fixture.listen))
+            .call()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap(),
+        "oxe_requests_total 1\n"
+    );
     assert!(status["model_limits"].get("tiny:fast").is_some());
     assert!(status["model_limits"].get("tiny:turbo").is_none());
     assert_eq!(
@@ -2282,4 +2310,74 @@ fn magic_prompt_releases_chat_before_image_admission() {
     assert_eq!(report["status"], "fallback");
     assert_eq!(report["reason"], "invalid_caption");
     assert!(!report.to_string().contains("sky"));
+}
+#[test]
+fn standalone_pack_survives_source_removal_and_admission() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    std::fs::create_dir(&source)?;
+    let model = source.join("model.safetensors");
+    let header = br#"{"model.layers.0.q_proj.weight":{"shape":[16,128],"dtype":"F32","data_offsets":[0,8192]}}"#;
+    let mut data = (header.len() as u64).to_le_bytes().to_vec();
+    data.extend(header);
+    data.extend(1f32.to_le_bytes().repeat(2048));
+    std::fs::write(&model, data)?;
+    std::fs::write(source.join("config.json"), br#"{"model_type":"qwen4_moe"}"#)?;
+    for name in ["tokenizer.json", "tokenizer_config.json", "tiktoken.model"] {
+        std::fs::write(source.join(name), "{}")?;
+    }
+    let out = dir.path().join("packed");
+    let fixture = Fixture::new(&[("stub", "")]);
+    let packed = Command::new(OXE)
+        .arg("pack-fitq2")
+        .arg(&model)
+        .arg("--out")
+        .arg(&out)
+        .output()?;
+    assert!(
+        packed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    std::fs::remove_dir_all(source)?;
+    let checkpoint = oxe_control::checkpoint::inspect(&out)?.unwrap();
+    assert_eq!(checkpoint.architecture, "qwen4_moe");
+    for name in ["config.json", "tokenizer.json", "tokenizer_config.json"] {
+        assert!(out.join(name).is_file());
+    }
+    assert!(out.join("tiktoken.model").is_file());
+    let added = Command::new(OXE)
+        .args(["models", "add"])
+        .arg(&out)
+        .args(["--id", "packed", "--ctx", "4096", "--config"])
+        .arg(&fixture.config)
+        .output()?;
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    let file = fixture.root.join("keys");
+    std::fs::write(&file, "local-only\n")?;
+    let mut cmd = fixture.command();
+    cmd.arg("--api-key-file").arg(&file);
+    let _serve = fixture.start_command(cmd);
+    let run = Command::new(OXE)
+        .args([
+            "run",
+            "packed:strict",
+            "hi",
+            "--endpoint",
+            &format!("http://localhost:{}", fixture.listen),
+        ])
+        .env("OXE_API_KEY_FILE", &file)
+        .output()?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8(run.stdout)?.contains("hello from packed"));
+    Ok(())
 }

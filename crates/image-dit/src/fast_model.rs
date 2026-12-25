@@ -1512,13 +1512,24 @@ struct FirstBlock {
     delta: Vec<f32>,
 }
 impl FirstBlock {
+    fn configured(mode: &str, steps: usize, value: Option<&str>) -> Option<Self> {
+        let limit = value?
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.)?;
+        Some(Self {
+            limit,
+            ..Self::scheduled(mode, steps)?
+        })
+    }
+
     fn scheduled(mode: &str, steps: usize) -> Option<Self> {
         let (limit, max_chain) = match mode {
             "fast" => (0.03, 1),
             "turbo" => (0.09, 2),
             _ => return None,
         };
-        (4..=32).contains(&steps).then_some(Self {
+        ((4..=32).contains(&steps) || (mode == "turbo" && steps == 3)).then_some(Self {
             limit,
             max_chain,
             steps,
@@ -3035,29 +3046,17 @@ impl<'p> FastModel<'p> {
 }
 
 impl FastModel<'_> {
-    /// Reset request state, including on a strict rebind. The existing
-    /// three-step experiment retains its explicit calibration switch.
+    /// Reset request state on every bind, including strict and disabled requests.
     pub fn temporal_cache(&mut self, mode: &str, steps: usize) {
-        self.first_block = FirstBlock::scheduled(mode, steps);
-        if mode == "turbo" && steps == 3 {
-            self.enable_first_block_cache();
-        }
+        self.first_block =
+            FirstBlock::configured(mode, steps, std::env::var("OXE_KLEIN_FBC").ok().as_deref());
     }
     pub fn temporal_hits(&self) -> usize {
         self.first_block.as_ref().map_or(0, |c| c.hits)
     }
 
-    /// Enable one-step residual reuse for a fresh three-step turbo request.
     pub fn enable_first_block_cache(&mut self) {
-        self.first_block = std::env::var("OXE_KLEIN_FBC")
-            .ok()
-            .and_then(|s| s.parse::<f32>().ok())
-            .filter(|v| v.is_finite() && *v > 0.)
-            .map(|limit| FirstBlock {
-                steps: 3,
-                limit,
-                ..Default::default()
-            });
+        self.temporal_cache("turbo", 3);
     }
     pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
         self.cancel = Some(cancel);
@@ -3441,6 +3440,29 @@ mod tests {
         assert!(!klein_f16("1") && !klein_f16("0"));
     }
     use super::*;
+
+    #[test]
+    fn first_block_requires_explicit_positive_threshold() {
+        for (mode, steps) in [("fast", 4), ("turbo", 3), ("turbo", 8)] {
+            for value in [
+                None,
+                Some("0"),
+                Some("-1"),
+                Some("NaN"),
+                Some("inf"),
+                Some("bad"),
+            ] {
+                assert!(FirstBlock::configured(mode, steps, value).is_none());
+            }
+            assert_eq!(
+                FirstBlock::configured(mode, steps, Some("0.02"))
+                    .unwrap()
+                    .limit,
+                0.02
+            );
+        }
+        assert!(FirstBlock::configured("strict", 4, Some("1")).is_none());
+    }
 
     #[test]
     fn first_block_requires_finite_drift_and_consumes_each_delta_once() {

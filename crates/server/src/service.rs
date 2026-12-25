@@ -312,8 +312,8 @@ impl<E: Engine> State<E> {
         let mode = std::env::var("OXE_FITQ2").unwrap_or_else(|_| "off".into());
         let mut fitq2 = crate::fitq_sidecar::discover(cfg.model_path.as_ref(), &mode)
             .map_err(|e| e.to_string())?;
-        if mode == "auto"
-            && std::env::var("OXE_AUTO_TUNE").as_deref() == Ok("auto")
+        if mode.trim().eq_ignore_ascii_case("auto")
+            && std::env::var("OXE_AUTO_TUNE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("auto"))
             && fitq2.as_ref().is_some_and(|f| {
                 !model::tune::overlay_eligible(cfg.model_path.as_ref(), f).unwrap_or(false)
             })
@@ -437,7 +437,7 @@ impl<E: Engine> State<E> {
         id
     }
 
-    pub(crate) fn interrupt_future_turn(&self, clear: bool) {
+    pub fn interrupt_future_turn(&self, clear: bool) {
         if let Some(ft) = &self.future_turn {
             ft.interrupt(clear);
         }
@@ -1062,7 +1062,18 @@ impl<E: Engine> State<E> {
         b: &Json,
         gp: &mut GenParams,
     ) -> Result<(Vec<Token>, String), Reply> {
-        let pc = prepare_chat(self, b)?;
+        let mut pc = prepare_chat(self, b)?;
+        // Constrain the answer only. Close a template-opened reasoning span
+        // in prefill so neither the parser nor the client sees it as JSON.
+        let [open, close] = pc.applied.format.thinking_markers();
+        let generation = &mut pc.applied.generation_prompt;
+        if generation
+            .rfind(open)
+            .is_some_and(|i| !generation[i..].contains(close))
+        {
+            generation.push_str(close);
+            pc.applied.prompt.push_str(close);
+        }
         let rendered = self.render(&pc, !gp.ephemeral);
         self.check_tokens(&rendered.tokens).map_err(bad)?;
         if gp.snap_keep {
@@ -1423,6 +1434,9 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             json!({"shadow_strict":crate::shadow_strict::status(),"elastic_memory":st.elastic_report.load().as_ref().clone()}),
         ),
         ("GET", "/health") | ("GET", "/v1/health") | ("GET", "/v1/status") | ("GET", "/status") => {
+            if st.shutting_down.load(Ordering::SeqCst) {
+                return Reply::Json(503, json!({"status":"draining"}));
+            }
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
                 "throughput": crate::telemetry::snapshot(),
@@ -2284,6 +2298,9 @@ async fn run_blocking<E: Engine, F>(
 where
     F: FnMut(Partial) -> bool + Send + 'static,
 {
+    if gp.json_schema.is_some() {
+        return crate::http::run_structured_blocking(st, work, prompt, gp, on_partial).await;
+    }
     // `timings.queue_ms`: from here until the generation first holds the worker
     let clock = oxe_core::receipt::RequestClock::start();
     st.persist_owner.get_or_init(|| Arc::downgrade(&st));
@@ -3140,6 +3157,16 @@ async fn v1_completion<E: Engine>(
         Ok(n) => n,
         Err(j) => return Reply::Json(400, j),
     };
+    let mut b = b;
+    let schema = if b.pointer("/response_format/type").and_then(Json::as_str) == Some("json_schema")
+    {
+        match crate::json_ff::parse_response_format(&b["response_format"].take()) {
+            Ok(s) => s.map(Arc::new),
+            Err(e) => return bad(e),
+        }
+    } else {
+        None
+    };
     if let Some(m) = unsupported_constraint(&b) {
         return bad(m);
     }
@@ -3209,6 +3236,13 @@ async fn v1_completion<E: Engine>(
         Ok(g) => g,
         Err(e) => return bad(e),
     };
+    if schema.is_some() && gp.thinking_budget.is_some() {
+        return bad("thinking_budget is not supported with json_schema response_format");
+    }
+    gp.json_schema = schema;
+    if let Some(ff) = b["json_ff"].as_bool() {
+        gp.json_ff = ff;
+    }
     gp.cache_prompt &= st.prompt_cache;
     if !api::has_length_field(&b) {
         gp.n_predict = st.default_max_tokens;
@@ -3508,7 +3542,7 @@ async fn chat_completion<E: Engine>(
     if let Some(scope) = gp
         .sam_scope
         .as_ref()
-        .filter(|_| std::env::var("OXE_REPOSAM").as_deref() == Ok("on"))
+        .filter(|_| std::env::var("OXE_REPOSAM").is_ok_and(|s| s.trim().eq_ignore_ascii_case("on")))
     {
         repo_spans(&pc.inputs.messages, |text| {
             if !text.is_empty() {

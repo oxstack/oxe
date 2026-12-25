@@ -82,6 +82,16 @@ pub(crate) fn tokenizer_with_specials(
     Tokenizer::from_metadata(&md).unwrap()
 }
 
+#[test]
+fn schema_prompt_closes_thinking_before_constrained_output() {
+    let state = st(vec![], true);
+    let body = json!({"messages":[{"role":"user","content":"hi"}]});
+    let Ok((_, prompt)) = state.structured_prompt(&body, &mut Default::default()) else {
+        panic!("cannot render chat")
+    };
+    assert!(prompt.trim_end().ends_with("</think>"), "{prompt}");
+}
+
 fn st(scripts: Vec<Vec<u32>>, thinking: bool) -> Arc<State<StubEngine>> {
     state_with_tokenizer(synth_tokenizer(), scripts, thinking)
 }

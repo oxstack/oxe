@@ -18,6 +18,7 @@ pub mod counters {
     static SCALAR_FALLBACKS: AtomicU64 = AtomicU64::new(0);
     pub fn record_fallback() {
         SCALAR_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        sched::forbid_fallback("FITQ projection");
     }
     pub fn scalar_fallbacks() -> u64 {
         SCALAR_FALLBACKS.load(Ordering::Relaxed)

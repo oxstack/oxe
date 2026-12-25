@@ -352,10 +352,10 @@ struct Shared {
     n: usize,
     epoch: Padded<AtomicU32>,
     sleepers: Padded<AtomicU32>,
-    shutdown: AtomicBool,
+    shutdown: Padded<AtomicBool>,
     /// a `run` is in progress (REVIEW-v0.1.1 S6: `run(&self)` is reachable from two threads
     /// through `&Pool`; the second one must not touch `job` / `senses[0]`)
-    busy: AtomicBool,
+    busy: Padded<AtomicBool>,
     idle_spin: Duration,
     job: UnsafeCell<Option<JobPtr>>,
     barrier: Barrier,
@@ -637,8 +637,8 @@ impl Pool {
             n,
             epoch: Padded::default(),
             sleepers: Padded::default(),
-            shutdown: AtomicBool::new(false),
-            busy: AtomicBool::new(false),
+            shutdown: Padded::default(),
+            busy: Padded::default(),
             idle_spin,
             job: UnsafeCell::new(None),
             barrier: Barrier::new_for_cpus(cpus),
@@ -1255,4 +1255,43 @@ mod tests_detached_idle {
             ms[1]
         );
     }
+}
+
+/// Call at a failed backend dispatch, before starting the substitute path.
+#[cold]
+#[track_caller]
+pub fn forbid_fallback(site: &str) {
+    static FORBID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    assert!(
+        !*FORBID
+            .get_or_init(|| std::env::var("OXE_FORBID_FALLBACK").is_ok_and(|v| v.trim() == "1")),
+        "OXE_FORBID_FALLBACK=1: {site}"
+    );
+}
+
+/// Detect homogeneous Qualcomm Linux CPUs once, independently of worker affinity.
+pub fn is_snapdragon() -> bool {
+    static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MATCH.get_or_init(|| {
+        cfg!(all(target_arch = "aarch64", target_os = "linux"))
+            && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
+                let mut ids = info
+                    .lines()
+                    .filter_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        (key.trim() == "CPU implementer").then(|| value.trim())
+                    })
+                    .peekable();
+                ids.peek().is_some() && ids.all(|id| id == "0x51")
+            })
+    })
+}
+
+/// Prefer an allowed CPU outside the actual executor reservation for FastRPC.
+pub fn rpc_cpu(allowed: &[usize], compute: &[usize]) -> Option<usize> {
+    allowed
+        .iter()
+        .find(|cpu| !compute.contains(cpu))
+        .or_else(|| allowed.first())
+        .copied()
 }

@@ -153,8 +153,11 @@ fn qwen4_thread_tiers_for_mask(
             }
         }
     }
+    if total_cpus == 10 {
+        return (8, 8, 9);
+    }
     // Leave four cores for the OS and FastRPC on homogeneous X Elite to reduce
-    // spin-barrier contention. Yoga (6455b5f6), 8 vs 12 threads in tok/s:
+    // spin-barrier contention. Snapdragon X Elite (6455b5f6), 8 vs 12 threads in tok/s:
     // warm 4K HMX prefill 464.62 vs 338.35, MTP-5 prose 25.67 vs 17.33,
     // MTP-5 code 39.17 vs 29.34.
     if total_cpus == 12 {
@@ -1353,6 +1356,7 @@ fn main() {
         }
         .into();
     }
+    let mut model_arch = None;
     let mut is_nanbeige_looped = false;
     let mut transformer_sam = false;
     let mut tight_mini = None;
@@ -1378,6 +1382,7 @@ fn main() {
                             {
                                 mini_npu = model::npu_prefill::native_multi_pd_eligible(&desc);
                             }
+                            model_arch = Some(desc.arch_kind());
                             tight_mini = model::weights::TightMiniCpm5::detect(&desc, &gguf);
                             transformer_sam = desc.transformer.is_some();
                             is_nanbeige_looped = desc.arch_kind() == model::desc::Arch::Nanbeige
@@ -1557,6 +1562,13 @@ fn main() {
         session_ram = Some(0);
         idle_reprefill = false;
     }
+    let turbo_alias = turbo_alias.or_else(|| {
+        (!no_fast_alias
+            && !model_name.ends_with(":fast")
+            && !model_name.ends_with(":strict")
+            && !model_name.ends_with(":turbo"))
+        .then(|| format!("{model_name}:turbo"))
+    });
     let fast_alias = if no_fast_alias {
         None
     } else {
@@ -1940,9 +1952,11 @@ fn main() {
                     }
                     (cpus, pcpus)
                 }
-                (None, None, None) => {
-                    server::tune::automatic(std::path::Path::new(&model), &mut tuned_width)
-                }
+                (None, None, None) => server::tune::automatic_for(
+                    std::path::Path::new(&model),
+                    &mut tuned_width,
+                    model_arch,
+                ),
             };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
@@ -3072,6 +3086,7 @@ fn serve<E: Engine>(
         st_term
             .shutting_down
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        st_term.interrupt_future_turn(true);
         for f in [
             &st_term.running,
             &st_term.idle,

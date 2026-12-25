@@ -129,6 +129,13 @@ pub fn launch(index: usize, line: &str) -> std::io::Result<()> {
         c.args(["/bin/sh", "-lc", line]);
         c
     };
+    if cfg!(target_os = "linux") {
+        let mut child = cmd.spawn()?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(());
+    }
     check_status(&mut cmd)
 }
 fn check_status(cmd: &mut Command) -> std::io::Result<()> {
