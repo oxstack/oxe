@@ -108,17 +108,19 @@ pub unsafe fn packed<const ROWS: usize>(
             if m == 1 {
                 let single = if code == 4 { oxe_w10_gu4 } else { oxe_w10_gu6 };
                 #[cfg(target_os = "linux")]
-                let single = if code == 6 && !crate::wave14_range() {
+                let single = if code == 6 && (sched::is_snapdragon() || !crate::wave14_range()) {
                     oxe_w10_gu6_base
                 } else {
                     single
                 };
                 #[cfg(target_os = "linux")]
-                let single = if code == 4 && ROWS == 512 && crate::wave14_range() {
-                    oxe_w13_gu4
-                } else {
-                    single
-                };
+                let single =
+                    if code == 4 && ROWS == 512 && crate::wave14_range() && !sched::is_snapdragon()
+                    {
+                        oxe_w13_gu4
+                    } else {
+                        single
+                    };
                 single(gate, up, acts[0], g[0], dst[0], (ROWS / 8) as i32);
             } else {
                 oxe_w10_lanes(

@@ -5805,7 +5805,7 @@ impl<E: Engine> Worker<E> {
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
                     }
-                    if p.fast_mode.is_turbo() && run.greedy {
+                    if run.greedy {
                         self.engine.set_copy_budget(
                             usize::try_from(p.n_predict)
                                 .unwrap_or(usize::MAX)

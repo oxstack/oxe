@@ -2890,13 +2890,17 @@ impl DsparkModel {
         &mut self,
         target_gguf: &Path,
     ) -> Result<Option<usize>, String> {
-        self.apply_draft_vocab(
-            target_gguf,
-            std::env::var("OXE_DSPARK_DRAFT_VOCAB")
-                .ok()
-                .as_deref()
-                .or(self.metal_q4.then_some("16384")),
-        )
+        let env_raw = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
+        let default_raw = if env_raw.is_none() && self.metal_q4 {
+            Some("16384")
+        } else if env_raw.is_none() && sched::is_snapdragon() {
+            // On Snapdragon Oryon CPU, Q4_K 16K draft head avoids Q2_K's ~40%
+            // acceptance drop on MiniCPM5 Q8_0 DSpark while keeping LM-head latency tiny.
+            Some("16384")
+        } else {
+            None
+        };
+        self.apply_draft_vocab(target_gguf, env_raw.as_deref().or(default_raw))
     }
 
     #[expect(clippy::manual_is_multiple_of)]
@@ -4571,6 +4575,7 @@ impl DsparkModel {
                                 && rem == 7
                                 && layer.ffn_down.act_type() == Some(ActType::Q8K)
                                 && !layer.ffn_down.is_ane()
+                                && !sched::is_snapdragon()
                                 && kernels_sys::minicpm5::expert_supported() =>
                             {
                                 Some((g, u))
@@ -12253,7 +12258,7 @@ impl DsparkDriver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || fusion || eng.relax_delta() > 0.,
+            adaptive || fusion || eng.relax_delta() > 0. || sched::is_snapdragon(),
         );
         if budget == 1 {
             self.guard.clear_probing();
@@ -12301,8 +12306,11 @@ impl DsparkDriver {
         let history = self.sam.tokens();
         let recent = &history[history.len().saturating_sub(16)..];
         // Horizon and fusion use timing-independent proposal schedules.
-        let use_route_price =
-            !adaptive && !fusion && self.cost_model.expert_bytes() != 0 && eng.relax_delta() == 0.0;
+        let use_route_price = !adaptive
+            && !fusion
+            && !sched::is_snapdragon()
+            && self.cost_model.expert_bytes() != 0
+            && eng.relax_delta() == 0.0;
         let route_price = use_route_price.then_some(RoutePrice {
             cost: &self.cost_model,
             recent,
@@ -12790,7 +12798,7 @@ impl DsparkDriver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || eng.relax_delta() > 0.,
+            adaptive || eng.relax_delta() > 0. || sched::is_snapdragon(),
         );
         if budget == 1 {
             self.guard.clear_probing();
@@ -15639,22 +15647,27 @@ impl DFlash2Vocab {
     /// (`target_n_vocab >= 100_000`, e.g. Qwen4 `248,320` -> `21.2 MiB` `Q4_K` vs `417 MiB` full head!)
     /// or when no external LM head is supplied.
     pub fn from_env_for_vocab(target_n_vocab: usize, has_external_lm_head: bool) -> Self {
+        let default_static = if sched::is_snapdragon() && target_n_vocab >= 200_000 {
+            16_384
+        } else {
+            DEFAULT_DFLASH2_STATIC_VOCAB
+        };
         match std::env::var("OXE_DFLASH2_VOCAB") {
             Ok(raw) => {
                 let s = raw.trim().to_ascii_lowercase();
                 if s.is_empty() || s == "auto" {
                     if target_n_vocab >= 100_000 || !has_external_lm_head {
-                        DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                        DFlash2Vocab::Static(default_static)
                     } else {
                         DFlash2Vocab::Full
                     }
                 } else if s == "q2k" || s == "q2_k" {
-                    DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                    DFlash2Vocab::Static(default_static)
                 } else if s == "full" || s == "0" {
                     if has_external_lm_head {
                         DFlash2Vocab::Full
                     } else {
-                        DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                        DFlash2Vocab::Static(default_static)
                     }
                 } else if let Ok(n) = s
                     .strip_suffix(":q2k")
@@ -15665,21 +15678,17 @@ impl DFlash2Vocab {
                     if n == 0 && has_external_lm_head {
                         DFlash2Vocab::Full
                     } else {
-                        DFlash2Vocab::Static(if n == 0 {
-                            DEFAULT_DFLASH2_STATIC_VOCAB
-                        } else {
-                            n
-                        })
+                        DFlash2Vocab::Static(if n == 0 { default_static } else { n })
                     }
                 } else if has_external_lm_head {
                     DFlash2Vocab::Full
                 } else {
-                    DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                    DFlash2Vocab::Static(default_static)
                 }
             }
             Err(_) => {
                 if target_n_vocab >= 100_000 || !has_external_lm_head {
-                    DFlash2Vocab::Static(DEFAULT_DFLASH2_STATIC_VOCAB)
+                    DFlash2Vocab::Static(default_static)
                 } else {
                     DFlash2Vocab::Full
                 }

@@ -8087,8 +8087,9 @@ impl<'a> Engine<'a> {
             || n > self.max_batch_rows
             || tokens.iter().any(|&t| t as usize >= d.n_vocab)
             || !self.split_loop_attn_invariant(pos, n - 1, MAX_LANES)
-            || self.fused_at(pos + n - 1, MAX_LANES)
-            || !self.tiled_at_lanes(pos + n - 1, MAX_LANES)
+            || (!sched::is_snapdragon() && self.fused_at(pos + n - 1, MAX_LANES))
+            || !(self.fused_at(pos + n - 1, MAX_LANES)
+                || self.tiled_at_lanes(pos + n - 1, MAX_LANES))
         {
             return None;
         }
@@ -8097,7 +8098,7 @@ impl<'a> Engine<'a> {
             return None;
         }
         #[cfg(feature = "npu-prefill")]
-        if self.npu_prefill.is_some() {
+        if self.npu_prefill.is_some() && !sched::is_snapdragon() {
             return None;
         }
         if n > self.lanes {
@@ -8674,7 +8675,11 @@ impl<'a> Engine<'a> {
                     } else {
                         min_rows
                     };
-                    self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= min_rows
+                    self.batch_npu
+                        && self.is_fast_mode()
+                        && !run.exact_copy
+                        && ms.n_seqs >= 2
+                        && active >= min_rows
                 } else {
                     self.plan.desc.n_expert == 0
                         && self.plan.desc.num_loops < 2
@@ -14865,7 +14870,9 @@ impl<'a> Engine<'a> {
             && n == 1
             && ((!self.cpm5_expert && placement.is_none())
                 || (self.cpm5_expert
-                    && self.split_wave2.unwrap_or(matches!(nt, 9..=12))
+                    && self
+                        .split_wave2
+                        .unwrap_or(matches!(nt, 9..=12) || (nt == 7 && sched::is_snapdragon()))
                     && !self.planar_active
                     && self.expert_arena.is_none()
                     && self.ws.sidecar.is_none()))

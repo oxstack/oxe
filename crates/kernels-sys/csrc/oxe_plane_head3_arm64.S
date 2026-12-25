@@ -14,24 +14,38 @@
     sdot v18.4s,v4.16b,v6.16b
     sdot v19.4s,v5.16b,v7.16b
 .endm
+.macro plane3_body name,keep=0
 .p2align 6
-OXE_FUNC_BEGIN(oxe_plane3_upper)
-OXE_SYM(oxe_plane3_upper):
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     fmov d20,d0
     movi v16.16b,#7
     movi v17.16b,#4
     movi v21.2d,#0
     mov w3,#8
-1:  prfm pldl1strm,[x0,#1152]
+1:
+.if \keep
+    prfm pldl1keep,[x0,#1152]
+.else
+    prfm pldl1strm,[x0,#1152]
+.endif
     ldr s22,[x1],#4
     movi v18.4s,#0
     movi v19.4s,#0
     .irp half,0,1
     .if \half
     ldr q0,[x0]
+    .if \keep
+    ldp q1,q2,[x0,#16]
+    .else
     ldnp q1,q2,[x0,#16]
+    .endif
+    .else
+    .if \keep
+    ldp q0,q1,[x0]
     .else
     ldnp q0,q1,[x0]
+    .endif
     ldr q2,[x0,#32]
     .endif
     add x0,x0,#48
@@ -70,5 +84,11 @@ OXE_SYM(oxe_plane3_upper):
     fmul d0,d2,d20
     fmadd d0,d21,d1,d0
     ret
-OXE_FUNC_END(oxe_plane3_upper)
+OXE_FUNC_END(\name)
+.endm
+plane3_body oxe_plane3_upper,0
+#ifdef __linux__
+plane3_body oxe_plane3_upper_keep,1
+#endif
+.purgem plane3_body
 OXE_STACK_NOTE

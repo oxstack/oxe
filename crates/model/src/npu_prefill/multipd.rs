@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::Placement;
-#[cfg(any(feature = "npu-device", test))]
+#[cfg(test)]
 use super::HOT_TIER_PD_CAP;
 
 #[cfg(any(feature = "npu-device", test))]
@@ -185,8 +185,21 @@ pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option
 }
 
 #[cfg(any(feature = "npu-device", test))]
+const DECODE_PRESSURE_RESERVE: usize = 2 << 30;
+
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn surplus(free: usize, working: usize) -> Option<usize> {
     free.checked_sub(working)?.checked_sub(3 << 30)
+}
+
+/// Hysteresis floor for post-prefill decode eviction (`1 GiB` below admission's
+/// `3 GiB` reserve) so a freshly admitted multi-PD W4A8 backend is not immediately
+/// evicted by routine KV/checkpoint allocation on 32 GiB hosts while preserving a
+/// hard `2 GiB` safety reserve under `MemorySwapMax=0`.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn surplus_decode(free: usize, working: usize) -> Option<usize> {
+    free.checked_sub(working)?
+        .checked_sub(DECODE_PRESSURE_RESERVE)
 }
 
 #[cfg(test)]
@@ -206,6 +219,15 @@ fn pressure_admission_and_decode_release() {
     assert_eq!(surplus(12 * g, 9 * g), Some(0));
     assert_eq!(surplus(12 * g - 1, 9 * g), None);
     assert_eq!(surplus(host, usize::MAX), None);
+    assert_eq!(surplus_decode(11 * g, 9 * g), Some(0));
+    assert_eq!(surplus_decode(11 * g - 1, 9 * g), None);
+    assert_eq!(surplus_decode(12 * g, 9 * g), Some(g));
+    let w4a8_cap = 2000usize << 20;
+    let w8_cap = 3200usize << 20;
+    let w4a8_tries: Vec<_> = session_attempts_with_pd_cap(Some(9 * g), w4a8_cap, 4).collect();
+    assert_eq!(w4a8_tries, vec![4, 3, 2, 1]);
+    let w8_tries: Vec<_> = session_attempts_with_pd_cap(Some(10 * g), w8_cap, 2).collect();
+    assert_eq!(w8_tries, vec![2, 1]);
 }
 
 #[cfg(feature = "npu-device")]
@@ -219,21 +241,33 @@ pub(super) fn live_dma_budget() -> Option<usize> {
 
 // Budget the full per-PD tier, including staging, dense weights and slab rounding.
 #[cfg(any(feature = "npu-device", test))]
-fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
-    let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 4);
+fn session_attempts_with_pd_cap(
+    budget: Option<usize>,
+    pd_cap: usize,
+    max_sessions: usize,
+) -> impl Iterator<Item = usize> {
+    let cap = max_sessions.clamp(1, 4);
+    let sessions = (budget.unwrap_or_default() / pd_cap.max(1)).clamp(1, cap);
     (1..=sessions).rev()
 }
 
+#[cfg(test)]
+fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
+    session_attempts_with_pd_cap(budget, HOT_TIER_PD_CAP, 4)
+}
+
 #[cfg(any(feature = "npu-device", test))]
-pub(super) fn prepare<T, R>(
+pub(super) fn prepare_with_pd_cap<T, R>(
     budget: Option<usize>,
+    pd_cap: usize,
+    max_sessions: usize,
     initial: T,
     session_count: impl Fn(&T) -> usize,
     open: impl Fn(usize) -> Result<T, String>,
     build: impl Fn(T) -> Result<R, String>,
 ) -> Result<R, String> {
     let mut initial = Some(initial);
-    for sessions in session_attempts(budget) {
+    for sessions in session_attempts_with_pd_cap(budget, pd_cap, max_sessions) {
         let backend = match initial.take() {
             Some(backend) if session_count(&backend) == sessions => Ok(backend),
             previous => {
@@ -254,6 +288,25 @@ pub(super) fn prepare<T, R>(
         }
     }
     unreachable!("at least one PD is attempted");
+}
+
+#[cfg(test)]
+pub(super) fn prepare<T, R>(
+    budget: Option<usize>,
+    initial: T,
+    session_count: impl Fn(&T) -> usize,
+    open: impl Fn(usize) -> Result<T, String>,
+    build: impl Fn(T) -> Result<R, String>,
+) -> Result<R, String> {
+    prepare_with_pd_cap(
+        budget,
+        HOT_TIER_PD_CAP,
+        4,
+        initial,
+        session_count,
+        open,
+        build,
+    )
 }
 
 // On X Plus the primary PD starts failing mappings around 2320 MiB.

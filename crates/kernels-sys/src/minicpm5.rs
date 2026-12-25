@@ -6,6 +6,10 @@ use crate::QType;
 unsafe extern "C" {
     fn oxe_cpm5_down_q4k_k512_1(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
     fn oxe_cpm5_down_q6k_k512_1(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q4k_k512_1_keep(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q6k_k512_1_keep(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
     fn oxe_cpm5_down_q4k_k512_np(w: *const u8, a: *const *const u8, y: *const *mut f32, m: usize);
     fn oxe_cpm5_down_q6k_k512_np(w: *const u8, a: *const *const u8, y: *const *mut f32, m: usize);
     fn oxe_cpm5_exp_q444_1(
@@ -16,6 +20,22 @@ unsafe extern "C" {
         y: *const *mut f32,
     );
     fn oxe_cpm5_exp_q446_1(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q444_1_keep(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q446_1_keep(
         g: *const u8,
         u: *const u8,
         d: *const u8,
@@ -105,9 +125,11 @@ pub(crate) unsafe fn down_1lane_slice(
     y: *mut f32,
     rows: usize,
 ) -> bool {
-    let leaf = match ty {
-        QType::Q4K => oxe_cpm5_down_q4k_k512_1,
-        QType::Q6K => oxe_cpm5_down_q6k_k512_1,
+    let leaf = match (ty, sched::is_snapdragon()) {
+        (QType::Q4K, true) => oxe_cpm5_down_q4k_k512_1_keep,
+        (QType::Q6K, true) => oxe_cpm5_down_q6k_k512_1_keep,
+        (QType::Q4K, false) => oxe_cpm5_down_q4k_k512_1,
+        (QType::Q6K, false) => oxe_cpm5_down_q6k_k512_1,
         _ => return false,
     };
     if rows < 8 || !rows.is_multiple_of(8) || !expert_supported() {
@@ -130,6 +152,14 @@ pub unsafe fn down(ty: QType, w: *const u8, a: &[*const u8], y: &[*mut f32]) -> 
         // SAFETY: validated pointer counts and caller-provided complete rows.
         unsafe {
             match (ty, a.len()) {
+                #[cfg(target_os = "linux")]
+                (QType::Q4K, 1) if sched::is_snapdragon() => {
+                    oxe_cpm5_down_q4k_k512_1_keep(w, a[0], y[0], 256)
+                }
+                #[cfg(target_os = "linux")]
+                (QType::Q6K, 1) if sched::is_snapdragon() => {
+                    oxe_cpm5_down_q6k_k512_1_keep(w, a[0], y[0], 256)
+                }
                 (QType::Q4K, 1) => oxe_cpm5_down_q4k_k512_1(w, a[0], y[0], 256),
                 (QType::Q6K, 1) => oxe_cpm5_down_q6k_k512_1(w, a[0], y[0], 256),
                 (QType::Q4K, m) => oxe_cpm5_down_q4k_k512_np(w, a.as_ptr(), y.as_ptr(), m),
@@ -156,6 +186,10 @@ pub unsafe fn expert(
     #[cfg(draft_asm)]
     if expert_supported() && a.len() == y.len() {
         let leaf = match (ty, a.len()) {
+            #[cfg(target_os = "linux")]
+            (QType::Q4K, 1) if sched::is_snapdragon() => oxe_cpm5_exp_q444_1_keep,
+            #[cfg(target_os = "linux")]
+            (QType::Q6K, 1) if sched::is_snapdragon() => oxe_cpm5_exp_q446_1_keep,
             (QType::Q4K, 1) => oxe_cpm5_exp_q444_1,
             (QType::Q6K, 1) => oxe_cpm5_exp_q446_1,
             (QType::Q4K, 2) => oxe_cpm5_exp_q444_2,

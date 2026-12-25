@@ -910,8 +910,13 @@ pub fn initial_device_session_count_with_w4a8(
             break;
         }
     }
+    let mem_3pd_floor = if w4a8_mode == oxn::wfmt::W4a8MoeMode::On {
+        9usize << 30
+    } else {
+        12usize << 30
+    };
     let mem_max_ns = match mem_avail_bytes {
-        Some(m) if m >= (12usize << 30) => 3,
+        Some(m) if m >= mem_3pd_floor => 3,
         Some(m) if m >= (10usize << 30) => 2,
         _ => 1,
     };
@@ -4832,23 +4837,59 @@ impl Prefill {
         let working = cfg.kv_reserve;
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
-        let spare = multipd::surplus(free, working).unwrap_or_default();
+        let snap_mini = plan.desc.arch == "minicpm5_moe" && sched::is_snapdragon();
+        let snap_mini_w4a8 = snap_mini && w4a8;
+        let spare = if snap_mini {
+            multipd::surplus_decode(free, working).unwrap_or_default()
+        } else {
+            multipd::surplus(free, working).unwrap_or_default()
+        };
         eprintln!(
             "oxe: prefill admission free={} MiB CPU+KV={} MiB DMA budget={} MiB",
             free >> 20,
             working >> 20,
             spare >> 20
         );
-        let budget = multipd::live_dma_budget().map(|bytes| {
-            let bytes = bytes.min(spare);
-            if full_hot {
-                bytes
-            } else {
-                bytes.min(3 * HOT_TIER_PD_CAP)
-            }
-        });
-        multipd::prepare(
+        // On Snapdragon MiniCPM5 W4A8, 4 PDs put 7 MoE layers on PD0 (`1,791 MiB < 2,176 MiB`
+        // `FIRST_PD_CAP`), packing all 4,347/4,347 experts (100% zero-copy resident) inside
+        // ~7.72 GiB DMA. On W8, 3200 MiB/PD prevents unnecessary drops to 1 PD on 32 GiB
+        // hosts. When `/dev/dma_heap/system` backs rpcmem, `spare` already accounts for
+        // CPU weights + KV + 2 GiB safety reserve, so do not double-subtract HOST_RESERVE.
+        let pd_cap = if snap_mini_w4a8 {
+            2000 << 20
+        } else if snap_mini {
+            3200 << 20
+        } else {
+            HOT_TIER_PD_CAP
+        };
+        let max_sessions = if snap_mini_w4a8 {
+            4
+        } else if snap_mini {
+            // Keep W8 MiniCPM5 at 2 PDs (~6 GiB DMA) so prefaulted weights + DMA stay well
+            // above the 2 GiB decode-pressure floor and never trigger mid-session eviction.
+            2
+        } else if full_hot {
+            4
+        } else {
+            3
+        };
+        let has_system_dma_heap = std::path::Path::new("/dev/dma_heap/system").exists();
+        let budget = if snap_mini && has_system_dma_heap {
+            Some(spare)
+        } else {
+            multipd::live_dma_budget().map(|bytes| {
+                let bytes = bytes.min(spare);
+                if full_hot {
+                    bytes
+                } else {
+                    bytes.min(3 * HOT_TIER_PD_CAP)
+                }
+            })
+        };
+        multipd::prepare_with_pd_cap(
             budget,
+            pd_cap,
+            max_sessions,
             backend,
             |backend| backend.sessions(),
             |sessions| {
@@ -4922,6 +4963,60 @@ impl Prefill {
         let vtcm_bytes = backend.vtcm_bytes() as usize;
         if ns == 0 || ns > 8 {
             return Err("npu prefill: backend session count must be 1..=8".into());
+        }
+        #[cfg(target_os = "linux")]
+        if sched::is_snapdragon()
+            && ws.info.backing.starts_with("file")
+            && matches!(plan.desc.arch.as_str(), "minicpm5_moe" | "nanbeige")
+            && read_mem_available_bytes()
+                .is_some_and(|avail| avail as usize >= ws.arena.len().saturating_add(4 << 30))
+        {
+            // Parallel read-only clean page-cache prefault on high-RAM Snapdragon hosts
+            // (0 B anonymous RAM, 100% kernel-reclaimable clean page cache) so cold request #1
+            // prefill and token_embd lookups do not stall on lazy NVMe major page faults.
+            let base = ws.arena.base() as usize;
+            let len = ws.arena.len();
+            let w4a8_active = plan.desc.arch == "minicpm5_moe"
+                && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
+            let ranges: Vec<(usize, usize)> = if w4a8_active && len > (1usize << 30) {
+                // W4A8 packs all experts directly into rpcmem; touch only the head + tail
+                // dense/embedding/output regions (~1 GiB total).
+                vec![(0, 512usize << 20), (len - (512usize << 20), len)]
+            } else {
+                vec![(0, len)]
+            };
+            let n_workers = pack_cpus.len().clamp(1, 4);
+            std::thread::scope(|s| {
+                for &(r_start, r_end) in &ranges {
+                    let span = r_end.saturating_sub(r_start);
+                    if span == 0 {
+                        continue;
+                    }
+                    let chunk = span.div_ceil(n_workers);
+                    for wi in 0..n_workers {
+                        let lo = r_start + wi * chunk;
+                        let hi = (lo + chunk).min(r_end);
+                        if lo >= hi {
+                            continue;
+                        }
+                        s.spawn(move || {
+                            // SAFETY: `[base + lo .. base + hi)` lies strictly inside the live
+                            // read-only `ws.arena` mapping for the duration of this scope.
+                            unsafe {
+                                let ptr = (base + lo) as *const u8;
+                                let mut off = 0usize;
+                                let bytes = hi - lo;
+                                let mut acc = 0u8;
+                                while off < bytes {
+                                    acc = acc.wrapping_add(std::ptr::read_volatile(ptr.add(off)));
+                                    off += 4096;
+                                }
+                                std::hint::black_box(acc);
+                            }
+                        });
+                    }
+                }
+            });
         }
         let moe_ycol_cap =
             ns == 3 && plan.desc.arch == "minicpm5_moe" && backend.supports_moe_ycol();
@@ -6331,8 +6426,15 @@ impl Prefill {
         #[cfg(feature = "npu-device")]
         let mirror_budget = || {
             if guarded_dma {
+                let use_decode_reserve = sched::is_snapdragon();
                 multipd::available_after_weights(margins)
-                    .and_then(|free| multipd::surplus(free, cfg.kv_reserve))
+                    .and_then(|free| {
+                        if use_decode_reserve {
+                            multipd::surplus_decode(free, cfg.kv_reserve)
+                        } else {
+                            multipd::surplus(free, cfg.kv_reserve)
+                        }
+                    })
                     .unwrap_or_default()
             } else {
                 usize::MAX
@@ -18554,6 +18656,6 @@ pub fn host_headroom() -> Option<usize> {
 #[cfg(feature = "npu-device")]
 pub fn decode_under_pressure(weights: &WeightStore, kv: usize) -> bool {
     multipd::available_after_weights(multipd::weight_margins(weights))
-        .and_then(|free| multipd::surplus(free, kv))
+        .and_then(|free| multipd::surplus_decode(free, kv))
         .is_none()
 }

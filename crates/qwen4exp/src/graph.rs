@@ -1694,10 +1694,22 @@ impl Drop for PinCpuGuard {
     }
 }
 
-/// On Snapdragon, reserve the wide team for full 64-token prefill panels.
+/// On Snapdragon, reserve the wide team for full 64-token prefill panels, except
+/// on the 8-core X Plus quiet split (6 decode / 7 verify) where both teams already
+/// span both L2 clusters and speculative verify / verbatim copy (`T >= 4`) benefit
+/// directly from all 7 quiet cores.
 #[inline]
 pub fn active_threads(n_tokens: usize, dec_threads: usize, verify_threads: usize) -> usize {
-    if n_tokens >= if sched::is_snapdragon() { 64 } else { 3 } {
+    let wide_min = if sched::is_snapdragon() {
+        if dec_threads == 6 && verify_threads == 7 {
+            4
+        } else {
+            64
+        }
+    } else {
+        3
+    };
+    if n_tokens >= wide_min {
         verify_threads
     } else {
         dec_threads
@@ -5025,5 +5037,21 @@ fn latin_head_replay_interleaved() {
             };
             assert_eq!(scores[i].to_bits(), expected.to_bits());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn active_threads_xplus_quiet_split_uses_wide_team_from_four_tokens() {
+    if sched::is_snapdragon() {
+        assert_eq!(active_threads(1, 6, 7), 6);
+        assert_eq!(active_threads(3, 6, 7), 6);
+        assert_eq!(active_threads(4, 6, 7), 7);
+        assert_eq!(active_threads(24, 6, 7), 7);
+        assert_eq!(active_threads(24, 8, 10), 8);
+        assert_eq!(active_threads(64, 8, 10), 10);
+    } else {
+        assert_eq!(active_threads(2, 6, 7), 6);
+        assert_eq!(active_threads(3, 6, 7), 7);
     }
 }

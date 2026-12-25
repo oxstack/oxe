@@ -1395,7 +1395,13 @@ static inline void qwen4_dequant_q40_row(const uint8_t * src, float * dst, int64
 }
 
 static inline __attribute__((always_inline)) void fg_prfm_l1strm(const void * p) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__linux__)
+    if (fuse_is_snapdragon_oryon()) {
+        asm volatile("prfm pldl1keep, [%0]" :: "r"(p));
+    } else {
+        asm volatile("prfm pldl1strm, [%0]" :: "r"(p));
+    }
+#elif defined(__aarch64__)
     asm volatile("prfm pldl1strm, [%0]" :: "r"(p));
 #else
     __builtin_prefetch(p, 0, 0);
@@ -1414,6 +1420,9 @@ static inline void fg_prfm_kv_row(const void * p, size_t bytes) {
 extern "C" bool oxe_w6_split_quant();
 extern "C" void oxe_w10_gu4(const void *, const void *, const void *, float *, void *, int);
 extern "C" decltype(oxe_w10_gu4) oxe_w10_gu6;
+#ifdef __linux__
+extern "C" decltype(oxe_w10_gu4) oxe_w10_gu6_base;
+#endif
 extern "C" void oxe_w10_lanes(int, const void *, const void *, const void *const *,
                               float *const *, float *const *, void *const *, int, int);
 extern "C" void fg_w9_qk2(const uint8_t *, const uint8_t *, const void *, const void *, void *, uint32_t);
@@ -5585,7 +5594,12 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
                 if (j != i) gates[j] = nullptr;
             }
             if (m == 1) {
-                (wg->type == GGML_TYPE_Q4_K ? oxe_w10_gu4 : oxe_w10_gu6)(
+#if defined(__linux__) && defined(__aarch64__)
+                auto * gu6 = fuse_is_snapdragon_oryon() ? oxe_w10_gu6_base : oxe_w10_gu6;
+#else
+                auto * gu6 = oxe_w10_gu6;
+#endif
+                (wg->type == GGML_TYPE_Q4_K ? oxe_w10_gu4 : gu6)(
                     gates[i], ups[i], a[0], act.data(), out[0], 64);
                 continue;
             }

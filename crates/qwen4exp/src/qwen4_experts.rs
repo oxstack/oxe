@@ -2254,6 +2254,12 @@ impl SpecPrefetcher {
         if next_pool.all_warm {
             return 0;
         }
+        // At high partial residency (>= 180/256 experts/layer) on Snapdragon, speculative
+        // P1 NVMe prefetches are mostly unused (~69% waste) and stall demand misses on the
+        // single background I/O worker.
+        if sched::is_snapdragon() && next_pool.n >= 180 && next_pool.n < EXPERTS {
+            return 0;
+        }
         let mut budget = if next_pool.n == EXPERTS {
             if cur_misses >= 6 {
                 0
@@ -2428,8 +2434,11 @@ impl SpecPrefetcher {
         }
 
         // P2: 1-hit transitions keyed by topic-specific cold experts (`cold_targets`).
+        // On high-residency Snapdragon hosts (quota >= 160), avoid clogging the single NVMe
+        // io_uring worker with low-confidence 1-hit / recent speculative reads (>70% waste).
+        let skip_low_conf_spec = sched::is_snapdragon() && np.n >= 160;
         let mut cold_trans_hits = 0usize;
-        if !in_backoff && n_cands < budget {
+        if !skip_low_conf_spec && !in_backoff && n_cands < budget {
             for &ec in cold_targets {
                 let eu = ec as usize;
                 if eu >= EXPERTS {
@@ -2445,7 +2454,11 @@ impl SpecPrefetcher {
         // P3: Recent history at Layer `l+1` — only for multi-token verify batches (where step
         // s-1's experts rotated out of Window) or when cross-layer transitions had zero signal
         // yet (cold start), so we never backfill high-confidence decode hits with stale tokens.
-        if !in_backoff && n_cands < budget && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0)) {
+        if !skip_low_conf_spec
+            && !in_backoff
+            && n_cands < budget
+            && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0))
+        {
             let rlen = (self.recent_len[next_l] as usize).min(TOP_K);
             for &re in &self.recent[next_l][..rlen] {
                 try_add(re, &mut cands, &mut n_cands);
@@ -2453,7 +2466,12 @@ impl SpecPrefetcher {
         }
 
         // P4: Remaining 1-hit anchor transitions (`conf == 1`) only when no stronger signal fired.
-        if !in_backoff && n_cands < budget && n_hi == 0 && cold_trans_hits == 0 {
+        if !skip_low_conf_spec
+            && !in_backoff
+            && n_cands < budget
+            && n_hi == 0
+            && cold_trans_hits == 0
+        {
             for &ea in &anchor[..alen] {
                 let eu = ea as usize;
                 if eu >= EXPERTS {
@@ -2602,11 +2620,12 @@ impl SpinBarrier {
     fn wait(&self, nth: usize) {
         static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let spins = *SPINS.get_or_init(|| {
+            let default_spins = if sched::is_snapdragon() { 65_536 } else { 2048 };
             std::env::var("OXE_QWEN4_SPINS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .filter(|&v| v <= 65536)
-                .unwrap_or(2048)
+                .filter(|&v| v <= 65_536)
+                .unwrap_or(default_spins)
         });
         self.wait_park(nth, spins);
     }
@@ -3677,7 +3696,9 @@ impl Qwen4Experts {
 
         let stq = crate::stq::Sidecar::new(weights, model_path)?;
         let os_floor_for = |available: u64| {
-            if available >= (16u64 << 30) {
+            if sched::is_snapdragon() && available >= (14u64 << 30) {
+                1024u64 << 20
+            } else if available >= (16u64 << 30) {
                 2304u64 << 20
             } else {
                 2816u64 << 20
@@ -4254,7 +4275,8 @@ impl Qwen4Experts {
             io_thread: Some(io_thread),
             prewarm: Arc::new(PrewarmCtl {
                 #[cfg(target_os = "linux")]
-                streamed_x_plus: streamed_width.is_some() && quota < EXPERTS,
+                streamed_x_plus: (streamed_width.is_some() || sched::is_snapdragon())
+                    && quota < EXPERTS,
                 ..PrewarmCtl::new()
             }),
             prewarm_thread: None,
@@ -4346,6 +4368,13 @@ impl Qwen4Experts {
 
     pub fn is_fully_resident(&self) -> bool {
         self.quota_per_layer >= EXPERTS
+    }
+
+    /// True when Zipfian expert residency is high enough (`>= 180/256`, ~95%+ routed hits in RAM)
+    /// that wide speculative verification and native MTP trees avoid NVMe thrash on 32 GiB hosts.
+    #[inline]
+    pub fn is_high_resident(&self) -> bool {
+        self.quota_per_layer >= 180
     }
 
     /// Only the streamed Q4_K_S expert layout cleared the v73 prefill audit.
@@ -7086,28 +7115,47 @@ impl Qwen4Experts {
         }
     }
 
-    /// Cached rpcmem on Linux Oryon. The caller owns a mapped, 64-byte
-    /// aligned range until the device submission or worker barrier.
+    /// Clean CPU->DMA cache lines in cached rpcmem without evicting from L1 (`dc cvac`).
+    /// Callers must follow one or more ranges with [`Self::dcache_dsb`] before submitting
+    /// or signaling peers across a barrier.
     #[cfg(feature = "npu-prefill")]
-    unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
+    #[inline]
+    unsafe fn clean_dcache_range_no_dsb(ptr: *const u8, bytes: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            if Self::sync_moe_banks_enabled() {
-                debug_assert_eq!(ptr.addr() % 64, 0);
-                for offset in (0..bytes).step_by(64) {
-                    std::arch::asm!("dc civac, {}", in(reg) ptr.add(offset), options(nostack));
-                }
-                std::arch::asm!("dsb sy", options(nostack));
+            if bytes == 0 || !Self::sync_moe_banks_enabled() {
+                return;
+            }
+            let start = ptr.addr() & !63usize;
+            let end = ptr.addr().saturating_add(bytes).next_multiple_of(64);
+            let mut addr = start;
+            while addr < end {
+                std::arch::asm!("dc cvac, {}", in(reg) addr, options(nostack));
+                addr += 64;
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = (ptr, bytes);
     }
 
-    /// Invalidate only the active row-pairs of one 32-row HMX output tile in
-    /// parallel across worker threads right before `unpack_expert_y_tile`.
+    /// Complete all preceding `dc cvac` / `dc civac` operations issued on this core.
     #[cfg(feature = "npu-prefill")]
-    unsafe fn sync_expert_y_tile(src_y: *const u16, np: usize, rt: usize) {
+    #[inline]
+    unsafe fn dcache_dsb() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if Self::sync_moe_banks_enabled() {
+                std::arch::asm!("dsb sy", options(nostack));
+            }
+        }
+    }
+
+    /// Invalidate only the active row-pairs of one 32-row HMX output tile (`dc civac`)
+    /// without issuing a per-tile `dsb sy`; callers emit a single [`Self::dcache_dsb`]
+    /// per worker per wave before unpacking.
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    unsafe fn invalidate_expert_y_tile_no_dsb(src_y: *const u16, np: usize, rt: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             if !Self::sync_moe_banks_enabled() {
@@ -7129,7 +7177,6 @@ impl Qwen4Experts {
                     std::arch::asm!("dc civac, {}", in(reg) line.add(64), options(nostack));
                 }
             }
-            std::arch::asm!("dsb sy", options(nostack));
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = (src_y, np, rt);
@@ -7147,6 +7194,7 @@ impl Qwen4Experts {
             }
             self.barrier.wait(nth);
         }
+        let mut wrote_dma = false;
         if w.is_w4a8 {
             const W_CHUNKS: usize = 4;
             let copy_parts = w.w4a8_copies.len() * W_CHUNKS;
@@ -7162,15 +7210,16 @@ impl Qwen4Experts {
                     let ch = part % W_CHUNKS;
                     let lo = W4A8_EXP_BYTES * ch / W_CHUNKS;
                     let hi = W4A8_EXP_BYTES * (ch + 1) / W_CHUNKS;
-                    std::ptr::copy_nonoverlapping(
-                        (src_addr as *const u8).add(lo),
-                        (dst_addr as *mut u8).add(lo),
-                        hi - lo,
-                    );
+                    let dst = (dst_addr as *mut u8).add(lo);
+                    std::ptr::copy_nonoverlapping((src_addr as *const u8).add(lo), dst, hi - lo);
+                    Self::clean_dcache_range_no_dsb(dst, hi - lo);
+                    wrote_dma = true;
                 } else {
                     let p = part - copy_parts;
                     let task = w.w4a8_packs[p / 3];
                     let mat = p % 3;
+                    let (moff, mlen) = w4a8_mat_range(mat);
+                    let dst = (task.dst_addr as *mut u8).add(moff);
                     if let Some((_, bank_addr, _)) = task.bank_cache {
                         let bank_ptr = bank_addr as *mut u8;
                         pack_expert_mat_to_w4a8(
@@ -7179,12 +7228,7 @@ impl Qwen4Experts {
                             bank_ptr,
                             mat,
                         );
-                        let (moff, mlen) = w4a8_mat_range(mat);
-                        std::ptr::copy_nonoverlapping(
-                            bank_ptr.add(moff),
-                            (task.dst_addr as *mut u8).add(moff),
-                            mlen,
-                        );
+                        std::ptr::copy_nonoverlapping(bank_ptr.add(moff), dst, mlen);
                     } else {
                         pack_expert_mat_to_w4a8(
                             g,
@@ -7193,6 +7237,8 @@ impl Qwen4Experts {
                             mat,
                         );
                     }
+                    Self::clean_dcache_range_no_dsb(dst, mlen);
+                    wrote_dma = true;
                 }
             }
         } else {
@@ -7208,11 +7254,14 @@ impl Qwen4Experts {
                 let ch = part % W_CHUNKS;
                 let lo = bytes * ch / W_CHUNKS;
                 let hi = bytes * (ch + 1) / W_CHUNKS;
+                let dst = st.w.ptr.add(off + lo);
                 std::ptr::copy_nonoverlapping(
                     sh.b_wave_entries[group % 2][local].ptr.add(lo),
-                    st.w.ptr.add(off + lo),
+                    dst,
                     hi - lo,
                 );
+                Self::clean_dcache_range_no_dsb(dst, hi - lo);
+                wrote_dma = true;
             }
         }
         if !w.gather_rows {
@@ -7226,16 +7275,21 @@ impl Qwen4Experts {
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
                 let pairs = &sh.b_pairs[start + local];
-                if !Self::pack_expert_x_tile(
-                    c.src,
-                    c.src_nb2,
-                    pairs,
-                    rt,
-                    st.x.ptr.add(w.x_offs[wi]).cast(),
-                ) {
+                let dst_x = st.x.ptr.add(w.x_offs[wi]).cast::<u16>();
+                if !Self::pack_expert_x_tile(c.src, c.src_nb2, pairs, rt, dst_x) {
                     w.failed.store(true, Release);
+                } else {
+                    const TILE_BYTES: usize = (N_EMBD / 32) * 1024 * 2;
+                    Self::clean_dcache_range_no_dsb(
+                        st.x.ptr.add(w.x_offs[wi] + rt * TILE_BYTES),
+                        TILE_BYTES,
+                    );
+                    wrote_dma = true;
                 }
             }
+        }
+        if wrote_dma {
+            Self::dcache_dsb();
         }
         self.barrier.wait(nth);
         if ith == 0 {
@@ -7293,7 +7347,8 @@ impl Qwen4Experts {
                 } else {
                     descriptors
                 };
-                Self::sync_moe_bank(st.d.ptr.add(d_rel), bytes);
+                Self::clean_dcache_range_no_dsb(st.d.ptr.add(d_rel), bytes);
+                Self::dcache_dsb();
             }
             // The planner alternates disjoint X/Y/D and cold-weight banks.
             // Defer the even bank only when its partner will be staged before
@@ -7374,22 +7429,33 @@ impl Qwen4Experts {
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
-            loop {
-                let ti = w.next_unpack.fetch_add(1, Relaxed);
-                if ti >= total_tiles {
-                    break;
+            if ith < total_tiles {
+                for ti in (ith..total_tiles).step_by(nth) {
+                    let (wi, rt) = w.tiles[ti];
+                    let local = w.locals[wi];
+                    let pairs = &sh.b_pairs[start + local];
+                    let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                    Self::invalidate_expert_y_tile_no_dsb(y_ptr, pairs.len(), rt);
                 }
-                let (wi, rt) = w.tiles[ti];
-                let local = w.locals[wi];
-                let pairs = &sh.b_pairs[start + local];
-                let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
-                Self::sync_expert_y_tile(y_ptr, pairs.len(), rt);
-                if !Self::unpack_expert_y_tile(y_ptr, pairs, rt, c.dst.cast(), c.dst_nb1, c.dst_nb2)
-                {
-                    (&*self.npu.unwrap())
-                        .moe_unpack_failures
-                        .fetch_add(1, Relaxed);
-                    w.failed.store(true, Release);
+                Self::dcache_dsb();
+                for ti in (ith..total_tiles).step_by(nth) {
+                    let (wi, rt) = w.tiles[ti];
+                    let local = w.locals[wi];
+                    let pairs = &sh.b_pairs[start + local];
+                    let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                    if !Self::unpack_expert_y_tile(
+                        y_ptr,
+                        pairs,
+                        rt,
+                        c.dst.cast(),
+                        c.dst_nb1,
+                        c.dst_nb2,
+                    ) {
+                        (&*self.npu.unwrap())
+                            .moe_unpack_failures
+                            .fetch_add(1, Relaxed);
+                        w.failed.store(true, Release);
+                    }
                 }
             }
         }
@@ -9278,18 +9344,22 @@ impl Qwen4Experts {
                             if let Some(st_x) = gather_st_x {
                                 // Pack `[nt, N_EMBD]` row-major fp16 once across all threads before
                                 // wave 0 submits (`launch_moe_wave` provides the join barrier).
+                                let mut wrote_x = false;
                                 for t in t0..t1 {
                                     if skip_active && skip_mask[t] != 0 {
                                         continue;
                                     }
                                     let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                                    if !Self::pack_moe_x_rowmajor_row(
-                                        x,
-                                        N_EMBD,
-                                        st_x.add(t * N_EMBD),
-                                    ) {
+                                    let dst_row = st_x.add(t * N_EMBD);
+                                    if !Self::pack_moe_x_rowmajor_row(x, N_EMBD, dst_row) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    } else {
+                                        Self::clean_dcache_range_no_dsb(dst_row.cast(), N_EMBD * 2);
+                                        wrote_x = true;
                                     }
+                                }
+                                if wrote_x {
+                                    Self::dcache_dsb();
                                 }
                             }
                             if !(*self.sh.get()).moe_waves.is_empty() {
@@ -9297,6 +9367,8 @@ impl Qwen4Experts {
                             }
                         }
 
+                        #[cfg(feature = "npu-prefill")]
+                        let mut wrote_steal_x = false;
                         for t in t0..t1 {
                             if skip_active && skip_mask[t] != 0 {
                                 if skip_zero_here {
@@ -9319,15 +9391,19 @@ impl Qwen4Experts {
                             #[cfg(feature = "npu-prefill")]
                             if is_prep_steal {
                                 if let Some(st_x) = gather_st_x {
-                                    if !Self::pack_moe_x_rowmajor_row(
-                                        x,
-                                        N_EMBD,
-                                        st_x.add(t * N_EMBD),
-                                    ) {
+                                    let dst_row = st_x.add(t * N_EMBD);
+                                    if !Self::pack_moe_x_rowmajor_row(x, N_EMBD, dst_row) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    } else {
+                                        Self::clean_dcache_range_no_dsb(dst_row.cast(), N_EMBD * 2);
+                                        wrote_steal_x = true;
                                     }
                                 }
                             }
+                        }
+                        #[cfg(feature = "npu-prefill")]
+                        if wrote_steal_x {
+                            Self::dcache_dsb();
                         }
                         self.barrier.wait(nth);
 
@@ -10047,6 +10123,7 @@ struct MoeWave {
     tiles: Vec<(usize, usize)>,
     next_copy: AtomicUsize,
     next_tile: AtomicUsize,
+    #[allow(dead_code)]
     next_unpack: AtomicUsize,
     failed: std::sync::atomic::AtomicBool,
 }

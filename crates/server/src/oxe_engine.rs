@@ -1810,12 +1810,47 @@ fn dense_copy_width(width: usize, pos: usize, locked: bool, m2: impl FnOnce() ->
 }
 
 fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
+    let xplus = sched::is_snapdragon() && !crate::cpu_pools::x1_elite();
+    nanbeige_decode_config_for(cfg, xplus)
+}
+
+fn nanbeige_decode_config_for(
+    cfg: crate::engine::FastConfig,
+    xplus: bool,
+) -> model::engine::FastModeV2Config {
     let cascade = cfg.loop1_cascade && !cfg.loop1_deferred;
     model::engine::FastModeV2Config {
+        relax_delta: if xplus {
+            if cfg.turbo {
+                1.25
+            } else {
+                0.85
+            }
+        } else {
+            0.0
+        },
+        gap_lock: if xplus {
+            if cfg.turbo {
+                cfg.gap_lock
+            } else {
+                3.5
+            }
+        } else {
+            0.0
+        },
         turbo_decode: cascade && cfg.turbo,
         fast_loop1_cascade: cascade,
+        fast_max_mid_chunks: 0,
         fast_vocab_cap: match cfg.fast_vocab_cap {
+            0 if xplus => {
+                if cfg.turbo {
+                    8_192
+                } else {
+                    16_384
+                }
+            }
             0 if !cfg.turbo => 32_768,
+            cap if xplus && cfg.turbo => cap.min(8_192),
             cap => cap,
         },
         ..model::engine::FastModeV2Config::strict()
@@ -1953,6 +1988,10 @@ impl OxeEngine {
             let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
+            let t1 = std::time::Instant::now();
+            let vteam =
+                self.eng
+                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             if !d
                 .copy_survivals
                 .is_high_confidence_exact(copy_src, match_len)
@@ -1960,11 +1999,14 @@ impl OxeEngine {
                 d.copy_survivals
                     .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             }
-            let t1 = std::time::Instant::now();
-            let vteam =
+            let xplus_fast_copy = sched::is_snapdragon()
+                && !crate::cpu_pools::x1_elite()
+                && self.eng.is_fast_mode()
+                && self.eng.relax_delta() > 0.0;
+            let (g, active) = if xplus_fast_copy {
                 self.eng
-                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
-            let (g, active) = if self.fast_replay
+                    .verify_with_survivals(vteam, &vt[..n], None, &surv[..n])
+            } else if self.fast_replay
                 && greedy
                 && prefer_wide
                 && copy_src == model::dflash::LinearCopySource::WorkspaceSam
@@ -1976,7 +2018,28 @@ impl OxeEngine {
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
-            let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
+            let a = if xplus_fast_copy {
+                let mut acc = 0usize;
+                while acc < k && acc + 1 < active {
+                    let tok = self.ws_sam_draft_buf[acc];
+                    let ok = if tok == g[acc] {
+                        true
+                    } else {
+                        let (pred_id, pred_val) = self.eng.gather_argmax_val(acc);
+                        self.eng
+                            .accepts_child(acc, acc + 1, tok, pred_id, pred_val)
+                            .is_some()
+                    };
+                    if ok {
+                        acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                acc
+            } else {
+                model::dflash::exact_copy_prefix(&vt[..n], &g[..active])
+            };
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -1987,7 +2050,11 @@ impl OxeEngine {
                 );
             }
             d.copy_survivals.observe(copy_src, k, a);
-            let surv_at_active = if active < n { surv[active] } else { 1.0 };
+            let surv_at_active = if active < n && active < surv.len() {
+                surv[active]
+            } else {
+                1.0
+            };
             let drop_layer = model::dflash::SpecCostModel::estimate_drop_layer(
                 n,
                 active,
@@ -1995,15 +2062,17 @@ impl OxeEngine {
                 d.cost_model.is_moe(),
                 self.eng.plan.desc.n_layer,
             );
-            d.cost_model.observe_verify_tree_with_drop(
-                n,
-                active,
-                0,
-                0,
-                drop_layer,
-                self.eng.plan.desc.n_layer,
-                verify_ms,
-            );
+            if n <= model::engine::MAX_LANES {
+                d.cost_model.observe_verify_tree_with_drop(
+                    n,
+                    active,
+                    0,
+                    0,
+                    drop_layer,
+                    self.eng.plan.desc.n_layer,
+                    verify_ms,
+                );
+            }
             let pending = d
                 .model
                 .kv_len()
@@ -2104,7 +2173,8 @@ impl OxeEngine {
             let rows = self
                 .copy_rows
                 .min(self.eng.n_ctx.saturating_sub(p))
-                .min(width);
+                .min(width)
+                .min(self.copy_budget);
             let sam_k_max = if ramp {
                 sam_k_max.min(rows.saturating_sub(1))
             } else {
@@ -2119,7 +2189,20 @@ impl OxeEngine {
             // Prefer a wide WorkspaceSam verbatim continuation before LiveSam
             // on turbo edit replay so shorter live occurrences cannot trigger
             // false rejections on warm edits (including the initial unlock step).
-            let burst_cap = if wide { rows - 1 } else { sam_k_max };
+            let burst_cap = if wide {
+                rows - 1
+            } else if ramp
+                && sched::is_snapdragon()
+                && d.depth >= single_cap
+                && self.copy_rows >= 64
+            {
+                self.copy_rows
+                    .min(self.eng.n_ctx.saturating_sub(p))
+                    .min(self.copy_budget)
+                    .saturating_sub(1)
+            } else {
+                sam_k_max
+            };
             let burst = ramp
                 && d.sam.len() == p
                 && wide_workspace_copy(
@@ -2214,11 +2297,16 @@ impl OxeEngine {
             let vteam =
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
+            let xplus_nano_relaxed = sched::is_snapdragon()
+                && !crate::cpu_pools::x1_elite()
+                && self.eng.is_fast_mode()
+                && self.eng.relax_delta() > 0.0;
             let mut g = [u32::MAX; 64];
-            let packed = if (wide
-                || (greedy
-                    && self.packed_replay
-                    && copy_src == model::dflash::LinearCopySource::WorkspaceSam))
+            let packed = if !xplus_nano_relaxed
+                && (wide
+                    || (greedy
+                        && (self.packed_replay || (sched::is_snapdragon() && burst))
+                        && copy_src == model::dflash::LinearCopySource::WorkspaceSam))
                 && n > 16
             {
                 self.eng.verify_nanbeige_copy(vteam, &vt[..n])
@@ -2240,14 +2328,40 @@ impl OxeEngine {
                     d.copy_survivals
                         .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
                 }
-                let (ids, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
+                let (ids, active) = if xplus_nano_relaxed {
+                    self.eng
+                        .verify_with_survivals(vteam, &vt[..n], None, &surv[..n])
+                } else {
+                    self.eng.verify_copy(vteam, &vt[..n], &surv[..n])
+                };
                 g[..active].copy_from_slice(&ids[..active]);
                 active
             };
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);
-            let a = model::dflash::exact_copy_prefix(&vt[..n], &g[..active]);
+            let a = if xplus_nano_relaxed {
+                let mut acc = 0usize;
+                while acc < k && acc + 1 < active {
+                    let tok = self.ws_sam_draft_buf[acc];
+                    let ok = if tok == g[acc] {
+                        true
+                    } else {
+                        let (pred_id, pred_val) = self.eng.gather_argmax_val(acc);
+                        self.eng
+                            .accepts_child(acc, acc + 1, tok, pred_id, pred_val)
+                            .is_some()
+                    };
+                    if ok {
+                        acc += 1;
+                    } else {
+                        break;
+                    }
+                }
+                acc
+            } else {
+                model::dflash::exact_copy_prefix(&vt[..n], &g[..active])
+            };
             self.eng.commit(a + 1);
             let t2 = std::time::Instant::now();
             let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -3859,17 +3973,25 @@ impl Engine for OxeEngine {
         // Short Nanbeige edits can already have a complete workspace
         // continuation. Keep the ordinary SAM priority before opening
         // an expanding live-copy window on Apple Linux.
-        if request.is_turbo() && !self.prefer_workspace {
+        let xplus_keep_fast_copy =
+            sched::is_snapdragon() && !crate::cpu_pools::x1_elite() && request.is_fast();
+        if (request.is_turbo() || xplus_keep_fast_copy) && !self.prefer_workspace {
             self.turbo_copy.get_or_insert_default();
         } else {
             self.turbo_copy = None;
         }
-        self.copy_rows = if request.is_fast() && !self.prefer_workspace {
+        let nanbeige_strict_copy =
+            sched::is_snapdragon() && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify);
+        self.copy_rows = if (request.is_fast() || nanbeige_strict_copy) && !self.prefer_workspace {
             64
         } else {
             0
         };
-        let mode = if copy { FastMode::Strict } else { request };
+        let mode = if copy && !xplus_keep_fast_copy {
+            FastMode::Strict
+        } else {
+            request
+        };
         self.packed_replay = self.prefer_workspace && mode.is_turbo();
         self.fast_replay &= mode.is_fast() && !mode.is_turbo();
         self.set_decode_mode(mode);
@@ -5827,14 +5949,26 @@ HugePages_Total:       0
         ] {
             let mut expected = model::engine::FastModeV2Config::strict();
             expected.fast_vocab_cap = cap;
-            assert_eq!(nanbeige_decode_config(cfg), expected);
-            let active = nanbeige_decode_config(FastConfig {
-                loop1_deferred: false,
-                ..cfg
-            });
+            assert_eq!(nanbeige_decode_config_for(cfg, false), expected);
+            let active = nanbeige_decode_config_for(
+                FastConfig {
+                    loop1_deferred: false,
+                    ..cfg
+                },
+                false,
+            );
             assert!(active.fast_loop1_cascade);
             assert_eq!(active.turbo_decode, cfg.turbo);
         }
+        let xplus_fast = nanbeige_decode_config_for(FastConfig::default_near_lossless(), true);
+        assert_eq!(xplus_fast.relax_delta, 0.85);
+        assert_eq!(xplus_fast.gap_lock, 3.5);
+        assert_eq!(xplus_fast.fast_max_mid_chunks, 0);
+        assert_eq!(xplus_fast.fast_vocab_cap, 16_384);
+        let xplus_turbo = nanbeige_decode_config_for(FastConfig::default_turbo(), true);
+        assert_eq!(xplus_turbo.relax_delta, 1.25);
+        assert_eq!(xplus_turbo.fast_max_mid_chunks, 0);
+        assert_eq!(xplus_turbo.fast_vocab_cap, 8_192);
     }
 
     #[test]
@@ -6182,21 +6316,39 @@ impl OxeEngine {
             }
             FastMode::NearLossless(cfg) => {
                 let caller_moe_min_k = cfg.moe_min_k;
+                let is_default_min_k = caller_moe_min_k == 0
+                    || (cfg.turbo
+                        && caller_moe_min_k
+                            == crate::engine::FastConfig::default_turbo().moe_min_k);
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let fixed = !cfg.turbo
                     && self.fixed_dspark_target()
                     && !(sched::is_snapdragon() && !crate::cpu_pools::x1_elite());
-                if self.fixed_dspark_target()
+                let xplus_mini = self.fixed_dspark_target()
                     && sched::is_snapdragon()
-                    && !crate::cpu_pools::x1_elite()
-                {
-                    // Preserve full mid-attention chunks on 2k prompts across :fast and :turbo,
-                    // and moderate :turbo pruning/relaxation so acceptance stays high on X Plus.
+                    && !crate::cpu_pools::x1_elite();
+                if xplus_mini {
+                    // Use consistent fixed-K routing (`moe_k_mid == moe_k_floor`) across solo
+                    // decode, neural verify, and 32-row workspace copies so `v2_batch` width
+                    // shifts never invalidate edit_warm replays, while preserving two-sided
+                    // HARD/TIGHT syntax/control locks and clean :strict < :fast < :turbo scaling.
                     cfg.fattn_mid_chunks = 0;
                     if cfg.turbo {
-                        cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.06);
-                        cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.08);
-                        cfg.relax_delta = cfg.relax_delta.min(0.85);
+                        if is_default_min_k {
+                            cfg.moe_min_k = 6;
+                        }
+                        cfg.moe_prune_tau = 0.035;
+                        cfg.moe_prune_tau_solo = 0.055;
+                        cfg.relax_delta = 1.35;
+                        cfg.gap_lock = 4.0;
+                    } else {
+                        if is_default_min_k {
+                            cfg.moe_min_k = 7;
+                        }
+                        cfg.moe_prune_tau = 0.035;
+                        cfg.moe_prune_tau_solo = 0.055;
+                        cfg.relax_delta = 1.05;
+                        cfg.gap_lock = 3.0;
                     }
                 }
                 // Preserve the router tail on eight-worker device DSpark.
@@ -6240,6 +6392,10 @@ impl OxeEngine {
                     v2.moe_min_k = cfg.moe_min_k;
                     v2.moe_k_mid = cfg.moe_min_k;
                     v2.moe_k_floor = cfg.moe_min_k;
+                    if xplus_mini && is_default_min_k {
+                        v2.moe_union_budget = 0;
+                        v2.moe_budget_lane_floor = 0;
+                    }
                 }
                 // Opt-in OXE_MINI_METAL_PRUNE=on uses L2-rescaled K=10 (:fast) /
                 // K=8 (:turbo) for default configs, while honoring fixed DSpark
