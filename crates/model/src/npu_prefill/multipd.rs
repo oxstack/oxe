@@ -291,7 +291,7 @@ pub(super) fn snap_mini_attempts(
     w4a8: bool,
     full_hot: Option<bool>,
     mirror_bytes: Option<usize>,
-) -> impl Iterator<Item = usize> {
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
     let (pd_cap, max_sessions) = match (w4a8, full_hot) {
         (true, Some(false)) => (2000 << 20, 3),
         (true, _) => (2000 << 20, 4),
