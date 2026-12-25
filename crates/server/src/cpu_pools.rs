@@ -113,16 +113,19 @@ fn select_pools(
     }
 }
 
-/// On the quiet eight-core profile MiniCPM5 decode benefits from keeping
-/// the seventh prefill worker. This does not apply to explicit or tuned teams.
+/// On the quiet eight-core profile MiniCPM5 and Nanbeige decode benefit from
+/// keeping the seventh quiet prefill worker (avoiding CPU 0 IRQ contention).
+/// This does not apply to explicit or tuned teams.
 fn model_pools(
     arch: Option<model::desc::Arch>,
     pools: (Vec<usize>, Option<Vec<usize>>),
 ) -> (Vec<usize>, Option<Vec<usize>>) {
     match pools {
         (decode, Some(wide))
-            if arch == Some(model::desc::Arch::MiniCpm5Moe)
-                && decode.len() == 6
+            if matches!(
+                arch,
+                Some(model::desc::Arch::MiniCpm5Moe | model::desc::Arch::Nanbeige)
+            ) && decode.len() == 6
                 && wide.len() == 7
                 && wide.starts_with(&decode)
                 && !wide.contains(&0) =>
@@ -138,13 +141,19 @@ fn mini_uses_all_quiet_cores_only_on_the_split_profile() {
     use model::desc::Arch;
     let wide = vec![4, 1, 5, 2, 6, 3, 7];
     let split = (wide[..6].to_vec(), Some(wide.clone()));
-    assert_eq!(model_pools(Some(Arch::Nanbeige), split.clone()), split);
+    assert_eq!(model_pools(None, split.clone()), split);
+    assert_eq!(model_pools(Some(Arch::Qwen3), split.clone()), split);
+    assert_eq!(
+        model_pools(Some(Arch::Nanbeige), split.clone()),
+        (wide.clone(), None)
+    );
     assert_eq!(
         model_pools(Some(Arch::MiniCpm5Moe), split),
         (wide.clone(), None)
     );
     let narrow = (wide[..6].to_vec(), None);
     assert_eq!(model_pools(Some(Arch::MiniCpm5Moe), narrow.clone()), narrow);
+    assert_eq!(model_pools(Some(Arch::Nanbeige), narrow.clone()), narrow);
 }
 
 fn elite_compatible(dt: &[u8]) -> bool {

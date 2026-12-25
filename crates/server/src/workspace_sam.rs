@@ -678,10 +678,24 @@ impl CompactSam {
     /// Count contiguous non-sentinel continuation tokens immediately following `ep`, capped at `max_len`.
     #[inline]
     fn avail_after(&self, anchor: &[u32], ep: usize, max_len: usize) -> usize {
+        self.avail_after_matched(anchor, ep, max_len, 0)
+    }
+
+    /// Count contiguous non-sentinel continuation tokens immediately following `ep`, capped at `max_len`.
+    /// Short 3-token rejected edges from another position only filter short/ambiguous matches
+    /// (`match_len < 12`), never vetoing long (`>= 12`-token) verbatim turn replays.
+    #[inline]
+    fn avail_after_matched(
+        &self,
+        anchor: &[u32],
+        ep: usize,
+        max_len: usize,
+        match_len: usize,
+    ) -> usize {
         let start = ep + 1;
         let end = start.saturating_add(max_len).min(self.tokens.len());
         let span = &self.tokens[start..end];
-        if self.rejected.is_empty() {
+        if self.rejected.is_empty() || match_len >= 12 {
             return span
                 .iter()
                 .position(|&t| t == TURN_SENTINEL)
@@ -733,7 +747,7 @@ impl CompactSam {
                     continue;
                 }
                 let ep = ep_u32 as usize;
-                let avail = self.avail_after(anchor, ep, max_len);
+                let avail = self.avail_after_matched(anchor, ep, max_len, cur_len);
                 if avail >= min_avail {
                     out.extend_from_slice(&self.tokens[ep + 1..ep + 1 + avail]);
                     return true;
@@ -792,7 +806,7 @@ impl CompactSam {
                     continue;
                 }
                 let ep = ep_u32 as usize;
-                let avail = self.avail_after(tail_tokens, ep, max_depth);
+                let avail = self.avail_after_matched(tail_tokens, ep, max_depth, cur_len);
                 if avail == 0 {
                     continue;
                 }

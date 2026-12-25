@@ -16,14 +16,10 @@
     sdot v30.4s, v17.16b, v25.4b[1]
     sdot v30.4s, v18.16b, v25.4b[2]
     sdot v30.4s, v19.16b, v25.4b[3]
-    // v25 is dead after its last dot. v28/v29 hold persistent
-    // high-bit masks in the Q5 single-token caller.
-    movi v25.4s, #0
-    sdot v25.4s, v20.16b, v26.4b[0]
-    sdot v25.4s, v21.16b, v26.4b[1]
-    sdot v25.4s, v22.16b, v26.4b[2]
-    sdot v25.4s, v23.16b, v26.4b[3]
-    add v30.4s, v30.4s, v25.4s
+    sdot v30.4s, v20.16b, v26.4b[0]
+    sdot v30.4s, v21.16b, v26.4b[1]
+    sdot v30.4s, v22.16b, v26.4b[2]
+    sdot v30.4s, v23.16b, v26.4b[3]
     scvtf v30.4s, v30.4s
     // Two rounding points per block. FMLA would change logits.
     fmul v30.4s, v30.4s, v27.4s
@@ -67,38 +63,35 @@ OXE_SYM(nemo_q8_\width):
     ldr x13, [x2, #56]
     movi v7.4s, #0
 .endif
-    // Exact 0-ULP replacement for fdiv by 127.0f across all 65,282 finite+inf BF16 values.
+.if \width == 1
+    // Exact 0-ULP replacement for fdiv by 127.0f across all 65,024 finite+inf BF16 values.
     movz x5, #0x0408
     movk x5, #0x8102, lsl #16
     movk x5, #0x2040, lsl #32
     movk x5, #0x3f80, lsl #48
     dup v31.2d, x5
-1:
-.if \width >= 2
-    prfm pldl1strm, [x0, #1024]
+.else
+    mov w5, #0x42fe0000 // 127.0f
+    dup v31.4s, w5
 .endif
+1:
     // Reconstruct four scale table entries directly from BF16 peaks.
     ldr d24, [x1], #8
     shll v24.4s, v24.4h, #16
+.if \width == 1
     fcvtl v28.2d, v24.2s
     fcvtl2 v29.2d, v24.4s
     fmul v28.2d, v28.2d, v31.2d
     fmul v29.2d, v29.2d, v31.2d
     fcvtn v24.2s, v28.2d
     fcvtn2 v24.4s, v29.2d
-.if \width >= 2
-    ldnp q16, q17, [x0]
-    ldnp q18, q19, [x0, #32]
-    prfm pldl1strm, [x0, #1088]
-    ldnp q20, q21, [x0, #64]
-    ldnp q22, q23, [x0, #96]
 .else
-    ldp q16, q17, [x0]
-    ldp q18, q19, [x0, #32]
-    ldp q20, q21, [x0, #64]
-    ldp q22, q23, [x0, #96]
+    fdiv v24.4s, v24.4s, v31.4s
 .endif
-    add x0, x0, #128
+    ldp q16, q17, [x0], #32
+    ldp q18, q19, [x0], #32
+    ldp q20, q21, [x0], #32
+    ldp q22, q23, [x0], #32
     accumulate x6, v0
 .if \width >= 2
     accumulate x7, v1

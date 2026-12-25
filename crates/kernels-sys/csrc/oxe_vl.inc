@@ -169,10 +169,10 @@ extern "C" bool oxe_w14_slice(int type, int k, float *out, const void *w, const 
     if (nc < 8 || nc % 8 || (k != 2048 && k != 2560 && k != 3072 && k != 4096) ||
         !oxe_w14_range() || !oxe_w6_split_quant()) return false;
 #ifdef __linux__
-    // Short K/V slices use the same assembly fold without streaming
-    // prefetch hints past the final record.
-    if (type == 4) (nc < 64 ? oxe_w14_q4_base : oxe_w14_q4)(k, out, w, x, nc);
-    else if (type == 6) (nc < 64 ? oxe_w14_q6_base : oxe_w14_q6)(k, out, w, x, nc);
+    // Oryon loses 1-2% (Q4_K) and 25-32% (Q6_K) with streaming prefetch hints
+    // on slices; match the dense Linux dispatch on _base unconditionally.
+    if (type == 4) oxe_w14_q4_base(k, out, w, x, nc);
+    else if (type == 6) oxe_w14_q6_base(k, out, w, x, nc);
 #else
     if (type == 4) oxe_w14_q4(k, out, w, x, nc);
     else if (type == 6) oxe_w14_q6(k, out, w, x, nc);
@@ -288,7 +288,9 @@ extern "C" void oxe_w10_lanes(int type, const void *gate, const void *up, const 
 #define OXE_VL_HAVE_Q80 1
 #endif
 
-// Outer loop bounds the live weight panel to roughly 128 KiB per core.
+// Outer loop bounds the live weight panel to roughly 512 KiB per core so
+// large-K Q6_K projections (e.g. K=10752) amortize activation interleaving
+// across multiple row groups while staying well inside shared L2.
 // Every tile traverses complete K rows in the original reduction order.
 // Keep the larger frame out of the narrow entry points.
 template<class Block, int Group, int K, void (*Leaf)(int, float * const *, const void *, const void * const *, int, int)>
@@ -297,7 +299,7 @@ static __attribute__((noinline)) int oxe_vl_panel(int n, float * const * s, cons
     if (nl <= OXE_VL_TILE || nl > OXE_VL_MAX_LANES || n <= 0 || n % K || nc <= 0 || nc % Group)
         return 0;
     const size_t nb = n / K;
-    const size_t groups = (128 * 1024) / (nb * sizeof(Block));
+    const size_t groups = (512 * 1024) / (nb * sizeof(Block));
     const int step = int(groups ? groups : 1) * Group;
     for (int r = 0; r < nc; ) {
         const int rows = nc - r < step ? nc - r : step;
