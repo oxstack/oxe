@@ -1602,7 +1602,7 @@ checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
 name = "fitq"
-version = "0.9.9"
+version = "0.10.0"
 dependencies = [
  "cc",
  "half",
@@ -4513,7 +4513,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-app"
-version = "0.9.9"
+version = "0.10.0"
 dependencies = [
  "gpui-component",
  "gpui-kit-assets",
@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-control"
-version = "0.9.9"
+version = "0.10.0"
 dependencies = [
  "fitq",
  "serde",
@@ -4538,7 +4538,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-gpui"
-version = "0.9.9"
+version = "0.10.0"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -5636,7 +5636,7 @@ checksum = "9d6a5ee0111f29595ffb95fc780133e0761a4482075b081b45b35a75aa526078"
 
 [[package]]
 name = "sched"
-version = "0.9.9"
+version = "0.10.0"
 dependencies = [
  "libc",
 ]

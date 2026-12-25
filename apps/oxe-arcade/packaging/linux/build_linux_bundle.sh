@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FILE_VERSION=v0.9.0 build_linux_bundle.sh ENGINE_ARCHIVE [DIST_DIR]
+# FILE_VERSION=v0.10.0 build_linux_bundle.sh ENGINE_ARCHIVE [DIST_DIR]
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)

@@ -2,13 +2,13 @@
 
 ## Homepage
 ### Code locally on Snapdragon and Mac
-Qwen4 handles warm edits at **140.15 tok/s** on Snapdragon X Elite and **167.39 tok/s** on Apple M4 Pro. Compare exact and speed modes on four chips.
+Qwen4 handles warm edits at **136.58 tok/s** on Snapdragon X Elite Linux and **165.34 tok/s** on Apple M4 Pro macOS. Compare exact and speed modes on four chips.
 
 [Explore oxe](/oxe)
 
 ## Hero
 ### Why choose oxe?
-Keep your code on your machine. Run Qwen4 at **64.3×** the warm edit throughput of llama.cpp on Snapdragon X Elite, or switch to lossless `:strict` and still get **58.52×**.
+Keep your code on your machine. Run Qwen4 at **62.65×** the warm edit throughput of llama.cpp on Snapdragon X Elite Linux, or stay in lossless `:strict` mode at **61.67×** with zero swap and zero proprietary vendor SDKs.
 
 - [Compare results](#benchmarks)
 - [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/latest/download/OXE-Arcade-darwin-aarch64.dmg)
@@ -19,36 +19,35 @@ Keep your code on your machine. Run Qwen4 at **64.3×** the warm edit throughput
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit |
 |---|---|---:|---:|---:|---:|---:|
-| Snapdragon X Elite · Qwen4-35B-A3B | oxe :strict | 390.47 (6.84×) | 33.74 (15.55×) | 43.20 (19.55×) | 88.36 (40.53×) | 127.57 (58.52×) |
-| Speed mode | oxe :fast/:turbo | 380.68 :turbo | 44.90 (20.69×) :fast | 53.21 (24.08×) :turbo | 113.77 (52.19×) :turbo | 140.15 (64.29×) :turbo |
+| Snapdragon X Elite · Qwen4-35B-A3B | oxe :strict | 387.66 (6.79×) | 32.78 (15.11×) | 45.25 (20.48×) | 93.41 (42.85×) | 134.43 (61.67×) |
+| Speed mode | oxe :fast/:turbo | 397.83 (6.97×) :turbo | 43.61 (20.10×) :fast | — | 126.82 (58.17×) :fast | 136.58 (62.65×) :turbo |
 | 32 GiB · Linux · UD-Q4_K_S | llama.cpp v1.2.0 | 57.11 | 2.17 | 2.21 | 2.18 | 2.18 |
-| Snapdragon X Elite · MiniCPM5-15B-A2.5B | oxe :strict | 710.93 (7.02×) | 60.15 (12.58×) | 50.87 (10.30×) | 91.11 (19.51×) | 166.22 (35.59×) |
-| Speed mode | oxe :fast/:turbo | 970.30 (9.57×) :fast | 68.31 (14.29×) :turbo | 64.96 (13.15×) :fast | 92.24 (19.75×) :turbo | 209.11 (44.78×) :fast |
+| Snapdragon X Elite · MiniCPM5-15B-A2.5B | oxe :strict | 815.55 (8.05×) | 62.32 (13.04×) | 50.17 (10.16×) | 54.61 (11.69×) | 228.08 (48.84×) |
+| Speed mode | oxe :fast/:turbo | 997.73 (9.85×) :turbo | 70.36 (14.72×) :turbo | 82.73 (16.75×) :turbo | 115.88 (24.81×) :turbo | — |
 | 32 GiB · Linux · Q4_K_M + DSpark | llama.cpp v1.2.0 | 101.34 | 4.78 | 4.94 | 4.67 | 4.67 |
-| Apple M4 Pro · Qwen4-35B-A3B | oxe :strict | 710.18 (1.34×) | 73.81 (1.69×) | 77.25 (1.77×) | 127.03 (2.90×) | 152.88 (3.51×) |
-| Speed mode | oxe :fast/:turbo | — | — | — | 143.31 (3.27×) :turbo | 167.39 (3.84×) :turbo |
+| Apple M4 Pro · Qwen4-35B-A3B | oxe :strict | 707.18 (1.34×) | 75.06 (1.72×) | 81.14 (1.86×) | 139.68 (3.19×) | 164.96 (3.79×) |
+| Speed mode | oxe :fast/:turbo | 708.27 (1.34×) :turbo | 77.52 (1.77×) :fast | 89.54 (2.05×) :turbo | 139.79 (3.19×) :turbo | 165.34 (3.80×) :fast |
 | 48 GiB · Metal · UD-Q4_K_S | llama.cpp v1.2.0 | 528.09 | 43.74 | 43.62 | 43.76 | 43.54 |
-| Snapdragon X Plus · MiniCPM5-15B-A2.5B | oxe :strict | 483.15 (4.56×) | 49.91 (1.16×) | 49.95 (1.06×) | 69.88 (2.55×) | 125.31 (5.09×) |
-| Speed mode | oxe :fast/:turbo | 752.44 (7.10×) :fast | 57.16 (1.33×) :turbo | 54.09 (1.15×) :fast | 112.52 (4.11×) :fast | 155.85 (6.34×) :fast |
+| Snapdragon X Plus · MiniCPM5-15B-A2.5B | oxe :strict | 497.60 (4.69×) | 60.36 (1.40×) | 56.97 (1.21×) | 62.55 (2.28×) | 163.31 (6.64×) |
+| Speed mode | oxe :fast/:turbo | 914.87 (8.63×) :turbo | 73.50 (1.71×) :turbo | 81.01 (1.72×) :fast | 134.76 (4.92×) :fast | 225.89 (9.18×) :turbo |
 | 32 GiB · Linux · Q4_K_M + DSpark | llama.cpp a4b2f3b | 106.0 | 43.1 | 47.0 | 27.4 | 24.6 |
-| Snapdragon X Plus · Qwen4-35B-A3B | oxe :strict | 237.29 | 38.52 (1.90×) | 42.04 (1.97×) | 67.82 (4.06×) | 92.25 (8.31×) |
-| Speed mode | oxe :fast/:turbo | — | 41.69 (2.05×) :turbo | 45.64 (2.14×) :turbo | 72.74 (4.36×) :fast | 94.78 (8.54×) :turbo |
+| Snapdragon X Plus · Qwen4-35B-A3B | oxe :strict | 236.67 | 34.71 (1.71×) | 38.02 (1.78×) | 74.79 (4.48×) | 116.64 (10.51×) |
+| Speed mode | oxe :fast/:turbo | 245.32 :turbo | 39.34 (1.94×) :fast | 40.48 (1.90×) :turbo | — | 122.99 (11.08×) :turbo |
 | 32 GiB · Linux · UD-Q4_K_S | llama.cpp archived | — | 20.3 | 21.3 | 16.7 | 11.1 |
-| Snapdragon X Plus · Nanbeige4.3-3B | oxe :strict | 249.53 | 27.80 (2.03×) | 25.38 (1.80×) | 41.04 (4.02×) | 70.56 (7.06×) |
-| Speed mode | oxe :fast/:turbo | 251.06 :fast | 29.85 (2.18×) :turbo | 30.24 (2.14×) :turbo | 44.91 (4.40×) :fast | — |
+| Snapdragon X Plus · Nanbeige4.3-3B | oxe :strict | 252.01 | 32.09 (2.34×) | 28.24 (2.00×) | 48.25 (4.73×) | 91.99 (9.20×) |
+| Speed mode | oxe :fast/:turbo | — | — | 33.15 (2.35×) :fast | 49.21 (4.82×) :turbo | 92.57 (9.26×) :fast |
 | 32 GiB · Linux · Q6_K + DFlash2 | llama.cpp archived | — | 13.7 | 14.1 | 10.2 | 10.0 |
-| Apple M2 · MiniCPM5-15B-A2.5B | oxe :strict | 85.32 (2.18×) | 12.46 (1.10×) | 13.22 (1.04×) | 7.23 (0.88×) | 63.23 (3.70×) |
-| Speed mode | oxe :fast/:turbo | 95.36 (2.44×) :turbo | 15.11 (1.34×) :turbo | 17.63 (1.38×) :turbo | 11.35 (1.38×) :turbo | 75.00 (4.39×) :turbo |
-| 16 GiB · Linux CPU · Q4_K_M + SAM | llama.cpp v1.2.0 | 39.07 | 11.29 | 12.74 | 8.24 | 17.09 |
-| Apple M2 · Nanbeige4.3-3B | oxe :strict | 49.29 (1.92×) | 10.32 (1.49×) | 19.88 (2.73×) | 9.25 (1.37×) | 38.92 (5.72×) |
-| Speed mode | oxe :fast/:turbo | 49.37 (1.92×) :turbo | 11.11 (1.60×) :turbo | 19.90 (2.74×) :turbo | 12.30 (1.82×) :fast | — |
+| Apple M2 · MiniCPM5-15B-A2.5B | oxe :strict | 107.85 (2.76×) | 27.05 (2.40×) | 36.60 (2.87×) | 46.78 (5.68×) | 84.88 (4.97×) |
+| Speed mode | oxe :fast/:turbo | 109.31 (2.80×) :fast | 30.46 (2.70×) :turbo | 43.75 (3.43×) :turbo | 52.68 (6.39×) :turbo | 97.89 (5.73×) :turbo |
+| 16 GiB · Linux CPU · Q4_K_M + DSpark/SAM | llama.cpp v1.2.0 | 39.07 | 11.29 | 12.74 | 8.24 | 17.09 |
+| Apple M2 · Nanbeige4.3-3B | oxe :strict | 52.03 (2.02×) | 9.70 (1.40×) | 24.65 (3.39×) | 25.24 (3.73×) | 45.15 (6.64×) |
+| Speed mode | oxe :fast/:turbo | 52.26 (2.03×) :turbo | 9.82 (1.41×) :turbo | 26.37 (3.63×) :turbo | 28.28 (4.18×) :turbo | 45.51 (6.69×) :turbo |
 | 16 GiB · Linux CPU · Q6_K + DFlash2 | llama.cpp v1.2.0 | 25.70 | 6.95 | 7.27 | 6.76 | 6.80 |
 
-- **X Elite** ran MiniCPM5 at 16K context with 11 decode cores. Both Snapdragon chips used W4A8 HMX for MiniCPM5 fast prefill. Qwen4 prefill on X Elite was faster in strict mode than turbo (380.68 tok/s).
-- **M4 Pro** used default Metal settings for Qwen4. A Metal fallback bug affected prose and code in `:fast` and `:turbo`. Those results are omitted pending a fix targeted for v0.9.10. With Tiles=1, strict prose, code and cold edits reached 76.91, 82.19 and 136.41 tok/s. At 16K, prefill reached 727.21 tok/s.
-- **Metal throughput** for MiniCPM5 in plain strict mode was 1,005.17 tok/s on prefill and 107.19 on prose. DSpark reached 188.99 in strict and 203.79 in fast on warm edits. Qwen4 delivered 106.45 aggregate tok/s at B=8.
-- **X Plus** uses archived llama.cpp runs, including a4b2f3b for MiniCPM5. Qwen4 and Nanbeige have no matching prefill baseline. Their 4K rates appear under Find your chip.
-- **M2** MiniCPM5 cold edits in strict mode reached 0.88× the baseline. Turbo reached 1.38×.
+- **X Elite** ran MiniCPM5 at 16K context with 10d/8p Oryon pools and 4-PD W4A8 HMX (`997.73` median / `1,031.65` peak `:turbo`, `984.41` `:fast`; W8 `:turbo` `851.16`; `:turbo` cold edit peaked at `142.36` and warm edit peaked at `263.98`, while `:strict` median `228.08` led overall). Qwen4 held `255/256` experts resident with DFlash2, peaking at `416.39` 4K `:turbo` (`7.29×`) and `168.08` MTP-5 `:turbo` warm edit (`77.1×`).
+- **M4 Pro** ran Qwen4 with default Metal settings across all three modes, reaching `716.47` `:strict` and `727.27` `:turbo` on 16K prefill. Opt-in resident Metal MiniCPM5 reached `1,005.64` 4K prefill and `231.83` `:strict` warm edit while cutting first-draft Metal overhead `>110×` (`106.63 ms → 0.96 ms`).
+- **X Plus** used archived llama.cpp runs (`a4b2f3b` for MiniCPM5; Qwen4 and Nanbeige have no matching 4K baseline). MiniCPM5 4-PD W4A8 reached `914.87` `:turbo` / `898.66` `:fast` 4K prefill, Qwen4 DFlash2 `:turbo` reached `318.35` 4K prefill, and Nanbeige ran on 7/7 quiet Oryon cores.
+- **M2** ran under automatic thermal protection on 16 GiB Omarchy Linux with `0` major faults across all 164 timed requests, `0 B` swap, and wins across all 10/10 strict and speed-mode workloads.
 
 ### More flagship workloads
 
@@ -62,17 +61,19 @@ In [v0.9.3](lab-notes/V093-SNAPDRAGON-X-ELITE-FINAL.md) `:strict`, q45_had + MXF
 
 #### Apple M4 Pro · MiniCPM5-15B on Metal
 
-**1,005 tok/s** on 4K prefill with plain Metal in `:strict`. Prose reached **107.2 tok/s** and code reached **101.38 tok/s**.
+**1,005.64 tok/s** on 4K prefill with plain Metal in `:strict` (`82.72` prose, `82.01` code). With opt-in resident Metal + DSpark, warm edits hit **231.83 tok/s** in `:strict` (`231.84` `:fast`, `231.94` `:turbo`; `136.80` `:strict` cold edit), and first-draft Metal stall overhead fell from **106.63 ms to 0.96 ms** (`>110×` faster; [Frontier 2 lab note](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md)).
 
-With DSpark, warm edits hit **189.0 tok/s** in `:strict` and **203.8 tok/s** in `:fast`, peaking at 222.16 tok/s. Resident memory stayed within 9.1–10.0 GiB with 0 B growth.
+Default CPU/SME2 decode (with Metal prefill and adaptive drafter pause) reached **102.50** prose, **102.76** code, and **228.69 tok/s** warm edits in same-day `:strict` A/B (`90.7` / `88.8` / `196.8` pooled; [M4 Pro final lab note](lab-notes/V011-APPLE-M4-PRO-FINAL.md)).
 
 #### Apple M4 Pro · Batched Qwen4
 
-**106.5 tok/s** across eight requests on Metal. Four requests reached **104.27 tok/s** (+6.99%). Neither batch increased memory use.
+**106.45 tok/s** across eight requests (`B=8`) on Metal. Four requests (`B=4`) reached **104.27 tok/s** (`+6.99%`). Neither batch increased memory use (`0 B` growth).
 
-#### Apple M4 Pro · FLUX.2 Klein 4B
+#### FLUX.2 Klein 4B · Snapdragon & Apple M4 Pro
 
-**3.62×** for four DiT steps on resident Metal at 1024². A synthetic full-depth engineering replay cut DiT time from 116.37 to 32.11 seconds. Winograd accelerated the VAE **1.73×**, from 4.21 to 2.44 seconds.
+On Snapdragon X Elite at `512²` (warm medians, 4 steps, seed 7), FLUX.2 Klein reached **7.90 s** (`7.898 s`) in `:turbo` and **9.46 s** (`9.456 s`) in `:fast` with `4/4` byte-identical PNG SHA-256 per mode, `0 B` swap, and `0` CMA loss ([X Elite lab note](lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md)).
+
+On Snapdragon X Plus at `512²`, 3-pass medians reached **11.18 s** (`11.179 s`) in `:turbo` and **14.34 s** (`14.343 s`) in `:fast` (`3/3` identical PNG SHA-256; [X Plus lab note](lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md)). On Apple M4 Pro, a synthetic full-depth `1024²` resident Metal engineering replay completed four DiT steps plus 64×64 Winograd VAE decode in **28.81 s** median with `0 B` allocation growth ([Frontier 2 lab note](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md)).
 
 ### Find your chip
 
@@ -81,8 +82,8 @@ Explore throughput on each platform, including workloads without a baseline.
 ```oxe-benchmarks
 {
   "schemaVersion": 1,
-  "release": "v0.9.9",
-  "releaseLabel": "Measured on oxe v0.9.9",
+  "release": "v0.10.0",
+  "releaseLabel": "Measured on oxe v0.10.0",
   "sourceLabel": "View the pinned showcase on GitHub",
   "platforms": [
     "Snapdragon X Elite",
@@ -90,34 +91,34 @@ Explore throughput on each platform, including workloads without a baseline.
     "Snapdragon X Plus",
     "Apple M2"
   ],
-  "verification": "Strict mode matched every tested token. Both Snapdragon runs used 0 B swap and lost 0 B of CMA memory.",
+  "verification": "Strict mode matched plain greedy decoding across all four chips (15/15 X Elite + 8/8 shadow-strict 0.0 KL, 45/45 X Plus, 63/63 M4 Pro, 128/128 M2 Linux). Every Linux scope recorded 0 B swap and 0 CMA allocation failures.",
   "highlights": [
     {
-      "value": "64.3×",
+      "value": "62.65×",
       "unit": "warm edit",
       "label": "Qwen4 · X Elite",
-      "context": "140.15 tok/s in :turbo vs 2.18 in llama.cpp",
-      "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-ELITE-FINAL.md"
+      "context": "136.58 tok/s in :turbo (134.43 lossless :strict) vs 2.18 in llama.cpp",
+      "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md"
     },
     {
-      "value": "9.57×",
+      "value": "9.85×",
       "unit": "4K prefill",
       "label": "MiniCPM5 · X Elite",
-      "context": "970 tok/s with :fast on Hexagon HMX",
-      "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-ELITE-FINAL.md"
+      "context": "997.73 tok/s median (1,031.65 peak) with 4-PD W4A8 on Hexagon HMX",
+      "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md"
     },
     {
-      "value": "3.84×",
+      "value": "3.80×",
       "unit": "warm edit",
       "label": "Qwen4 · M4 Pro",
-      "context": "167 tok/s with :turbo on Metal",
-      "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M4-PRO-FINAL.md"
+      "context": "165.34 tok/s in :fast (164.96 lossless :strict) on Metal",
+      "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md"
     },
     {
       "value": "95B",
       "unit": "in 23 GiB",
       "label": "Mistral · X Elite",
-      "context": "NemoChonk-Nano · fully resident in :fast (v0.9.4)",
+      "context": "NemoChonk-Nano · 66.24 tok/s warm edit, fully resident in :fast (v0.9.4)",
       "url": "https://github.com/oxstack/oxe/blob/60d6768157fb85321ed80d335eaa7f63ce24a376/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
     }
   ],
@@ -131,17 +132,17 @@ Explore throughput on each platform, including workloads without a baseline.
       "context": "Lossless decoding on Oryon",
       "evidence": {
         "label": "X Elite lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-ELITE-FINAL.md"
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md"
       },
       "series": [
         {
           "label": "MiniCPM5",
-          "value": 166.22,
+          "value": 228.08,
           "highlight": true
         },
         {
           "label": "Qwen4",
-          "value": 127.57,
+          "value": 134.43,
           "highlight": false
         }
       ]
@@ -149,33 +150,28 @@ Explore throughput on each platform, including workloads without a baseline.
     {
       "buyerGroup": "elite",
       "ramBadge": "32 GiB",
-      "metric": "decode",
+      "metric": "prefill",
       "unit": "tok/s",
-      "title": "Mistral · partial residency",
-      "context": "8.8–10.9 GiB RSS · 12/12 parity",
+      "title": "MiniCPM5 · 4K prefill",
+      "context": "Hexagon v73 HMX (4-PD W4A8 & 3-PD W8)",
       "evidence": {
-        "label": "X Elite RC lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/60d6768157fb85321ed80d335eaa7f63ce24a376/docs/lab-notes/V099-SNAPDRAGON-X-ELITE.md"
+        "label": "X Elite lab notes",
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md"
       },
       "series": [
         {
-          "label": "4K prefill",
-          "value": 113.03,
+          "label": ":turbo W4A8",
+          "value": 997.73,
           "highlight": true
         },
         {
-          "label": "Prose",
-          "value": 23.19,
+          "label": ":fast W4A8",
+          "value": 984.41,
           "highlight": false
         },
         {
-          "label": "Code",
-          "value": 20.41,
-          "highlight": false
-        },
-        {
-          "label": "Warm edit",
-          "value": 49.94,
+          "label": ":strict W8",
+          "value": 815.55,
           "highlight": false
         }
       ]
@@ -189,17 +185,17 @@ Explore throughput on each platform, including workloads without a baseline.
       "context": "Strict Metal throughput",
       "evidence": {
         "label": "Metal lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M4-PRO-FINAL.md"
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md"
       },
       "series": [
         {
           "label": "Plain",
-          "value": 1005.17,
+          "value": 1005.64,
           "highlight": true
         },
         {
           "label": "DSpark",
-          "value": 984.42,
+          "value": 962.56,
           "highlight": false
         }
       ]
@@ -209,36 +205,36 @@ Explore throughput on each platform, including workloads without a baseline.
       "ramBadge": "48 GiB",
       "metric": "decode",
       "unit": "tok/s",
-      "title": "MiniCPM5 · DSpark",
-      "context": "Metal decoding by workload",
+      "title": "MiniCPM5 · Metal DSpark",
+      "context": "Opt-in resident Metal decoding (>110× faster first draft)",
       "evidence": {
         "label": "Metal lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M4-PRO-FINAL.md"
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md"
       },
       "series": [
         {
-          "label": "Prose · :turbo",
-          "value": 85.95,
+          "label": "Prose · :strict",
+          "value": 73.05,
+          "highlight": false
+        },
+        {
+          "label": "Code · :strict",
+          "value": 73.72,
           "highlight": false
         },
         {
           "label": "Cold edit · :strict",
-          "value": 124.93,
-          "highlight": false
-        },
-        {
-          "label": "Cold edit · :turbo",
-          "value": 130.23,
+          "value": 136.8,
           "highlight": false
         },
         {
           "label": "Warm edit · :strict",
-          "value": 188.99,
+          "value": 231.83,
           "highlight": false
         },
         {
-          "label": "Warm edit · :fast",
-          "value": 203.79,
+          "label": "Warm edit · :turbo",
+          "value": 231.94,
           "highlight": true
         }
       ]
@@ -249,25 +245,25 @@ Explore throughput on each platform, including workloads without a baseline.
       "metric": "prefill",
       "unit": "tok/s",
       "title": "4K prefill · exact",
-      "context": "Hexagon HMX",
+      "context": "Hexagon v73 HMX",
       "evidence": {
         "label": "X Plus lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-PLUS-FINAL.md"
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md"
       },
       "series": [
         {
           "label": "MiniCPM5",
-          "value": 483.15,
+          "value": 497.6,
           "highlight": true
         },
         {
-          "label": "Qwen4",
-          "value": 237.29,
+          "label": "Nanbeige",
+          "value": 252.01,
           "highlight": false
         },
         {
-          "label": "Nanbeige",
-          "value": 249.53,
+          "label": "Qwen4",
+          "value": 236.67,
           "highlight": false
         }
       ]
@@ -278,20 +274,30 @@ Explore throughput on each platform, including workloads without a baseline.
       "metric": "prefill",
       "unit": "tok/s",
       "title": "4K prefill · speed mode",
-      "context": "Fast prefill on X Plus",
+      "context": "4-PD W4A8 MiniCPM5 & Qwen4 HMX",
       "evidence": {
-        "label": "X Plus lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-PLUS-FINAL.md"
+        "label": "X Plus Frontier 1 lab notes",
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md"
       },
       "series": [
         {
-          "label": "MiniCPM5 · :fast",
-          "value": 752.44,
+          "label": "MiniCPM5 · :turbo",
+          "value": 914.87,
           "highlight": true
         },
         {
-          "label": "Nanbeige · :fast",
-          "value": 251.06,
+          "label": "MiniCPM5 · :fast",
+          "value": 898.66,
+          "highlight": false
+        },
+        {
+          "label": "Qwen4 DFlash2 · :turbo",
+          "value": 318.35,
+          "highlight": false
+        },
+        {
+          "label": "Qwen4 MTP-5 · :turbo",
+          "value": 245.32,
           "highlight": false
         }
       ]
@@ -302,20 +308,20 @@ Explore throughput on each platform, including workloads without a baseline.
       "metric": "decode",
       "unit": "tok/s",
       "title": "Warm edits · exact",
-      "context": "CPU decoding",
+      "context": "Thermal-protected CPU · 0 major faults",
       "evidence": {
         "label": "M2 lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M2-LINUX-FINAL.md"
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.md"
       },
       "series": [
         {
           "label": "MiniCPM5",
-          "value": 63.23,
+          "value": 84.88,
           "highlight": true
         },
         {
           "label": "Nanbeige",
-          "value": 38.92,
+          "value": 45.15,
           "highlight": false
         }
       ]
@@ -326,21 +332,21 @@ Explore throughput on each platform, including workloads without a baseline.
       "metric": "decode",
       "unit": "tok/s",
       "title": "Code · turbo",
-      "context": "CPU decoding",
+      "context": "Thermal-protected CPU · 0 B swap",
       "evidence": {
         "label": "M2 lab notes",
-        "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M2-LINUX-FINAL.md"
+        "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.md"
       },
       "series": [
         {
           "label": "MiniCPM5",
-          "value": 17.63,
-          "highlight": false
+          "value": 43.75,
+          "highlight": true
         },
         {
           "label": "Nanbeige",
-          "value": 19.9,
-          "highlight": true
+          "value": 26.37,
+          "highlight": false
         }
       ]
     }
@@ -351,49 +357,44 @@ Explore throughput on each platform, including workloads without a baseline.
       {
         "id": "elite",
         "title": "Snapdragon X Elite",
-        "detail": "Linux · Hexagon v73 HMX + 12 Oryon cores · 96/96 strict parity"
+        "detail": "Linux · Hexagon v73 HMX + 12 Oryon cores · 15/15 strict parity · 0 B swap"
       },
       {
         "id": "m4",
         "title": "Apple M4 Pro",
-        "detail": "macOS · Metal · 2,208/2,208 exact tokens per model · 0 B growth"
+        "detail": "macOS · Metal · 63/63 strict parity · 0 B growth on Klein 1024²"
       },
       {
         "id": "plus",
         "title": "Snapdragon X Plus",
-        "detail": "Linux · Hexagon v73 HMX + 8 Oryon cores · 45/45 strict parity"
+        "detail": "Linux · Hexagon v73 HMX + 8 Oryon cores · 45/45 strict parity · 0 B swap"
       },
       {
         "id": "m2",
         "title": "Apple M2",
-        "detail": "Omarchy Linux · CPU · 780/780 strict parity · 0 B swap"
+        "detail": "Omarchy Linux · CPU · 128/128 strict parity · 0 major faults · 0 B swap"
       }
     ],
     "tiers": [
       {
         "title": "48 GiB · Apple M4 Pro",
         "capacityGiB": 48,
-        "detail": "macOS · Metal · 2,208/2,208 exact tokens per model · 0 B growth",
+        "detail": "macOS · Metal · 63/63 strict parity · 0 B growth on Klein 1024²",
         "models": [
           {
             "name": "Qwen4-35B",
-            "detail": "Metal · 0 B growth at B=4 and B=8",
+            "detail": "Metal · 165.34 tok/s warm edit · 0 B growth at B=4 and B=8",
             "evidence": {
               "label": "Metal lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M4-PRO-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md"
             }
           },
           {
             "name": "MiniCPM5-15B",
-            "detail": "Resident Metal · 0 B growth",
+            "detail": "Metal 1,005.64 4K · 231.83 :strict warm edit · CPU/SME2 default",
             "evidence": {
               "label": "Metal lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M4-PRO-FINAL.md"
-            },
-            "ram": {
-              "minGiB": 9.1,
-              "maxGiB": 10,
-              "basis": "RSS"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md"
             }
           }
         ]
@@ -401,27 +402,37 @@ Explore throughput on each platform, including workloads without a baseline.
       {
         "title": "32 GiB · Snapdragon X Elite",
         "capacityGiB": 32,
-        "detail": "Linux · Hexagon v73 HMX + 12 Oryon cores · 96/96 strict parity",
+        "detail": "Linux · Hexagon v73 HMX + 12 Oryon cores · 15/15 strict parity · 0 B swap",
         "models": [
           {
             "name": "Qwen4-35B",
-            "detail": "256/256 experts resident · 40/40 warm layers",
+            "detail": "255/256 experts resident with DFlash2 · 248/256 with MTP-5",
             "evidence": {
               "label": "X Elite lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-ELITE-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md"
+            },
+            "ram": {
+              "minGiB": 21.35,
+              "maxGiB": 21.49,
+              "basis": "RSS"
             }
           },
           {
             "name": "MiniCPM5-15B",
-            "detail": "16K context · DSpark · 11 decode cores",
+            "detail": "16K context · 4-PD W4A8 & 3-PD W8 · 10d/8p Oryon",
             "evidence": {
               "label": "X Elite lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-ELITE-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md"
+            },
+            "ram": {
+              "minGiB": 10.04,
+              "maxGiB": 11.72,
+              "basis": "RSS"
             }
           },
           {
             "name": "Mistral NemoChonk-Nano-95B",
-            "detail": "OXQ2H-TITAN · full residency in :fast",
+            "detail": "OXQ2H-TITAN · 66.24 tok/s warm edit · full residency in :fast (v0.9.4)",
             "evidence": {
               "label": "Mistral lab notes",
               "url": "https://github.com/oxstack/oxe/blob/60d6768157fb85321ed80d335eaa7f63ce24a376/docs/lab-notes/V094-SNAPDRAGON-X-ELITE.md"
@@ -437,30 +448,45 @@ Explore throughput on each platform, including workloads without a baseline.
       {
         "title": "32 GiB · Snapdragon X Plus",
         "capacityGiB": 32,
-        "detail": "Linux · Hexagon v73 HMX + 8 Oryon cores · 45/45 strict parity",
+        "detail": "Linux · Hexagon v73 HMX + 8 Oryon cores · 45/45 strict parity · 0 B swap",
         "models": [
           {
             "name": "MiniCPM5-15B",
-            "detail": "DSpark · W4A8 fast prefill",
+            "detail": "DSpark · 4-PD W4A8 (914.87 tok/s) & 2-PD W8",
             "evidence": {
-              "label": "X Plus lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-PLUS-FINAL.md"
+              "label": "X Plus Frontier 1 lab notes",
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md"
+            },
+            "ram": {
+              "minGiB": 10.39,
+              "maxGiB": 11.11,
+              "basis": "RSS"
             }
           },
           {
             "name": "Qwen4-35B",
-            "detail": "85% resident",
+            "detail": "MTP-5 · 77–89% resident · 0 B swap",
             "evidence": {
               "label": "X Plus lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-PLUS-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md"
+            },
+            "ram": {
+              "minGiB": 17.73,
+              "maxGiB": 20.01,
+              "basis": "RSS"
             }
           },
           {
             "name": "Nanbeige4.3-3B",
-            "detail": "Q6_K with DFlash2",
+            "detail": "Q6_K + DFlash2 · 7/7 quiet Oryon cores",
             "evidence": {
               "label": "X Plus lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-SNAPDRAGON-X-PLUS-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md"
+            },
+            "ram": {
+              "minGiB": 7.25,
+              "maxGiB": 7.39,
+              "basis": "RSS"
             }
           }
         ]
@@ -468,31 +494,31 @@ Explore throughput on each platform, including workloads without a baseline.
       {
         "title": "16 GiB · Apple M2 Linux",
         "capacityGiB": 16,
-        "detail": "Omarchy Linux · CPU · 780/780 strict parity · 0 B swap",
+        "detail": "Omarchy Linux · CPU · 128/128 strict parity · 0 major faults · 0 B swap",
         "models": [
           {
             "name": "MiniCPM5-15B",
-            "detail": "SAM · llama.cpp used 7.99 GiB",
+            "detail": "Warm file cache · DSpark/SAM · 0 major faults · 0 B swap",
             "evidence": {
               "label": "M2 lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M2-LINUX-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.md"
             },
             "ram": {
-              "minGiB": 7.15,
-              "maxGiB": 7.15,
+              "minGiB": 9.49,
+              "maxGiB": 9.57,
               "basis": "RSS"
             }
           },
           {
             "name": "Nanbeige4.3-3B",
-            "detail": "DFlash2 · llama.cpp used 7.74 GiB",
+            "detail": "DFlash2 · 4.92 GiB short / 6.15 GiB 4K · 0 B swap",
             "evidence": {
               "label": "M2 lab notes",
-              "url": "https://github.com/oxstack/oxe/blob/main/docs/lab-notes/V099-APPLE-M2-LINUX-FINAL.md"
+              "url": "https://github.com/oxstack/oxe/blob/ea7b8f0e5b291e39fc28e72a2ab33041aa982a51/docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.md"
             },
             "ram": {
-              "minGiB": 5.71,
-              "maxGiB": 5.71,
+              "minGiB": 4.92,
+              "maxGiB": 6.15,
               "basis": "RSS"
             }
           }
@@ -506,13 +532,20 @@ Explore throughput on each platform, including workloads without a baseline.
 ## Methodology
 ### How we measured
 
-The comparison uses physical runs of oxe v0.9.9 (`60d67681`). Each multiplier compares the fastest shown rate with llama.cpp on the same chip, model and workload. X Plus uses archived baselines. All other comparisons use llama.cpp v1.2.0. Rates and multipliers are rounded separately.
+The comparison uses 3-pass physical runs of oxe v0.10.0 (`ea7b8f0e`). Each multiplier compares the shown rate with llama.cpp on the same chip, model and workload. X Plus uses archived baselines (`a4b2f3b` for MiniCPM5; archived runs for Qwen4 and Nanbeige). All other comparisons use llama.cpp v1.2.0. Rates and multipliers are rounded separately.
 
 **4K prefill** measures prompt processing. **Prose** and **Code** measure generation. **Cold edit** starts fresh. **Warm edit** reuses cached tokens.
 
-**Exact** uses `:strict` for lossless decoding. **Speed mode** shows the faster measured `:fast` or `:turbo` result when it beats strict. These modes can change the output. On Apple M2, oxe used 10.5%–26.1% less RAM than llama.cpp.
+**Exact** uses `:strict` for 100% lossless decoding. **Speed mode** shows the faster measured `:fast` or `:turbo` result when it beats strict. Speed modes can change outputs (for example, lossy 4-PD W4A8 HMX prefill or relaxed speculative verification guarded by two-sided control and syntax locks).
 
-For full setup, run-by-run logs and parity tables, see the v0.9.9 lab notes for [Snapdragon X Elite](lab-notes/V099-SNAPDRAGON-X-ELITE-FINAL.md), [Apple M4 Pro](lab-notes/V099-APPLE-M4-PRO-FINAL.md), [Snapdragon X Plus](lab-notes/V099-SNAPDRAGON-X-PLUS-FINAL.md), and [Apple M2 Linux](lab-notes/V099-APPLE-M2-LINUX-FINAL.md).
+For full setup, run-by-run logs and parity tables, see the v0.10.0 lab notes for [Snapdragon X Elite](lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md), [Snapdragon X Plus Frontier 1](lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md), [Snapdragon X Plus Final](lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md), [Apple M4 Pro Frontier 2](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md), [Apple M4 Pro Final](lab-notes/V011-APPLE-M4-PRO-FINAL.md), and [Apple M2 Linux](lab-notes/V011-APPLE-M2-LINUX-FINAL.md).
+
+#### Why choose oxe?
+
+- **True multi-silicon execution (zero vendor SDK):** Bare-metal hand-written ARM64 `.S` assembly, 45 TOPS Hexagon v73 HMX NPU (open LLVM, zero proprietary SDK), Apple Metal/SME2, and Adreno Vulkan in one engine.
+- **Lossless `:strict` by default, reloadable `:fast` and `:turbo` on demand:** Every model defaults to exact `:strict` decoding with SHA-256 greedy parity and optional `"exactness": true` / `"verify": true` receipts, while `:fast` and `:turbo` unlock 4-PD W4A8 HMX prefill, WorkspaceSAM, DSpark, DFlash2, and native MTP-5 speculation on demand without sacrificing control.
+- **Zero-swap, zero-CMA-loss memory and thermal safety:** Hard-bounded SLRU residency, `0 B` swap under `MemorySwapMax=0`, `0 B` net CMA loss, thermal-protected 16 GiB execution (`0` major faults on Apple M2 Linux), and deep hibernation so LLMs, FLUX.2 Klein image generation (`7.90 s` `512²` on X Elite), and speech share a single laptop safely.
+- **Drop-in local coding and desktop stack:** Signed and Apple-notarized **OXE Arcade** macOS `.dmg` and ARM64 Linux bundle, native `/v1/chat/completions`, `/v1/responses` (Codex CLI), and `/v1/messages` (Claude Code), live throughput telemetry, one-click **Advertise to Clients**, **Unload from RAM**, and **Home Fleet** clustering.
 
 ## Quickstart
 ### Install oxe and a model
