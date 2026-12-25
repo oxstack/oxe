@@ -27,7 +27,7 @@ def run(args, arm, resident_arms=None):
     cmd = [
         args.server, "--host", "127.0.0.1", "--port", str(port),
         "--alias", "lab", "--fast-alias", "lab:fast", "--turbo-alias", "lab:turbo",
-        "--engine", "oxe", "--model", args.target, "--ctx-size", "4352",
+        "--engine", "oxe", "--model", args.target, "--ctx-size", str(args.context),
         "--ubatch-size", "64", "--no-idle-reprefill",
         "--oxe-cpus", "4,5,6,7", "--oxe-prefill-cpus", prefill,
     ]
@@ -100,10 +100,13 @@ def run(args, arm, resident_arms=None):
                   if line.startswith(("VmRSS:", "VmHWM:", "VmSwap:", "RssAnon:", "RssFile:"))}
         with urllib.request.urlopen(url + "/status", timeout=10) as response:
             shadow = json.load(response)["shadow_strict"]
+        with urllib.request.urlopen(url + "/metrics", timeout=10) as response:
+            pauses = next(int(line.split()[1]) for line in response
+                          if line.startswith(b"oxe_thermal_pauses_total "))
         choice = result["choices"][0]
         answer = choice["message"]["content"]
         digest = hashlib.sha256(answer.encode()).hexdigest()
-        record = dict(major_faults=major_faults() - initial_faults,
+        record = dict(thermal_pauses=pauses, major_faults=major_faults() - initial_faults,
                       prefill_cpus=prefill, efficiency_samples=efficiency_samples, memory_bytes=memory, peak_mC=peak, wall_s=elapsed, shadow=shadow,
                       model=args.model, arm=arm, case=case, answer=answer,
                       finish=choice["finish_reason"], sha256=digest)
@@ -140,6 +143,10 @@ def run(args, arm, resident_arms=None):
                 edit = "Rename inc to add_one. Output only the updated Rust function.\nfn inc(x: i32) -> i32 { x + 1 }"
                 request("cold", edit)
                 request("warm", edit)
+                if args.summary:
+                    request("summary", "Summarize in one sentence. The bridge closed on Monday for "
+                            "maintenance. Buses used the north road for two days. The bridge "
+                            "reopened on Wednesday and buses resumed their usual route.")
         if not args.short:
             # Keep complete inventory records and leave room for the chat template.
             items = ["cups", "bowls", "plates", "forks", "spoons", "bottles", "mugs"]
@@ -185,6 +192,10 @@ if __name__ == "__main__":
                         help="add efficiency cores to the four performance cores during prefill")
     parser.add_argument("--resident", action="store_true",
                         help="share a draft process across short arms with separate sessions")
+    parser.add_argument("--context", type=int, choices=(512, 4352), default=4352,
+                        help="use a smaller KV allocation for short requests")
+    parser.add_argument("--summary", action="store_true",
+                        help="append a short summary to each set of decode requests")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--sustained", action="store_true",
                        help="two consecutive uncached inventory requests above 4096 tokens")
@@ -197,6 +208,8 @@ if __name__ == "__main__":
     parser.add_argument("--arms", nargs="+", choices=["plain", "strict", "fast", "turbo"],
                         default=None)
     options = parser.parse_args()
+    if options.context == 512 and not options.short:
+        parser.error("the smaller context requires --short")
     if options.arms is None:
         options.arms = ("fast turbo turbo fast" if options.shadow else
                         "plain strict fast turbo turbo fast strict").split()

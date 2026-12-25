@@ -5236,6 +5236,32 @@ pub struct DsparkTreeDraft {
     pub len: usize,
 }
 
+impl DsparkTreeDraft {
+    // Parents precede their children. Keep the anchor and a closed prefix.
+    // The parent row already predicts the control token, so the target
+    // still decides it and no speculative KV follows the boundary.
+    fn limit_before_control(&mut self, is_control: impl Fn(u32) -> bool) {
+        if let Some(end) = (1..self.len).find(|&i| is_control(self.tokens[i])) {
+            self.len = end;
+        }
+    }
+}
+
+#[test]
+fn short_control_boundary_preserves_anchor_and_parent() {
+    let mut tree = DsparkTreeDraft {
+        len: 5,
+        ..Default::default()
+    };
+    tree.tokens[..5].copy_from_slice(&[7, 1, 2, 7, 3]);
+    tree.limit_before_control(|id| id == 9);
+    assert_eq!(tree.len, 5);
+    tree.limit_before_control(|id| id == 7);
+    assert_eq!(tree.len, 3);
+    tree.limit_before_control(|id| id == 1);
+    assert_eq!(tree.len, 1);
+}
+
 impl Default for DsparkTreeDraft {
     fn default() -> Self {
         Self {
@@ -21599,7 +21625,6 @@ impl DFlash2Driver {
     /// Like [`Self::step_with_hints`], automatically unclamping `T >= 4` speculative verify and
     /// wide DFlash2 drafting onto `verify_pool` (e.g. `prefill_pool`, 12c Yoga / 8c Mini) when
     /// wider than `pool`, and using flat-tile HMX Tree-DP whenever `eng.npu_dense_verify_ready()`.
-    #[expect(clippy::needless_range_loop)]
     pub fn step_with_hints_and_verify_pool<P: Team + ?Sized>(
         &mut self,
         eng: &Engine,
@@ -21608,6 +21633,22 @@ impl DFlash2Driver {
         x: u32,
         extra_hints: &[(usize, &[u32])],
         out: &mut Vec<u32>,
+    ) {
+        self.step_with_control_boundary(eng, pool, verify_pool, x, extra_hints, out, false);
+    }
+
+    /// Optionally stop the proposal before a predicted control token.
+    #[expect(clippy::needless_range_loop)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_control_boundary<P: Team + ?Sized>(
+        &mut self,
+        eng: &Engine,
+        pool: &P,
+        verify_pool: Option<&P>,
+        x: u32,
+        extra_hints: &[(usize, &[u32])],
+        out: &mut Vec<u32>,
+        stop_at_control: bool,
     ) {
         out.clear();
         let p = eng.pos();
@@ -21982,7 +22023,10 @@ impl DFlash2Driver {
                 npu_ready.then_some((&self.npu_cost_model, npu_min_t)),
             )
         };
-        let tree = sel.to_dspark_tree();
+        let mut tree = sel.to_dspark_tree();
+        if stop_at_control && !adaptive {
+            tree.limit_before_control(|id| eng.is_strict_token(id));
+        }
 
         if tree.len <= 1 {
             self.stats.draft_s += (t1 - t0).as_secs_f64();

@@ -76,6 +76,9 @@ pub(crate) struct Controller {
     // Neural and copy curves are separate at short and long context.
     curves: [[Curve; 2]; 2],
     copy: bool,
+    short_dspark: bool,
+    turbo: bool,
+    full_hit: bool,
     planner: crate::spec_cost::Planner,
 }
 
@@ -93,7 +96,13 @@ impl Controller {
             && (2..=MAX).contains(&engine.spec_max_depth())
             && std::env::var("OXE_EV_DEPTH").as_deref() == Ok("1")
             && engine.neural_copy_rounds().is_some())
-        .then(Box::default)
+        .then(|| {
+            Box::new(Self {
+                turbo: params.fast_mode.is_turbo(),
+                short_dspark: allow_relaxed && engine.relaxed_ev_depth(),
+                ..Self::default()
+            })
+        })
     }
     pub fn plain(&mut self, ms: f64) {
         self.planner.observe_plain(ms);
@@ -104,9 +113,21 @@ impl Controller {
         past: usize,
         engine: &E,
     ) -> usize {
-        let cap = cap.min(MAX);
+        // A short local copy can end in the middle of an identifier.
+        // Stay below the six-token DSpark threshold that unlocks a
+        // full-width tree on the first probe after that copy.
+        let cap = if self.short_dspark && self.copy && past < 256 {
+            cap.min(5)
+        } else {
+            cap.min(MAX)
+        };
         if cap == 0 {
             return 0;
+        }
+        // Keep productive turbo blocks below the wide tree threshold.
+        // A miss immediately returns control to the measured cost curve.
+        if self.short_dspark && self.turbo && self.full_hit && past < 256 {
+            return cap.min(5);
         }
         if self.planner.probe() {
             self.planner.rounds += 1;
@@ -149,6 +170,7 @@ impl Controller {
         accepted: usize,
         ms: f64,
     ) {
+        self.full_hit = attempted >= 3 && attempted == accepted;
         self.copy = copy;
         self.curves[usize::from(past >= 4096)][usize::from(copy)]
             .observe(k, attempted, accepted, ms);
@@ -158,6 +180,40 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_dspark_copy_bounds_the_next_probe() {
+        let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
+        for (relaxed, copy, past, expected) in [
+            (true, true, 255, 5),
+            (true, false, 255, 7),
+            (false, true, 255, 7),
+            (true, true, 256, 7),
+        ] {
+            let mut c = Controller {
+                short_dspark: relaxed,
+                ..Controller::default()
+            };
+            c.plain(10.);
+            c.observe(50, copy, 3, 3, 3, 10.);
+            assert_eq!(c.priced(7, past, &engine), expected);
+        }
+    }
+    #[test]
+    fn short_turbo_retains_productive_depth_until_a_miss() {
+        let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
+        let mut c = Controller {
+            short_dspark: true,
+            turbo: true,
+            ..Controller::default()
+        };
+        c.plain(10.);
+        c.observe(50, false, 3, 3, 3, 10.);
+        assert_eq!(c.priced(7, 54, &engine), 5);
+        assert_eq!(c.priced(2, 54, &engine), 2);
+        c.observe(54, false, 5, 5, 4, 10.);
+        assert_eq!(c.priced(7, 59, &engine), 7);
+    }
+
     #[test]
     fn spec_cost_engine_prefers_lower_wall_time() {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
