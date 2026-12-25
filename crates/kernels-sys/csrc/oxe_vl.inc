@@ -52,13 +52,16 @@ namespace {
     }
 }
 
-// Non-temporal streaming prefetch (AArch64 PRFM PLDL1STRM): streams cold weights into L1 without
-// evicting Oryon-1's shared 12 MiB L2 (KV cache, activations, hot experts).
+// Linux decode reuses packed weight panels across nearby tokens.
 template <int BYTES, int STEP>
-OXE_VL_INLINE void oxe_vl_prfm_block_strm(const void * p) {
+OXE_VL_INLINE void oxe_vl_prfm_weight_block(const void * p) {
     const uint8_t * b = (const uint8_t *) p;
     for (int off = 0; off < BYTES; off += STEP) {
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX)
+        __builtin_prefetch(b + off, 0, 3);
+#else
         __builtin_prefetch(b + off, 0, 0);
+#endif
     }
 }
 // X operand of lane pair (a, b) for one 8-weight step: [a: 8 codes | b: 8 codes]
@@ -129,25 +132,7 @@ extern "C" void oxe_w14_q4_keep(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6_keep(int, float *, const void *, const void *, int);
 #endif
 extern "C" bool oxe_w6_split_quant();
-static bool oxe_cpu_implementer(unsigned want) {
-#if defined(__linux__) && defined(__aarch64__)
-    auto *info = std::fopen("/proc/cpuinfo", "r");
-    if (!info) return false;
-    char line[256];
-    unsigned id;
-    bool found = false;
-    while (std::fgets(line, sizeof line, info)) {
-        if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
-        found = id == want;
-        if (!found) break;
-    }
-    std::fclose(info);
-    return found;
-#else
-    (void) want;
-    return false;
-#endif
-}
+#include "oxe_cpu_implementer.inc"
 // Resolve once for native callers too (including the standalone VL harness).
 static bool oxe_apple_silicon() {
     static const bool apple = [] {

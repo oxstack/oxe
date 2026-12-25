@@ -167,6 +167,8 @@ def main():
     probes.add_argument("--shadow", action="store_true")
     parser.add_argument("--focus", choices=("edits", "long"),
                         help="Pair diagnostics only. Edits retain prose and code to reset KV.")
+    parser.add_argument("--expert-limit-mib", type=int, default=None,
+                        help="Optional OXE_QWEN4_EXPERT_LIMIT_MIB cap (default: auto full residency).")
     args = parser.parse_args()
     if (args.prefill is None) != (args.decode is None):
         parser.error("specify both team widths or neither")
@@ -181,8 +183,11 @@ def main():
             (group / "memory.max").read_text().strip() == str(26 << 30) and
             (group / "memory.swap.max").read_text().strip() == "0", "use snapdragon_scope.sh")
     env = dict(os.environ, OXE_FORBID_FALLBACK="1", OXE_NPU_STRICT="1", OXE_PREWARM="1",
-               OXE_TRIPLE_AUDIT="1" if args.mode == "pair" else "0",
-               OXE_QWEN4_EXPERT_LIMIT_MIB="15360")
+               OXE_TRIPLE_AUDIT="1" if args.mode == "pair" else "0")
+    if args.expert_limit_mib is not None:
+        env["OXE_QWEN4_EXPERT_LIMIT_MIB"] = str(args.expert_limit_mib)
+    else:
+        env.pop("OXE_QWEN4_EXPERT_LIMIT_MIB", None)
     if args.decode is not None:
         # Preserve the Round 7 comparison setup for explicit team sweeps.
         env.update(OXE_NPU_MOE_PCT="stable", OXE_NPU_DENSE_PCT="75",

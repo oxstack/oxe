@@ -874,9 +874,8 @@ const DEFAULT_MOE_W4A8_EST_BYTES: usize = 27 * 161 * 1_597_440;
 /// - Pure-dense models above `1.9 GiB`: `ceil(est_dense_bytes / 700 MiB)` (e.g. `4` for
 ///   Nanbeige4.3-3B `Q6_K` `2.46 GiB`).
 /// - MoE models with `OXN_W4A8_MOE=auto|1` (NEVER Strict `W4a8MoeMode::Off`, which stays at `1`):
-///   picks the minimum `ns in 1..=3` such that `>= 95%` of `total_w4a8_bytes` fits zero-copy
-///   inside `ns * (HOT_TIER_PD_CAP - est_per_pd_overhead)`, bounded by safe `MemAvailable`
-///   headroom (`>= 12 GiB` for 3 PDs, `>= 10 GiB` for 2 PDs; falls back cleanly to 2 or 1 PD).
+///   estimates the initial probe from packed weights, staging, and host headroom.
+///   The device loader redoes admission against live DMA and cgroup budgets.
 pub fn initial_device_session_count_with_w4a8(
     has_moe: bool,
     est_dense_bytes: usize,
@@ -910,17 +909,29 @@ pub fn initial_device_session_count_with_w4a8(
             break;
         }
     }
-    let mem_3pd_floor = if w4a8_mode == oxn::wfmt::W4a8MoeMode::On {
-        9usize << 30
+    let budget = mem_avail_bytes.unwrap_or_default().saturating_sub(4 << 30);
+    let cap_ns = if w4a8_mode == oxn::wfmt::W4a8MoeMode::On
+        && multipd::calibrated_x_plus()
+        && mem_avail_bytes.is_none_or(|bytes| bytes < (9usize << 30))
+    {
+        cap_ns.min(2)
     } else {
-        12usize << 30
+        cap_ns
     };
-    let mem_max_ns = match mem_avail_bytes {
-        Some(m) if m >= mem_3pd_floor => 3,
-        Some(m) if m >= (10usize << 30) => 2,
-        _ => 1,
-    };
-    want_ns.min(mem_max_ns).min(cap_ns).max(1)
+    (2..=want_ns.min(cap_ns))
+        .rev()
+        .find(|&sessions| {
+            let per_pd = est_dense_bytes
+                .div_ceil(sessions)
+                .saturating_add(MOE_PER_PD_STAGING_OVERHEAD_BYTES);
+            let packed = total_w4a8_bytes.min(
+                HOT_TIER_PD_CAP
+                    .saturating_sub(per_pd)
+                    .saturating_mul(sessions),
+            );
+            budget >= packed.saturating_add(per_pd.saturating_mul(sessions))
+        })
+        .unwrap_or(1)
 }
 
 /// Ordered `(n_sessions, max_blob_bytes)` CDSP fallback ladder for `model` multi-PD opens.
@@ -988,10 +999,18 @@ pub fn default_device_session_slab_plan(
 /// [`default_device_session_slab_plan`] using live `MemAvailable` and `OXN_W4A8_MOE`, preserving
 /// descending fallbacks (`3 -> 2 -> 1`) whenever multi-session opens fail.
 pub fn default_device_session_probe(has_moe: bool, est_dense_bytes: usize) -> Vec<usize> {
+    device_session_probe(has_moe, est_dense_bytes, DEFAULT_MOE_W4A8_EST_BYTES)
+}
+
+pub fn device_session_probe(
+    has_moe: bool,
+    est_dense_bytes: usize,
+    est_w4a8_bytes: usize,
+) -> Vec<usize> {
     let slab_plan = default_device_session_slab_plan(
         has_moe,
         est_dense_bytes,
-        DEFAULT_MOE_W4A8_EST_BYTES,
+        est_w4a8_bytes,
         w4a8_moe_prepare_mode(),
         read_mem_available_bytes(),
     );
@@ -1012,10 +1031,8 @@ pub fn default_device_session_probe(has_moe: bool, est_dense_bytes: usize) -> Ve
 /// Starting CDSP session count for device probe (`ns >= 1`).
 /// - Pure-dense models above `1.9 GiB`: starts at `ceil(est_bytes / 700 MiB)` (e.g. `4` for
 ///   Nanbeige4.3-3B `Q6_K` `2.46 GiB` -> `[6, 5, 6, 5]` blocks/PD <= 800 MiB/PD, zero spills).
-/// - MoE models with `OXN_W4A8_MOE=auto|1`: delegates to [`initial_device_session_count_with_w4a8`]
-///   so MiniCPM5 picks `3` PDs when `MemAvailable >= 12 GiB` (`161/161` = 100% zero-copy `rpcmem`,
-///   skipping the 6.43 GiB `W4a8HostBank`), falling back to `2` (`>= 10 GiB`) or `1`, while Strict
-///   (`OXN_W4A8_MOE=off`) stays strictly at `1` PD.
+/// - W4A8 MoE models estimate a starting layout from packed bytes and staging.
+///   Native expert weights start the probe at one session.
 #[inline]
 pub fn initial_device_session_count(has_moe: bool, est_dense_bytes: usize, max_ns: usize) -> usize {
     initial_device_session_count_with_w4a8(
@@ -4178,6 +4195,8 @@ pub(crate) struct Prefill {
     pub(crate) resident_moe: bool,
     pub(crate) unsplit_moe: bool,
     early_stream: bool,
+    pub(crate) copy_verify: bool,
+    fully_resident_w4a8_moe: bool,
     /// Schedule selection is immutable across workers. Native strict keeps
     /// its original split because changing attention changes greedy IDs.
     pub(crate) minicpm5_w4a8: bool,
@@ -4334,7 +4353,7 @@ pub fn native_multi_pd_eligible(desc: &crate::desc::ModelDesc) -> bool {
 std::thread_local! {
     static TEST_W8A8_CFG: std::cell::Cell<Option<oxn::wfmt::W8a8Config>> =
         const { std::cell::Cell::new(None) };
-    static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
+    pub(crate) static TEST_W4A8_MOE_MODE: std::cell::Cell<Option<oxn::wfmt::W4a8MoeMode>> =
         const { std::cell::Cell::new(None) };
     static TEST_W4A8_BANK_AVAILABLE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
@@ -4643,10 +4662,22 @@ impl Prefill {
                 self.minicpm5_w4a8 || self.early_stream,
             )
         {
-            self.pd_usage.stream_active.store(true, Ordering::Release);
-            self.ctx.prefill_stream(true);
+            self.start_stream();
         }
         PrefillHmxLeaseGuard { npu: self }
+    }
+
+    pub(crate) fn begin_verify_lease(&self) -> PrefillHmxLeaseGuard<'_> {
+        let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
+        if outer && self.pd_usage.stream_capable.load(Ordering::Acquire) {
+            self.start_stream();
+        }
+        PrefillHmxLeaseGuard { npu: self }
+    }
+
+    fn start_stream(&self) {
+        self.pd_usage.stream_active.store(true, Ordering::Release);
+        self.ctx.prefill_stream(true);
     }
 
     fn end_prefill_lease(&self) {
@@ -4831,65 +4862,44 @@ impl Prefill {
         let full_hot = match std::env::var("OXE_NPU_FULL_HOT").as_deref() {
             Ok("1") => true,
             Ok("0") => false,
-            Err(std::env::VarError::NotPresent) => w4a8,
+            Err(std::env::VarError::NotPresent) => w4a8 && !multipd::calibrated_x_plus(),
             _ => return Err("OXE_NPU_FULL_HOT must be 0 or 1".into()),
         };
         let working = cfg.kv_reserve;
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
-        let snap_mini = plan.desc.arch == "minicpm5_moe" && sched::is_snapdragon();
-        let snap_mini_w4a8 = snap_mini && w4a8;
-        let spare = if snap_mini {
-            multipd::surplus_decode(free, working).unwrap_or_default()
-        } else {
-            multipd::surplus(free, working).unwrap_or_default()
-        };
+        let snap_mini = plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus();
+        let spare = multipd::surplus(free, working).unwrap_or_default();
         eprintln!(
             "oxe: prefill admission free={} MiB CPU+KV={} MiB DMA budget={} MiB",
             free >> 20,
             working >> 20,
             spare >> 20
         );
-        // On Snapdragon MiniCPM5 W4A8, 4 PDs put 7 MoE layers on PD0 (`1,791 MiB < 2,176 MiB`
-        // `FIRST_PD_CAP`), packing all 4,347/4,347 experts (100% zero-copy resident) inside
-        // ~7.72 GiB DMA. On W8, 3200 MiB/PD prevents unnecessary drops to 1 PD on 32 GiB
-        // hosts. When `/dev/dma_heap/system` backs rpcmem, `spare` already accounts for
-        // CPU weights + KV + 2 GiB safety reserve, so do not double-subtract HOST_RESERVE.
-        let pd_cap = if snap_mini_w4a8 {
-            2000 << 20
-        } else if snap_mini {
-            3200 << 20
-        } else {
-            HOT_TIER_PD_CAP
-        };
-        let max_sessions = if snap_mini_w4a8 {
-            4
-        } else if snap_mini {
-            // Keep W8 MiniCPM5 at 2 PDs (~6 GiB DMA) so prefaulted weights + DMA stay well
-            // above the 2 GiB decode-pressure floor and never trigger mid-session eviction.
-            2
-        } else if full_hot {
-            4
-        } else {
-            3
-        };
-        let has_system_dma_heap = std::path::Path::new("/dev/dma_heap/system").exists();
-        let budget = if snap_mini && has_system_dma_heap {
+        let budget = if snap_mini && std::path::Path::new("/dev/dma_heap/system").exists() {
             Some(spare)
         } else {
-            multipd::live_dma_budget().map(|bytes| {
-                let bytes = bytes.min(spare);
-                if full_hot {
-                    bytes
-                } else {
-                    bytes.min(3 * HOT_TIER_PD_CAP)
-                }
-            })
+            multipd::live_dma_budget().map(|bytes| bytes.min(spare))
         };
-        multipd::prepare_with_pd_cap(
-            budget,
-            pd_cap,
-            max_sessions,
+        let mirror_bytes = (w4a8 && backend.supports_moe_ffn_w4a8()).then(|| {
+            estimate_moe_w4a8_weight_bytes(plan).saturating_add(estimate_dense_weight_bytes(
+                plan,
+                g,
+                cfg.weights,
+            ))
+        });
+        let attempts = if snap_mini {
+            let (pd_cap, max_sessions) = if w4a8 {
+                (2000 << 20, 4)
+            } else {
+                (3200 << 20, 2)
+            };
+            multipd::session_attempts_with_pd_cap(budget, max_sessions, mirror_bytes, pd_cap)
+        } else {
+            multipd::session_attempts(budget, if full_hot { 4 } else { 3 }, mirror_bytes)
+        };
+        multipd::prepare(
+            attempts,
             backend,
             |backend| backend.sessions(),
             |sessions| {
@@ -4964,12 +4974,12 @@ impl Prefill {
         if ns == 0 || ns > 8 {
             return Err("npu prefill: backend session count must be 1..=8".into());
         }
-        #[cfg(target_os = "linux")]
-        if sched::is_snapdragon()
+        #[cfg(all(target_os = "linux", feature = "npu-device"))]
+        if multipd::calibrated_x_plus()
             && ws.info.backing.starts_with("file")
             && matches!(plan.desc.arch.as_str(), "minicpm5_moe" | "nanbeige")
-            && read_mem_available_bytes()
-                .is_some_and(|avail| avail as usize >= ws.arena.len().saturating_add(4 << 30))
+            && multipd::available()
+                .is_some_and(|avail| avail >= ws.arena.len().saturating_add(4 << 30))
         {
             // Parallel read-only clean page-cache prefault on high-RAM Snapdragon hosts
             // (0 B anonymous RAM, 100% kernel-reclaimable clean page cache) so cold request #1
@@ -5267,9 +5277,7 @@ impl Prefill {
             && moe_layers.len() == 28
             && moe_layers[0].is_none()
             && moe_layers[1..].iter().all(Option::is_some);
-        let calibrated = mini_three
-            && std::fs::read("/proc/device-tree/compatible")
-                .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100"));
+        let calibrated = mini_three && multipd::calibrated_x_plus();
         let ycol = multipd::use_ycol(
             std::env::var("OXE_NPU_MOE_YCOL").ok().as_deref(),
             calibrated && moe_ycol_cap,
@@ -6426,15 +6434,8 @@ impl Prefill {
         #[cfg(feature = "npu-device")]
         let mirror_budget = || {
             if guarded_dma {
-                let use_decode_reserve = sched::is_snapdragon();
                 multipd::available_after_weights(margins)
-                    .and_then(|free| {
-                        if use_decode_reserve {
-                            multipd::surplus_decode(free, cfg.kv_reserve)
-                        } else {
-                            multipd::surplus(free, cfg.kv_reserve)
-                        }
-                    })
+                    .and_then(|free| multipd::surplus(free, cfg.kv_reserve))
                     .unwrap_or_default()
             } else {
                 usize::MAX
@@ -6459,6 +6460,15 @@ impl Prefill {
         if any_moe_staging && moe_slab_supported {
             let max_slots = plan.desc.n_expert + 1;
             let n_exp = plan.desc.n_expert;
+            let mut demand = vec![0usize; ns];
+            for (l, meta) in moe_layers.iter().enumerate() {
+                if let Some(meta) = meta {
+                    let bytes = meta.exp_w_bytes.div_ceil(4096) * 4096;
+                    let session = sess_for_blk(l % n_phys_blocks);
+                    demand[session] =
+                        demand[session].saturating_add(bytes.saturating_mul(max_slots));
+                }
+            }
             for s in 0..ns {
                 if moe[s].is_none() {
                     continue;
@@ -6487,7 +6497,19 @@ impl Prefill {
                     HOT_TIER_PD_CAP
                 };
                 let cap = limit.saturating_sub(reserved);
-                let avail_bytes = cap.min(remaining() / (ns - s));
+                let free = remaining();
+                let needed = demand[s..]
+                    .iter()
+                    .copied()
+                    .fold(0usize, usize::saturating_add);
+                let share = if moe_w4a8_active && free >= needed {
+                    // Preserve enough for every later PD, including the
+                    // larger partitions on the calibrated three-PD layout.
+                    free - (needed - demand[s])
+                } else {
+                    free / (ns - s)
+                };
+                let avail_bytes = cap.min(share);
                 if avail_bytes < cap {
                     eprintln!("oxe: pressure limiting PD {s} hot tier to {} MiB (CPU+KV and 3 GiB reserved)",avail_bytes >> 20);
                 }
@@ -7028,6 +7050,12 @@ impl Prefill {
             sched::rpc_cpu(&sched::online_allowed_cpus(), pack_cpus),
         );
         let host_bank_bytes = w4a8_host_bank.as_ref().map_or(0, |b| b.buf.len());
+        let fully_resident_w4a8_moe = moe_w4a8_layers > 0
+            && moe_hot_slots_per_layer > plan.desc.n_expert
+            && moe_layers
+                .iter()
+                .flatten()
+                .all(|m| m.gate_kind == oxn::MOE_KIND_W4A8);
         Ok(Self {
             cfg,
             ctx,
@@ -7040,6 +7068,8 @@ impl Prefill {
             minicpm5_w4a8: native_multi_pd_eligible(&plan.desc) && moe_w4a8_layers == 27,
             unsplit_moe,
             early_stream: std::env::var("OXE_NPU_EARLY_STREAM").as_deref() == Ok("1"),
+            copy_verify: std::env::var("OXE_NPU_MOE_VERIFY").as_deref() == Ok("1"),
+            fully_resident_w4a8_moe,
             resident_moe,
             attn_supported,
             attn_v2_supported,
@@ -7377,15 +7407,11 @@ impl Prefill {
         self.latch_error(err);
     }
 
-    pub(crate) fn resident_copy_ready(&self, experts: usize) -> bool {
-        self.moe.len() == 3
-            && self.moe_w4a8_active()
-            && self.moe.iter().all(Option::is_some)
-            && self
-                .inner
-                .lock()
-                .is_ok_and(|g| g.stats.moe_hot_slots_per_layer > experts)
-            && std::env::var("OXE_NPU_MOE_VERIFY").as_deref() == Ok("1")
+    pub(crate) fn resident_copy_ready(&self, rows: usize) -> bool {
+        self.copy_verify
+            && self.fully_resident_w4a8_moe
+            && rows <= self.max_rows()
+            && !self.is_failed()
     }
 
     #[inline]
@@ -10148,6 +10174,8 @@ mod tests {
             resident_moe: false,
             unsplit_moe: false,
             early_stream: false,
+            copy_verify: false,
+            fully_resident_w4a8_moe: false,
             minicpm5_w4a8: false,
             triple_moe: false,
             attn_supported: false,
@@ -17442,6 +17470,8 @@ mod tests {
             resident_moe: false,
             unsplit_moe: false,
             early_stream: false,
+            copy_verify: false,
+            fully_resident_w4a8_moe: false,
             minicpm5_w4a8: false,
             triple_moe: false,
             attn_supported: false,
@@ -18452,7 +18482,7 @@ mod tests {
         // 3. Verify `initial_device_session_count_with_w4a8` and `initial_device_session_count`:
         //    - MiniCPM5-sized W4A8 (27 * 160 * 1.523 MiB = 6.43 GiB, or 27 * 161 = 6.47 GiB) -> ns = 3!
         //    - Strict (`W4a8MoeMode::Off`) -> ALWAYS ns = 1!
-        //    - Graceful MemAvailable fallback: >= 12 GiB -> 3, 10..12 GiB -> 2, < 10 GiB -> 1!
+        //    - Host admission charges the estimated packed and staging bytes.
         let minicpm5_w4a8_160 = 27usize * 160 * slot_b;
         let minicpm5_w4a8_161 = 27usize * 161 * slot_b;
         assert_eq!(
@@ -18489,7 +18519,7 @@ mod tests {
                 5,
             ),
             2,
-            "11 GiB MemAvailable must fall back cleanly to ns = 2"
+            "11 GiB covers two capped windows after the host reserve"
         );
         assert_eq!(
             initial_device_session_count_with_w4a8(
@@ -18654,8 +18684,15 @@ pub fn host_headroom() -> Option<usize> {
 }
 
 #[cfg(feature = "npu-device")]
-pub fn decode_under_pressure(weights: &WeightStore, kv: usize) -> bool {
+pub fn decode_under_pressure(weights: &WeightStore, kv: usize, snap_mini: bool) -> bool {
+    let use_decode_reserve = snap_mini && multipd::calibrated_x_plus();
     multipd::available_after_weights(multipd::weight_margins(weights))
-        .and_then(|free| multipd::surplus_decode(free, kv))
+        .and_then(|free| {
+            if use_decode_reserve {
+                multipd::surplus_decode(free, kv)
+            } else {
+                multipd::surplus(free, kv)
+            }
+        })
         .is_none()
 }

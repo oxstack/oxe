@@ -1,3 +1,10 @@
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX) && !defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
+#define OXE_DECODE_PAIR ldp
+#define OXE_DECODE_PREFETCH pldl1keep
+#else
+#define OXE_DECODE_PAIR ldnp
+#define OXE_DECODE_PREFETCH pldl1strm
+#endif
 #include "oxe_asm_macros.h"
 // Wave 14. Decode ABI matches oxe_vl_*_1lane (K, out, weights, act, N).
 // Verify trials take output and activation pointer arrays and a sixth M argument.
@@ -59,9 +66,9 @@ OXE_FUNC_END(\name)
     ld1r {v21.2d},[x6],#8
     ldp q19,q20,[x8,#(\off+32)]
 .else
-    ldnp q17,q18,[x8,#\off]
+    OXE_DECODE_PAIR q17,q18,[x8,#\off]
     ld1r {v21.2d},[x6],#8
-    ldnp q19,q20,[x8,#(\off+32)]
+    OXE_DECODE_PAIR q19,q20,[x8,#(\off+32)]
 .endif
     ld1r {v22.2d},[x7],#8
     nibble 17,1,5
@@ -93,11 +100,11 @@ OXE_FUNC_END(\name)
 .macro stripe5 off
     ld1r {v21.2d},[x6],#8
     ld1r {v22.2d},[x7],#8
-    ldnp q17,q18,[x8,#\off]
+    OXE_DECODE_PAIR q17,q18,[x8,#\off]
     ldp q19,q20,[x13,#\off]
     five 17,19,1,5
     five 18,20,2,6
-    ldnp q17,q18,[x8,#(\off+32)]
+    OXE_DECODE_PAIR q17,q18,[x8,#(\off+32)]
     ldp q19,q20,[x13,#(\off+32)]
     five 17,19,3,7
     five 18,20,4,16
@@ -122,7 +129,7 @@ start \name,8,3
     .if (\bits == 4) && \stream
     .set hint,1152
     .rept 9
-    prfm pldl1strm,[x2,#hint]
+    prfm OXE_DECODE_PREFETCH,[x2,#hint]
     .set hint,hint+128
     .endr
     .endif
@@ -278,7 +285,7 @@ asymmetric oxe_w14_q5,5
     .if apple_q6 || q6_temporal
     ldp q16,q17,[x6,#(\lo+\off)]
     .else
-    ldnp q16,q17,[x6,#(\lo+\off)]
+    OXE_DECODE_PAIR q16,q17,[x6,#(\lo+\off)]
     .endif
     ldp q18,q19,[x7,#(\hi+\off)]
     eor v18.16b,v18.16b,v31.16b
@@ -351,13 +358,13 @@ start \name,8,3
     // One packed record ahead, covering both planes.
     .set hint,1680
     .rept 14
-    prfm pldl1strm,[x2,#hint]
+    prfm OXE_DECODE_PREFETCH,[x2,#hint]
     .set hint,hint+128
     .endr
     .elseif apple_q6
     .set hint,1680
     .rept 27
-    prfm pldl1strm,[x2,#hint]
+    prfm OXE_DECODE_PREFETCH,[x2,#hint]
     .set hint,hint+64
     .endr
     .endif
@@ -412,7 +419,7 @@ start oxe_w14_q80,5,2
     movi v24.4s,#0
     movi v25.4s,#0
     .irp off,0,32,64,96
-    ldnp q0,q1,[x2,#\off]
+    OXE_DECODE_PAIR q0,q1,[x2,#\off]
     ld1r {v2.2d},[x5],#8
     sdot v24.4s,v0.16b,v2.16b
     sdot v25.4s,v1.16b,v2.16b
@@ -489,10 +496,10 @@ OXE_SYM(oxe_w14_q80_packed):
     ldp q26,q27,[x13,#32]
     ldr d17,[x13,#64]
     add x13,x13,#72
-    ldnp q0,q1,[x2]
-    ldnp q2,q3,[x2,#32]
-    ldnp q4,q5,[x2,#64]
-    ldnp q6,q7,[x2,#96]
+    OXE_DECODE_PAIR q0,q1,[x2]
+    OXE_DECODE_PAIR q2,q3,[x2,#32]
+    OXE_DECODE_PAIR q4,q5,[x2,#64]
+    OXE_DECODE_PAIR q6,q7,[x2,#96]
     zip1 v16.8h,v16.8h,v16.8h
     dup v17.2d,v17.d[0]
     movi v28.4s,#0
@@ -538,14 +545,14 @@ OXE_SYM(oxe_w14_q80_pairs):
 3:  ldr d16,[x2],#8
     ld1r {v17.4h},[x9],#2
     ld1r {v18.4h},[x11],#2
-    ldnp q0,q1,[x2]
-    ldnp q2,q3,[x2,#32]
+    OXE_DECODE_PAIR q0,q1,[x2]
+    OXE_DECODE_PAIR q2,q3,[x2,#32]
     zip1 v17.4h,v17.4h,v18.4h
     zip1 v16.8h,v16.8h,v16.8h
     ldp q20,q21,[x9],#32
     ldp q22,q23,[x11],#32
-    ldnp q4,q5,[x2,#64]
-    ldnp q6,q7,[x2,#96]
+    OXE_DECODE_PAIR q4,q5,[x2,#64]
+    OXE_DECODE_PAIR q6,q7,[x2,#96]
     zip1 v24.2d,v20.2d,v22.2d
     zip2 v25.2d,v20.2d,v22.2d
     zip1 v26.2d,v21.2d,v23.2d
@@ -655,10 +662,10 @@ OXE_SYM(\name):
     movi v31.4s,#0
 .endif
 2:  ldr d16,[x2],#8
-    ldnp q0,q1,[x2]
-    ldnp q2,q3,[x2,#32]
-    ldnp q4,q5,[x2,#64]
-    ldnp q6,q7,[x2,#96]
+    OXE_DECODE_PAIR q0,q1,[x2]
+    OXE_DECODE_PAIR q2,q3,[x2,#32]
+    OXE_DECODE_PAIR q4,q5,[x2,#64]
+    OXE_DECODE_PAIR q6,q7,[x2,#96]
     zip1 v16.8h,v16.8h,v16.8h
     fcvtl2 v17.4s,v16.8h
     fcvtl v16.4s,v16.4h
@@ -747,7 +754,7 @@ OXE_SYM(\name):
     ldp q2,q3,[x2,#32]
     ldp q4,q5,[x2,#64]
     ldp q6,q7,[x2,#96]
-    prfm pldl1strm,[x2,#544]
+    prfm OXE_DECODE_PREFETCH,[x2,#544]
     add x2,x2,#128
     zip1 v16.8h,v16.8h,v16.8h
     fcvtl2 v17.4s,v16.8h
@@ -857,3 +864,6 @@ asymmetric oxe_w14_q4_base,4,0
 sixkernel oxe_w14_q6_base,0,0
 #endif
 #endif
+
+#undef OXE_DECODE_PAIR
+#undef OXE_DECODE_PREFETCH

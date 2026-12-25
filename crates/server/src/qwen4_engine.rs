@@ -895,11 +895,22 @@ impl PromptLookup {
             .or_else(|| sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out))
             .map(|len| {
                 out.truncate(match len {
-                    5..=7 if width == CopyWidth::ResidentCpu && sched::is_snapdragon() => 15,
+                    5..=7
+                        if width == CopyWidth::ResidentCpu
+                            && sched::is_snapdragon()
+                            && !crate::cpu_pools::x1_elite() =>
+                    {
+                        15
+                    }
                     4..=7 => PL_MAX_DEPTH,
                     // A long local match can fill a linear graph even on
                     // the first round after restoring a prompt snapshot.
-                    8.. if width == CopyWidth::ResidentCpu && sched::is_snapdragon() => 24,
+                    8.. if width == CopyWidth::ResidentCpu
+                        && sched::is_snapdragon()
+                        && !crate::cpu_pools::x1_elite() =>
+                    {
+                        24
+                    }
                     64.. if width == CopyWidth::Metal => 24,
                     _ if self.hit_ewma < 0.8 => 15,
                     _ => 24,
@@ -3300,12 +3311,12 @@ enum CopyWidth {
 }
 
 impl CopyWidth {
-    fn select(greedy: bool, strict: bool, metal: bool, resident_cpu: bool, special: bool) -> Self {
+    fn select(greedy: bool, _strict: bool, metal: bool, resident_cpu: bool, special: bool) -> Self {
         if !greedy || special {
             Self::Standard
         } else if metal {
             Self::Metal
-        } else if resident_cpu && strict {
+        } else if resident_cpu {
             Self::ResidentCpu
         } else {
             Self::Standard
@@ -3323,12 +3334,16 @@ fn sampled_fallback_without_sampler_never_widens() {
         );
         assert_eq!(CopyWidth::select(true, strict, true, false, true), Standard);
         assert_eq!(CopyWidth::select(true, strict, true, false, false), Metal);
+        assert_eq!(
+            CopyWidth::select(true, strict, false, true, false),
+            ResidentCpu
+        );
+        assert_eq!(
+            CopyWidth::select(false, strict, false, true, false),
+            Standard
+        );
+        assert_eq!(CopyWidth::select(true, strict, false, true, true), Standard);
     }
-    assert_eq!(CopyWidth::select(true, false, false, true, false), Standard);
-    assert_eq!(
-        CopyWidth::select(true, true, false, true, false),
-        ResidentCpu
-    );
 }
 
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
@@ -3588,6 +3603,7 @@ impl Qwen4Engine {
         ctx: &mut GraphCtx,
         npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
         verify_hmx_allowed: bool,
+        fast_w4a8: bool,
     ) {
         if let Some(npu) = npu {
             let ud =
@@ -3604,7 +3620,7 @@ impl Qwen4Engine {
                 } else {
                     0
                 };
-                ctx.set_npu_verify_min_tokens(verify_min);
+                ctx.set_npu_verify(verify_min, fast_w4a8);
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -4016,7 +4032,7 @@ impl Qwen4Engine {
             );
         }
         #[cfg(feature = "flash-npu")]
-        Self::attach_npu(&mut ctx, &npu, false);
+        Self::attach_npu(&mut ctx, &npu, false, false);
         if let Some(ref gpu) = gpu {
             let ud =
                 (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
@@ -4225,7 +4241,9 @@ impl Qwen4Engine {
         // Residency is known only after admitting expert slabs.
         let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
         let high_resident = resident
-            || (sched::is_snapdragon() && experts.as_ref().is_some_and(|e| e.is_high_resident()));
+            || (sched::is_snapdragon()
+                && !crate::cpu_pools::x1_elite()
+                && experts.as_ref().is_some_and(|e| e.is_high_resident()));
         // Keep all 7 quiet compute cores on high-residency 32 GiB X Plus hosts
         // (quota >= 160/256, leaving CPU 0 as dedicated NVMe/IRQ core); only
         // reserve a second NVMe core when low-RAM streaming (quota < 160).
@@ -4630,7 +4648,10 @@ impl Qwen4Engine {
                 self.fast_npu_verify
                     .resolve(npu.verify_hmx_min_tokens(), fast_active)
             });
-            self.ctx.set_npu_verify_min_tokens(verify_min);
+            self.ctx.set_npu_verify(verify_min, self.fast_w4a8);
+            if let Some(experts) = &self._experts {
+                experts.set_allow_routed_w4a8(self.fast_w4a8);
+            }
         }
     }
 
@@ -5546,6 +5567,7 @@ impl Qwen4Engine {
                     match_len,
                     df.sam_draft_buf.len(),
                 ) || (sched::is_snapdragon()
+                    && !crate::cpu_pools::x1_elite()
                     && matches!(
                         copy_src,
                         model::dflash::LinearCopySource::LiveSam
@@ -7028,7 +7050,10 @@ impl Qwen4Engine {
         // Wide GDN replay is optional and does not set the graph width.
         let resident_cpu = spec_tree::LINUX_ARM
             && self._experts.as_ref().is_some_and(|e| {
-                e.is_fully_resident() || (sched::is_snapdragon() && e.is_high_resident())
+                e.is_fully_resident()
+                    || (sched::is_snapdragon()
+                        && !crate::cpu_pools::x1_elite()
+                        && e.is_high_resident())
             });
         let xplus_wide_copy = sched::is_snapdragon() && !crate::cpu_pools::x1_elite();
         let width = CopyWidth::select(
@@ -7200,10 +7225,7 @@ impl Qwen4Engine {
                     self._experts
                         .as_ref()
                         .is_some_and(|e| e.is_fully_resident()),
-                    self.strict_greedy
-                        && sampler.is_none()
-                        && choose.is_none()
-                        && !self.is_fast_mode_active(),
+                    self.greedy_request && sampler.is_none() && choose.is_none(),
                     pl_chosen,
                     self.spec_cost.marginal_verify_ms(6, 6., false),
                     mtp.calibration.expensive_verify(),
@@ -7764,7 +7786,9 @@ impl Qwen4Engine {
         }
         let tv = std::time::Instant::now();
         // A linear Metal copy must use the full target even below the 16-row
-        // pruning limit and across `need_all_logits` paths. Restore on errors too.
+        // pruning limit and across `need_all_logits` paths. On CPU native MTP,
+        // per-token deterministic pruning keeps warm copy bursts aligned with
+        // cold edits and faster than `:strict`. Restore on errors too.
         let fast_active = self.is_fast_mode_active();
         let protect_copy = width == CopyWidth::Metal && used_pl && !is_tree && fast_active;
         let copy_guard = CopyGuard {
@@ -8180,27 +8204,7 @@ impl Qwen4Engine {
             }
             FastMode::NearLossless(cfg) => {
                 let xplus = sched::is_snapdragon() && !crate::cpu_pools::x1_elite();
-                let mut cfg = cfg;
-                if xplus {
-                    if cfg.turbo {
-                        // Keep proven k=5 sweet spot with slightly higher tau/relaxation
-                        // than :fast for clean monotonic :strict < :fast < :turbo on X Plus.
-                        cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.040);
-                        cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.055);
-                        cfg.relax_delta = cfg.relax_delta.min(1.45);
-                    } else {
-                        cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.030);
-                        cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.045);
-                    }
-                }
-                let min_k = if xplus
-                    && cfg.turbo
-                    && cfg.moe_min_k == crate::engine::FastConfig::default_turbo().moe_min_k
-                {
-                    5
-                } else if xplus && !cfg.turbo && cfg.moe_min_k == 0 {
-                    6
-                } else if cfg.moe_min_k > 0 {
+                let min_k = if cfg.moe_min_k > 0 {
                     cfg.moe_min_k
                 } else if cfg.turbo {
                     5
@@ -8224,40 +8228,100 @@ impl Qwen4Engine {
                     && self.npu_active()
                     && self.threads == 8
                     && crate::cpu_pools::x1_elite();
-                let tau_solo = if native_elite
-                    || (!xplus
-                        && self
-                            ._experts
-                            .as_ref()
-                            .is_some_and(|e| e.is_fully_resident()))
+                let tau_solo = if xplus {
+                    cfg.moe_prune_tau_solo
+                        .min(if cfg.turbo { 0.055 } else { 0.045 })
+                } else if native_elite
+                    || self
+                        ._experts
+                        .as_ref()
+                        .is_some_and(|e| e.is_fully_resident())
                 {
                     0.
                 } else {
                     cfg.moe_prune_tau_solo
                 };
-                // Preserve early rejection in the fused head for device MTP on X Elite/non-X Plus.
-                let delta = if (self.dflash2.is_none() && self.npu_active() && !xplus)
-                    || (!cfg.turbo && self.narrow_dflash())
-                {
-                    0.
-                } else if !cfg.turbo && sched::is_snapdragon() && cfg.relax_delta > 0. {
-                    // Offset MoE pruning logit drift on Snapdragon :fast while
-                    // preserving all two-sided HARD/TIGHT syntax and control locks.
-                    cfg.relax_delta.max(0.90)
+                // On 8-worker X Elite native MTP, keep `relax_delta = 0.0` (preserving
+                // instant exact-threshold `linear` LM-head early rejection across 248K
+                // vocab rows and 100% deterministic fresh-process outputs) and separate
+                // per-token deterministic MoE pruning (`moe_tau_solo = 0.0`) cleanly:
+                // - `:fast` uses `tau = 0.055, min_k = 6, edge = 4/4` (`0.000000` KL on
+                //   shadow-strict while trimming weak tail experts across 32 middle layers).
+                // - `:turbo` uses `tau = 0.145, min_k = 4, edge = 2/3` (cutting ~40% of
+                //   middle-layer MoE expert reads while preserving 2 leading + 3 trailing
+                //   layers for clean `blk.40` hidden states and JSON/Code contracts).
+                let (tau, min_k, edge_first, edge_last, delta, gap_lock) = if native_elite {
+                    let base_lock = qwen4_gap_lock(
+                        cfg,
+                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                    );
+                    if cfg.turbo {
+                        (0.145f32, min_k.max(4), 2usize, 3usize, 0.0f32, base_lock)
+                    } else {
+                        (0.055f32, min_k.max(6), 4usize, 4usize, 0.0f32, base_lock)
+                    }
+                } else if xplus {
+                    let min_k = if cfg.turbo
+                        && cfg.moe_min_k == crate::engine::FastConfig::default_turbo().moe_min_k
+                    {
+                        5
+                    } else {
+                        min_k
+                    };
+                    let tau = cfg.moe_prune_tau.min(if cfg.turbo { 0.040 } else { 0.030 });
+                    let delta = if !cfg.turbo && self.narrow_dflash() {
+                        0.
+                    } else if !cfg.turbo && cfg.relax_delta > 0. {
+                        cfg.relax_delta.max(0.90)
+                    } else if cfg.turbo {
+                        cfg.relax_delta.min(1.45)
+                    } else {
+                        cfg.relax_delta
+                    };
+                    (
+                        tau,
+                        min_k,
+                        cfg.moe_edge_first,
+                        cfg.moe_edge_last,
+                        delta,
+                        qwen4_gap_lock(
+                            cfg,
+                            std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                        ),
+                    )
                 } else {
-                    cfg.relax_delta
+                    // Preserve early rejection in the fused head for device MTP.
+                    let delta = if (self.dflash2.is_none() && self.npu_active())
+                        || (!cfg.turbo && self.narrow_dflash())
+                    {
+                        0.
+                    } else if !cfg.turbo && sched::is_snapdragon() && cfg.relax_delta > 0. {
+                        // Offset MoE k=6 pruning logit drift on Snapdragon :fast while
+                        // preserving all two-sided HARD/TIGHT syntax and control locks.
+                        cfg.relax_delta.max(1.05)
+                    } else {
+                        cfg.relax_delta
+                    };
+                    (
+                        cfg.moe_prune_tau,
+                        min_k,
+                        cfg.moe_edge_first,
+                        cfg.moe_edge_last,
+                        delta,
+                        qwen4_gap_lock(
+                            cfg,
+                            std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                        ),
+                    )
                 };
                 self.configure_fast_mode_v2(
                     delta,
-                    qwen4_gap_lock(
-                        cfg,
-                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
-                    ),
-                    cfg.moe_prune_tau,
+                    gap_lock,
+                    tau,
                     tau_solo,
                     min_k,
-                    cfg.moe_edge_first,
-                    cfg.moe_edge_last,
+                    edge_first,
+                    edge_last,
                     cfg.qsa_top_k,
                     draft_cap,
                 );
@@ -8437,7 +8501,9 @@ impl Engine for Qwen4Engine {
         true
     }
     fn resume_request(&mut self, prompt: usize, predict: i64) {
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) || sched::is_snapdragon() {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
+            || (sched::is_snapdragon() && !crate::cpu_pools::x1_elite())
+        {
             self.verify_end = greedy_verify_end(self.context, prompt, predict);
         }
     }
@@ -8523,7 +8589,15 @@ impl Engine for Qwen4Engine {
             #[cfg(feature = "flash-npu")]
             {
                 self._npu = npu;
-                Self::attach_npu(&mut self.ctx, &self._npu, verify_hmx_allowed);
+                if let Some(experts) = &self._experts {
+                    experts.set_allow_routed_w4a8(self.fast_w4a8);
+                }
+                Self::attach_npu(
+                    &mut self.ctx,
+                    &self._npu,
+                    verify_hmx_allowed,
+                    self.fast_w4a8,
+                );
             }
             if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {
                 return Err(EngineError(
@@ -8532,7 +8606,10 @@ impl Engine for Qwen4Engine {
             }
             if let Some(df) = &mut self.dflash2 {
                 let resident = self._experts.as_ref().is_some_and(|e| {
-                    e.is_fully_resident() || (sched::is_snapdragon() && e.is_high_resident())
+                    e.is_fully_resident()
+                        || (sched::is_snapdragon()
+                            && !crate::cpu_pools::x1_elite()
+                            && e.is_high_resident())
                 });
                 df.guard.set_resident(resident);
             }

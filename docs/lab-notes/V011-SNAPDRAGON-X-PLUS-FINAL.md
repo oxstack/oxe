@@ -139,6 +139,8 @@ All runs executed serially inside isolated `systemd-run --user --scope` units wi
 
 `7/7` quiet cores (`[4,1,5,2,6,3,7]`, already promoted in `crates/server/src/cpu_pools.rs:119-137` while preserving Qwen4's `(6, 7)` storage-reader split) wins all 5 Nanbeige cases by `+4.1%` to `+14.4%` with zero IRQ0 contention (`oxe-npu-rpc` isolated on CPU `0`).
 
+The receipts show two distinct digests across the three relaxed `minicpm5_w4a8` `:fast` passes, and `nanbeige_7c` `:fast` code pass 2 dipped to `20.86 tok/s` with the median unchanged.
+
 ### 3.4 FLUX.2 Klein 512×512 (`art` `:fast` / `art:turbo`, seed `7`)
 
 | Mode | Historical Watermark | Round-9 Reference | Round-10 Median | 3-Pass Runs | PNG SHA-256 (3/3 Parity) | HWM / Swap / CMA |

@@ -25,15 +25,17 @@ void *fake_dlsym(void *lib, const char *name) {
     return NULL; /* fail symbol resolution after a successful open */
 }
 
-static int closed, freed, lost_reply;
+static int closed, freed, lost_reply, bad_fd, map_fail, saw_nonzero_on_free;
 static void *allocate(int heap, uint32_t flags, int n) {
     (void)heap; (void)flags;
-    return malloc(n);
+    void *p = malloc(n);
+    if (p) memset(p, 0x5a, (size_t)n);
+    return p;
 }
-static int descriptor(void *p) { (void)p; return 3; }
+static int descriptor(void *p) { (void)p; return bad_fd ? -1 : 3; }
 static int map_ok(int d, int fd, void *p, int off, size_t n, enum fastrpc_map_flags flags) {
     (void)d; (void)fd; (void)p; (void)off; (void)n; (void)flags;
-    return 0;
+    return map_fail ? -1 : 0;
 }
 static int unmap_error(int d, int fd, void *p, size_t n) {
     (void)d; (void)fd; (void)p; (void)n;
@@ -54,6 +56,11 @@ static int stall(remote_handle64 handle) {
 }
 static int finish(remote_handle64 handle) { (void)handle; if (close_error) return -1; closed++; return 0; }
 static void release(void *p) { assert(closed == 1); freed++; free(p); }
+static void release_early(void *p) {
+    saw_nonzero_on_free = (((unsigned char *)p)[0] == 0x5a && ((unsigned char *)p)[4095] == 0x5a);
+    freed++;
+    free(p);
+}
 
 static void test_nemo_validation(void) {
     struct oxn_host *h = calloc(1, sizeof *h);
@@ -93,8 +100,37 @@ static void test_nemo_validation(void) {
     assert(check_rsp(0, rsp.op, 0, &rsp, NULL, 0) == -1);
 }
 
+#ifdef __aarch64__
+static void test_stream_mailbox(void) {
+    struct oxn_sess sess = {0};
+    assert(!posix_memalign((void **)&sess.ring, 4096, OXN_RING_BYTES));
+    memset(sess.ring, 0, OXN_RING_BYTES);
+    sess.running = 1;
+    const struct oxn_cmd cmd = {
+        .op = OXN_OP_MOE_FFN, .ver = OXN_PROTO_VER, .a = {[OXN_NARGS - 1] = 1234},
+    };
+    struct oxn_rsp rsp;
+    assert(!stream_submit_raw(&sess, &cmd, 2));
+    struct oxn_mail *mail = &sess.ring[1];
+    assert(mail->req == 1 && !memcmp(&mail->cmd, &cmd, sizeof cmd));
+    assert(stream_poll_raw(&sess, &rsp, NULL) == 0);
+    /* Simulate ordered completion with a value at the end of the payload. */
+    mail->rsp = (struct oxn_rsp) {.op = cmd.op, .magic = OXN_MAGIC,
+                                 .v = {[OXN_NVALS - 1] = 5678}};
+    cache_range(&mail->rsp, sizeof mail->rsp, 0);
+    mail->ack = 1;
+    cache_range(&mail->ack, sizeof mail->ack, 0);
+    assert(stream_poll_raw(&sess, &rsp, NULL) == 1);
+    assert(!sess.inflight && rsp.op == cmd.op && rsp.v[OXN_NVALS - 1] == 5678);
+    free(sess.ring);
+}
+#endif
+
 int main(void) {
     test_nemo_validation();
+#ifdef __aarch64__
+    test_stream_mailbox();
+#endif
     struct oxn_host *partial = NULL;
     assert(!setenv("FASTRPC_LIB", "/dev/null", 1));
     assert(!setenv("OXN_ATTENDED", "1", 1));
@@ -117,7 +153,34 @@ int main(void) {
         assert(!h->failed && !h->invoke_count && h->s[0].nbuf == OXN_DATA_SLOTS);
         assert(!oxn_host_alloc_commands(h, 0, 4096, &slot, &p, NULL, 0));
         assert(slot == OXN_DATA_SLOTS && h->invoke_count == 1);
+        assert(((unsigned char *)p)[0] == 0 && ((unsigned char *)p)[4095] == 0);
         free(p);
+        free(h);
+    }
+
+    {
+        /* Failed rpcmem_to_fd and fastrpc_mmap must not leak slots, fail the
+         * handle, or wastefully zero/flush the unmapped allocation. */
+        struct oxn_host *h = calloc(1, sizeof *h);
+        h->n = 1;
+        h->alloc = allocate;
+        h->free_ = release_early;
+        h->to_fd = descriptor;
+        h->mmap_ = map_ok;
+        h->invoke = invoke;
+        uint32_t slot = 99;
+        void *p = NULL;
+        freed = 0; saw_nonzero_on_free = 0; bad_fd = 1;
+        assert(oxn_host_alloc_map(h, 0, 4096, &slot, &p, NULL, 0) != 0);
+        assert(!h->failed && !h->invoke_count && h->s[0].nbuf == 0 && freed == 1 && saw_nonzero_on_free);
+        bad_fd = 0; map_fail = 1; saw_nonzero_on_free = 0;
+        assert(oxn_host_alloc_map(h, 0, 4096, &slot, &p, NULL, 0) != 0);
+        assert(!h->failed && !h->invoke_count && h->s[0].nbuf == 0 && freed == 2 && saw_nonzero_on_free);
+        map_fail = 0;
+#ifdef __aarch64__
+        size_t line = dcache_line_bytes();
+        assert(line >= 4 && (line & (line - 1)) == 0);
+#endif
         free(h);
     }
 

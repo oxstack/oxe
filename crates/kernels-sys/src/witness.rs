@@ -9,6 +9,21 @@ fn lanes_mask(n: usize) -> u32 {
 pub fn reachable(
     tokens: &[u32],
     parents: Option<&[i32]>,
+    group: impl FnMut(usize, usize) -> [f32; 8],
+) -> u32 {
+    reachable_relaxed(tokens, parents, 0.0, group)
+}
+
+/// Return a conservative mask of reachable lanes in a topologically ordered tree
+/// under an optional upper bound `relax_delta` (`>= 0.0`) on relaxed acceptance.
+/// When `relax_delta > 0.0`, a child token `d` with logit `v` is only proven unreachable
+/// when a sampled competitor `best.0` strictly satisfies `(best.0 - v) > relax_delta`,
+/// which guarantees rejection under every token lock tier (`HARD`/`TIGHT`/`OPEN`) and
+/// `gap12` scaling. Never accepts a token; only eliminates provably unreachable subtrees.
+pub fn reachable_relaxed(
+    tokens: &[u32],
+    parents: Option<&[i32]>,
+    relax_delta: f32,
     mut group: impl FnMut(usize, usize) -> [f32; 8],
 ) -> u32 {
     let parent = |i: usize| parents.map_or(i - 1, |p| p[i] as usize);
@@ -51,7 +66,12 @@ pub fn reachable(
             let d = tokens[i] as usize;
             if let Some(k) = bases[..n].iter().position(|&b| b == d & !7) {
                 let v = logits[k][d & 7];
-                if v.is_finite() && (best.0 > v || (best.0 == v && best.1 < d)) {
+                let beaten = if relax_delta > 0.0 {
+                    v < best.0 - relax_delta
+                } else {
+                    best.0 > v || (best.0 == v && best.1 < d)
+                };
+                if v.is_finite() && beaten {
                     live &= !(1 << i);
                 }
             }
@@ -137,4 +157,26 @@ fn missing_witness_never_accepts_or_rejects() {
         u32::MAX
     );
     assert_eq!(calls, 31);
+}
+
+#[test]
+fn reachable_relaxed_one_sided_soundness() {
+    // Competitor at token 0 has score 10.0; relax_delta = 0.55.
+    // Child 1 (tok 1, score 9.45 -> gap 0.55 <= 0.55) MUST survive.
+    // Child 2 (tok 2, score 9.40 -> gap 0.60 > 0.55) MUST be pruned along with its child 3.
+    // Child 4 (tok 3, score 9.90 -> gap 0.10 <= 0.55) MUST survive.
+    let mut row = [0.0f32; 16];
+    row[0] = 10.0;
+    row[1] = 9.45;
+    row[2] = 9.40;
+    row[3] = 9.90;
+    let mask = reachable_relaxed(&[0, 1, 2, 4, 3], Some(&[-1, 0, 0, 2, 0]), 0.55, |_, b| {
+        row[b..b + 8].try_into().unwrap()
+    });
+    assert_eq!(mask, 0b10011);
+    // Strict (0.0) prunes all children with score < 10.0.
+    let strict_mask = reachable_relaxed(&[0, 1, 2, 4, 3], Some(&[-1, 0, 0, 2, 0]), 0.0, |_, b| {
+        row[b..b + 8].try_into().unwrap()
+    });
+    assert_eq!(strict_mask, 0b00001);
 }

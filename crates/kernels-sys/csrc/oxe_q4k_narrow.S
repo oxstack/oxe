@@ -1,7 +1,14 @@
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX) && !defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
+#define OXE_DECODE_PAIR ldp
+#define OXE_DECODE_PREFETCH pldl1keep
+#else
+#define OXE_DECODE_PAIR ldnp
+#define OXE_DECODE_PREFETCH pldl1strm
+#endif
 #include "oxe_asm_macros.h"
 // One packed Q4_K block. x0 codes, x1 paired Q8 tiles, x2 scales,
 // x3 acc[p][q][4], x4 duplicated weight deltas, x5 activation deltas.
-// Each LDNP covers adjacent q. Four dot chains per token pair stay
+// Each pair load covers adjacent q. Four dot chains per token pair stay
 // live across the four k steps. The caller applies the minimum once.
 .text
 .macro narrow_dot p,a,b,c,d
@@ -50,8 +57,8 @@ OXE_SYM(\name):
     stp d12,d13,[sp,#32]
     stp d14,d15,[sp,#48]
     movi v14.16b,#15
-    prfm pldl1strm,[x0,#1024]
-    prfm pldl1strm,[x0,#1152]
+    prfm OXE_DECODE_PREFETCH,[x0,#1024]
+    prfm OXE_DECODE_PREFETCH,[x0,#1152]
     mov w11,#2
 1:  narrow_acc ldp
     mov x6,x1
@@ -84,7 +91,7 @@ OXE_SYM(\name):
     movi v31.4s,#0
 .endif
     .rept 4
-    ldnp q9,q11,[x9]
+    OXE_DECODE_PAIR q9,q11,[x9]
     add x9,x9,#64
     and v8.16b,v9.16b,v14.16b
     and v10.16b,v11.16b,v14.16b
@@ -133,3 +140,6 @@ narrow oxe_q4k_narrow2,2
 narrow oxe_q4k_narrow3,3
 narrow oxe_q4k_narrow4,4
 OXE_STACK_NOTE
+
+#undef OXE_DECODE_PAIR
+#undef OXE_DECODE_PREFETCH

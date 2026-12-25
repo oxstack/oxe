@@ -136,6 +136,7 @@ pub(crate) fn snapshot() -> ThroughputTelemetry {
 }
 
 pub(crate) struct Turn<'a> {
+    pub(crate) prefill: crate::generate::PrefillStats,
     live: &'a Counters,
     started: Instant,
     prompt_total: u64,
@@ -160,6 +161,7 @@ impl<'a> Turn<'a> {
         live.active.fetch_add(1, AcqRel);
         Self {
             live,
+            prefill: Default::default(),
             started,
             prompt_total: prompt_len as u64,
             cached: 0,

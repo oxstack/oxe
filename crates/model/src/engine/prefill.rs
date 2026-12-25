@@ -1085,11 +1085,15 @@ impl Pf {
         if self.nth != nth || self.ub < n {
             return false;
         }
-        for c in &self.ctrs {
-            c.store(0, Relaxed);
-        }
+        // All counters beyond the last pass's high-water mark are still
+        // zero. Clear only the cache lines that the preceding job used.
+        let mut used = 0;
         for t in &mut self.th {
-            t.get_mut().step = 0;
+            let thread = t.get_mut();
+            used = used.max(std::mem::take(&mut thread.step));
+        }
+        for c in &self.ctrs[..used] {
+            c.store(0, Relaxed);
         }
         *self.pf_trace.get_mut() = None;
         true
@@ -2859,7 +2863,20 @@ impl<'a> Engine<'a> {
         let turbo_skip = self.turbo_skip_moe_cfg().is_some();
         let aligned = ubatch % 256 == 0 && (pos0 % 256 == 0 || pf_group_unaligned() || turbo_skip);
         let group = if aligned && self.attn_tiled && self.trace.is_none() {
-            pf_group_for(tokens.len())
+            // With 16 active experts the second 1,024-row microbatch
+            // displaces mapped weights on a 16 GiB M2. Keep the same
+            // cancellation grid and respect fixed groups and tuned thresholds.
+            if ubatch == 1024
+                && nth == 8
+                && self.plan.desc.arch == "minicpm5_moe"
+                && sched::is_linux_m2()
+                && pf_group() == 0
+                && pf_group_thresholds() == (PF_GROUP_T1_DEFAULT, 0)
+            {
+                1
+            } else {
+                pf_group_for(tokens.len())
+            }
         } else {
             1
         };
@@ -4272,6 +4289,19 @@ impl<'a> Engine<'a> {
             8
         } else {
             CU
+        };
+        // Limit the last outstanding unit on a mixed-speed M2 team.
+        // Keep four complete 8-row groups and the same per-row dot order.
+        let cu = if pf.nth > 4
+            && n >= 128
+            && w.rows <= 4096
+            && tile
+            && self.plan.desc.arch == "nanbeige"
+            && sched::is_linux_m2()
+        {
+            32
+        } else {
+            cu
         };
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let cu = if w.is_f32()
@@ -6739,6 +6769,15 @@ impl<'a> Engine<'a> {
         let ng = kvh_count * nbg;
         let ctr = step_ctr(pf, ts);
         let mine = tid < pf.attn_nth.load(Relaxed);
+        // Q8 PV produces one contiguous vector per query. Preserve this layout
+        // through the ordered partial sums to avoid transposing every chunk
+        // and then gathering the same columns again for ungated output.
+        let contiguous_pv = pf.nth > 4
+            && self.kv.v8()
+            && self.kv8_fused
+            && !d.has_attn_gate
+            && d.arch == "nanbeige"
+            && sched::is_linux_m2();
         let mut nf = [0i32; 64];
         // moe-prefill switches (same bits either way): scratch column stride, V^T . p blocking.
         // The stride is the scratch capacity (n_ctx, or PFA_MIN_KV under fa2: tiled units then
@@ -6889,9 +6928,15 @@ impl<'a> Engine<'a> {
                             pacc,
                             &mut ts.kv8s,
                         );
-                        for c in 0..ncol {
-                            for dd in 0..hd {
-                                aot[dd * ncol + c] += ts.kv8s.pacc[c * hd + dd];
+                        if contiguous_pv {
+                            for (sum, part) in aot.iter_mut().zip(&ts.kv8s.pacc[..hd * ncol]) {
+                                *sum += part;
+                            }
+                        } else {
+                            for c in 0..ncol {
+                                for dd in 0..hd {
+                                    aot[dd * ncol + c] += ts.kv8s.pacc[c * hd + dd];
+                                }
                             }
                         }
                         q0 = q1;
@@ -6954,6 +6999,8 @@ impl<'a> Engine<'a> {
                         for dd in 0..hd {
                             o[dd] = ts.aot[dd * ncol + col] * ts.gsig[dd];
                         }
+                    } else if contiguous_pv {
+                        o.copy_from_slice(&ts.aot[col * hd..(col + 1) * hd]);
                     } else {
                         for dd in 0..hd {
                             o[dd] = ts.aot[dd * ncol + col];
@@ -7962,10 +8009,9 @@ impl<'a> Engine<'a> {
                         ],
                         n,
                     );
-                let burst = n >= 16 && self.verifying_on_npu.load(Relaxed);
-                if !shared_ov && (burst || n >= npu.min_rows()) && n <= npu.max_rows() {
+                if !shared_ov && n >= npu.min_rows() && n <= npu.max_rows() {
                     if let Some(meta) = npu.moe_layer_meta(l) {
-                        self.pf_moe_npu_single(ctx, pf, ts, l, n, meta);
+                        self.pf_moe_npu_single(ctx, pf, ts, l, n, meta, false);
                         return;
                     }
                 }
@@ -10613,6 +10659,35 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(feature = "npu-prefill")]
+    pub(super) fn copy_verify_scratch<'scratch>(
+        &self,
+        arena: &'scratch mut Option<Box<Pf>>,
+        nth: usize,
+        n: usize,
+    ) -> &'scratch Pf {
+        if arena.as_ref().is_none_or(|pf| pf.nth != nth || pf.ub < n) {
+            // The verify graph uses this arena only for MoE. One context
+            // position suffices and prefill can reclaim this slot on demand.
+            *arena = None;
+            *arena = Some(Box::new(Pf::new(
+                &self.plan.desc,
+                MAX_LANES,
+                nth,
+                1,
+                self.plan.head_chunk,
+                0,
+                self.kv,
+                false,
+                false,
+                false,
+            )));
+        }
+        let pf = arena.as_deref_mut().unwrap();
+        assert!(pf.prepare_copy_verify(nth, n));
+        pf
+    }
+
+    #[cfg(feature = "npu-prefill")]
     pub(super) fn resident_copy_moe(&self, ctx: &mut Ctx, pf: &Pf, l: usize, n: usize) {
         let de = self.plan.desc.n_embd;
         let lanes = split(n, ctx.tid, pf.nth);
@@ -10627,7 +10702,11 @@ impl<'a> Engine<'a> {
             &mut *pf.th[ctx.tid].get()
         };
         ctx.barrier();
-        self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
+        if let Some(meta) = self.npu_prefill.as_ref().unwrap().moe_layer_meta(l) {
+            self.pf_moe_npu_single(ctx, pf, ts, l, n, meta, true);
+        } else {
+            self.pf_moe(ctx, pf, ts, l, Rows { r0: 0, n });
+        }
         // SAFETY: the final prefill barrier published all residuals.
         // Lane offset is zero and workers write disjoint x2 and tap rows.
         for ln in lanes {
@@ -10653,7 +10732,8 @@ impl<'a> Engine<'a> {
         ts: &mut PfThread,
         l: usize,
         n: usize,
-        meta: crate::npu_prefill::MoeLayerMeta,
+        mut meta: crate::npu_prefill::MoeLayerMeta,
+        verify: bool,
     ) {
         let d = &self.plan.desc;
         let layer = &self.plan.layers[l];
@@ -10670,6 +10750,9 @@ impl<'a> Engine<'a> {
         };
         let banks = [staging.half_view(0), staging.half_view(1)];
         let use_multi_wave = n >= 512;
+        if verify {
+            meta.shexp_in_slot0 = false;
+        }
 
         // [1] post-attention norm + routed activations (skip dense shexp Q8_K quant if slot 0!)
         self.pf_norm_act_sub(
@@ -10846,7 +10929,7 @@ impl<'a> Engine<'a> {
                 wge,
                 wue,
                 wde,
-                w == 0,
+                w == 0 && !verify,
                 join_previous,
                 false,
             );
@@ -17261,6 +17344,49 @@ mod tests {
         (plan, ws, pool)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple M2 with all eight CPUs available"]
+    fn m2_mixed_team_q8_prefill_matches_four_workers_bitwise() {
+        assert!(sched::is_linux_m2());
+        assert_eq!(sched::online_allowed_cpus(), (0..8).collect::<Vec<_>>());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nanbeige.gguf");
+        write_nanbeige_gqa6_1l(&path);
+        let run = |nth| {
+            let (plan, ws, pool) = load_prefill_test_parts(&path, nth);
+            let eng = Engine::with_options(
+                &plan,
+                &ws,
+                EngineConfig {
+                    n_ctx: 1024,
+                    logits: true,
+                    trace: false,
+                    profile: false,
+                },
+                EngineOptions {
+                    verify_lanes: 1,
+                    mtp: None,
+                    kv_type: Some(KvType::KV8),
+                },
+            )
+            .unwrap();
+            let mut bits = Vec::new();
+            // Cross multiple 256-position PV chunks and end on a partial tile.
+            for n in [256, 257, 31] {
+                let tokens: Vec<_> = (0..n).map(|i| (i * 19 + 1) % 64).collect();
+                eng.prefill(&pool, &tokens, 256).unwrap();
+                assert!(eng.logits().iter().all(|v| v.is_finite()));
+                bits.extend(eng.logits().iter().map(|v| v.to_bits()));
+            }
+            assert_eq!(bits.len(), 3 * 64);
+            bits
+        };
+        let reference = run(4);
+        assert_eq!(run(6), reference);
+        assert_eq!(run(8), reference);
+    }
+
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
     #[test]
     fn only_q8k_tracks_the_projection_consumer() {
@@ -17331,6 +17457,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    #[test]
+    fn resident_w4a8_copy_verify_respects_width_and_strict_mode() {
+        use crate::npu_prefill::{Config, TEST_W4A8_MOE_MODE};
+        let path = std::env::temp_dir().join(format!("moe-copy-{}.gguf", std::process::id()));
+        crate::testkit::mini_minicpm5_mixed_model(&path);
+        let (plan, ws, pool) = load_prefill_test_parts(&path, 1);
+        let mut eng = Engine::with_options(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 256,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions {
+                verify_lanes: 32,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        let prompt = [1, 2, 3, 4];
+        let tokens = [5; 32];
+        // Leave a short prefill arena and a CPU KV prefix before attaching HMX.
+        eng.prefill(&pool, &prompt, 32).unwrap();
+        eng.verify_copy(&pool, &tokens, &[1.; 32]);
+        let reference = |eng: &Engine<'_>| {
+            (0..32)
+                .flat_map(|i| eng.logits_lane(i).iter().map(|x| x.to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let strict = reference(&eng);
+        TEST_W4A8_MOE_MODE.with(|mode| mode.set(Some(oxn::wfmt::W4a8MoeMode::On)));
+        let attached = eng.enable_npu_prefill(
+            &Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 1,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            attached.unwrap().moe_hot_slots_per_layer,
+            plan.desc.n_expert + 1
+        );
+        eng.npu_prefill.as_mut().unwrap().copy_verify = true;
+        eng.verify_copy(&pool, &tokens, &[1.; 32]);
+        assert_eq!(reference(&eng), strict);
+        eng.set_fast_config(0.20, 0., 0, true);
+        for n in [3, 4, 7, 16, 32] {
+            let before = eng.npu_prefill_stats().unwrap().moe_zero_copy_experts;
+            eng.verify_copy(&pool, &tokens[..n], &[1.; 32][..n]);
+            let stats = eng.npu_prefill_stats().unwrap();
+            assert_eq!(stats.moe_zero_copy_experts > before, n >= 4, "width {n}");
+            assert_eq!(stats.moe_cpu_retries, 0, "width {n}");
+            assert!((0..n).all(|i| eng.logits_lane(i).iter().all(|x| x.is_finite())));
+        }
+        eng.set_fast_config(0., 0., 0, false);
+        eng.verify_copy(&pool, &tokens, &[1.; 32]);
+        assert_eq!(reference(&eng), strict);
     }
 
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]

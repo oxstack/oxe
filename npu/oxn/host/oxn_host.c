@@ -170,21 +170,47 @@ static int load_lib(struct oxn_host * h, char * err, size_t errlen) {
 #undef SYM
 
 #ifdef __aarch64__
-static inline void sync_line(const volatile void *p) {
-    __asm__ volatile("dc civac, %0\n dsb sy" :: "r"(p) : "memory");
+static size_t dcache_line_bytes(void) {
+    static size_t cached = 0;
+    size_t line = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (!line) {
+        uint64_t ctr = 0;
+        __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+        line = (size_t)4u << ((ctr >> 16) & 0xfu);
+        if (line < 4u) line = 64u;
+        __atomic_store_n(&cached, line, __ATOMIC_RELAXED);
+    }
+    return line;
+}
+
+static inline void cache_range(const volatile void *p, size_t bytes, int invalidate) {
+    if (!p || !bytes) return;
+    const size_t line = dcache_line_bytes();
+    const uintptr_t addr = (uintptr_t)p;
+    const uintptr_t start = addr & ~(uintptr_t)(line - 1u);
+    const uintptr_t end = (bytes > UINTPTR_MAX - addr) ? UINTPTR_MAX : addr + bytes;
+    for (uintptr_t cur = start; cur < end; ) {
+        if (invalidate)
+            __asm__ volatile("dc civac, %0" :: "r"(cur) : "memory");
+        else
+            __asm__ volatile("dc cvac, %0" :: "r"(cur) : "memory");
+        if (cur > UINTPTR_MAX - line) break;
+        cur += line;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 static int stream_open(struct oxn_host *h, struct oxn_sess *s) {
     s->ring = h->alloc(RPCMEM_HEAP_ID_SYSTEM_, RPCMEM_DEFAULT_FLAGS_, OXN_RING_BYTES);
     if (!s->ring) return -1;
     s->ring_fd = h->to_fd(s->ring);
-    memset(s->ring, 0, OXN_RING_BYTES);
-    for (unsigned i = 0; i < OXN_RING_BYTES; i += 64) sync_line((char *)s->ring + i);
     if (s->ring_fd < 0 || h->mmap_(s->dom, s->ring_fd, s->ring, 0, OXN_RING_BYTES, FASTRPC_MAP_FD_DELAYED)) {
         h->free_(s->ring);
         s->ring = NULL;
         return -1;
     }
+    memset(s->ring, 0, OXN_RING_BYTES);
+    cache_range(s->ring, OXN_RING_BYTES, 0);
     s->owner = h;
     return 0;
 }
@@ -261,9 +287,11 @@ static int stream_submit_raw(struct oxn_sess *s, const struct oxn_cmd *cmd, doub
     struct oxn_mail *m = &s->ring[seq & 63];
     const double t0 = now_s();
     m->cmd = *cmd;
-    sync_line(&m->cmd);
+    // Complete the payload clean before the DSP can observe the doorbell.
+    // Clean-only keeps producer lines resident and covers sub-64B DminLine.
+    cache_range(&m->cmd, sizeof m->cmd, 0);
     __atomic_store_n(&m->req, seq, __ATOMIC_RELEASE);
-    sync_line(&m->req);
+    cache_range(&m->req, sizeof m->req, 0);
     if (!s->running && stream_spawn_rpc(s, seq)) return -1;
     t.start = t0;
     t.deadline = t0 + timeout_s;
@@ -284,7 +312,7 @@ static int stream_poll_raw(struct oxn_sess *s, struct oxn_rsp *rsp, double *wall
     struct stream_ticket *t = stream_head(s);
     const int stop = t->op == OXN_OP_STOP;
     struct oxn_mail *m = &s->ring[seq & 63];
-    sync_line(&m->ack);
+    cache_range(&m->ack, sizeof m->ack, 1);
     if (__atomic_load_n(&m->ack, __ATOMIC_ACQUIRE) != seq) {
         if (now_s() >= t->deadline) goto fatal;
         if (!__atomic_load_n(&s->done, __ATOMIC_ACQUIRE)) return 0;
@@ -297,7 +325,7 @@ static int stream_poll_raw(struct oxn_sess *s, struct oxn_rsp *rsp, double *wall
             return 0;
         }
     } else {
-        sync_line(&m->rsp);
+        cache_range(&m->rsp, sizeof m->rsp, 1);
         *rsp = m->rsp;
         if (stop && (stream_join(s) || s->last != seq)) goto fatal;
         if (s->inflight > 1 && (rsp->status || rsp->magic != OXN_MAGIC || rsp->op != t->op))
@@ -1127,7 +1155,13 @@ static int alloc_map(int commands, struct oxn_host * h, int session, size_t byte
         return -1;
     }
     b->fd = h->to_fd(b->p);
-    memset(b->p, 0, bytes);
+    if (b->fd < 0) {
+        int fd = b->fd;
+        h->free_(b->p);
+        memset(b, 0, sizeof *b);
+        set_err(err, errlen, "rpcmem_to_fd %zu bytes: %d", bytes, fd);
+        return -1;
+    }
 
     const int merr = h->mmap_(s->dom, b->fd, b->p, 0, bytes, FASTRPC_MAP_FD_DELAYED);
     if (merr) {
@@ -1148,6 +1182,13 @@ static int alloc_map(int commands, struct oxn_host * h, int session, size_t byte
     if (checked_cmd(h, session, OXN_OP_MMAP, a, 3, &r, NULL, err, errlen)) return -1;
     b->pending = 0;
     b->dsp_mapped = 1;
+    /* Zero after mappings succeed and clean+invalidate CPU cache lines so a
+     * later post-DMA dc civac on a cached output buffer can never write stale
+     * dirty zeros back over device output. */
+    memset(b->p, 0, bytes);
+#ifdef __aarch64__
+    cache_range(b->p, bytes, 1);
+#endif
     s->sv[sl].bytes = (uint32_t) bytes;
     *slot = sl;
     *ptr = b->p;

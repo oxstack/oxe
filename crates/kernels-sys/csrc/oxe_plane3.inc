@@ -7,22 +7,9 @@ static_assert(sizeof(Meta3) == 12);
 extern "C" double oxe_plane3_upper(const uint8_t *, const Activation *, const Meta3 *, double);
 #ifdef __linux__
 extern "C" double oxe_plane3_upper_keep(const uint8_t *, const Activation *, const Meta3 *, double);
+#include "oxe_cpu_implementer.inc"
 static bool oxe_plane3_oryon() {
-    static const bool oryon = [] {
-        if (FILE *f = std::fopen("/proc/cpuinfo", "r")) {
-            char line[128];
-            bool ok = false;
-            while (std::fgets(line, sizeof(line), f)) {
-                if (std::strstr(line, "CPU implementer") && std::strstr(line, "0x51")) {
-                    ok = true;
-                    break;
-                }
-            }
-            std::fclose(f);
-            return ok;
-        }
-        return false;
-    }();
+    static const bool oryon = oxe_cpu_implementer(0x51);
     return oryon;
 }
 #endif

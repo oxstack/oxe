@@ -349,7 +349,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_MLX_DIRECT_AUDIT", Kind::Bool01),
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_QWEN4_MULTI_BATCH", Kind::Bool01),
-    ("OXE_MINI_METAL_DECODE", Kind::Word(&["on", "off", "0"])),
+    (
+        "OXE_MINI_METAL_DECODE",
+        Kind::Word(&["on", "off", "0", "1"]),
+    ),
     ("OXE_METAL_CHAIN", Kind::Word(&["off", "auto", "on"])),
     ("OXE_MINI_METAL_PRUNE", Kind::Word(&["on", "off"])),
     ("OXE_METAL_QWEN_FIXED_K", Kind::Word(&["on", "off"])),
@@ -1603,6 +1606,25 @@ fn astra_proposal_flags() {
 }
 
 #[test]
+fn m2_qualification_settings() {
+    let env = [
+        ("OXE_THERMAL_PACE".into(), "auto".into()),
+        ("OXE_THERMAL_PI_TARGET_C".into(), "78".into()),
+        ("OXE_BATCH_MAX_SEQS".into(), "1".into()),
+        ("OXE_FORBID_FALLBACK".into(), "1".into()),
+        ("OXE_PF_GROUP".into(), "1".into()),
+        ("OXE_M2_REPLAY_K14".into(), "1".into()),
+        ("OXE_EV_DEPTH".into(), "1".into()),
+    ];
+    let report = check_env(&env);
+    assert!(report.errors.is_empty() && report.warnings.is_empty());
+    for (target, ok) in [("54", false), ("55", true), ("79", false)] {
+        let check = check_env(&[("OXE_THERMAL_PI_TARGET_C".into(), target.into())]);
+        assert_eq!(check.errors.is_empty(), ok);
+    }
+}
+
+#[test]
 fn adaptive_and_rewind_settings() {
     let valid = |key: &str, value: &str| check_env(&[(key.into(), value.into())]).errors.is_empty();
     for key in [
@@ -1626,6 +1648,7 @@ fn boolean_switches() {
         "OXE_SPEC_SERIES",
         "OXE_NEMO_CURATED",
         "OXE_NPU_FULL_HOT",
+        "OXE_NPU_MOE_VERIFY",
         "OXE_NEMO_EXPERT_RENDEZVOUS",
         "OXE_QWEN4_HYBRID_COHORT",
         "OXE_EXPERT_RENDEZVOUS",
@@ -1749,6 +1772,19 @@ fn known_environment_keys_are_unique() {
             .errors
             .is_empty());
     }
+    for value in ["on", "off", "0", "1"] {
+        assert!(
+            check_env(&[("OXE_MINI_METAL_DECODE".into(), value.into())])
+                .errors
+                .is_empty(),
+            "OXE_MINI_METAL_DECODE={value}"
+        );
+    }
+    assert!(
+        !check_env(&[("OXE_MINI_METAL_DECODE".into(), "invalid".into())])
+            .errors
+            .is_empty()
+    );
     let runtime: std::collections::HashSet<&str> = runtime_keys().collect();
     for key in ["OXE_QSA_UNION", "OXE_ADAPTIVE_MOE_SPEC"] {
         assert!(runtime.contains(key), "{key} missing from runtime_keys");

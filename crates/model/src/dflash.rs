@@ -2890,16 +2890,9 @@ impl DsparkModel {
         &mut self,
         target_gguf: &Path,
     ) -> Result<Option<usize>, String> {
+        // On calibrated X Plus, keep the 16K head in Q4_K to preserve DSpark acceptance.
         let env_raw = std::env::var("OXE_DSPARK_DRAFT_VOCAB").ok();
-        let default_raw = if env_raw.is_none() && self.metal_q4 {
-            Some("16384")
-        } else if env_raw.is_none() && sched::is_snapdragon() {
-            // On Snapdragon Oryon CPU, Q4_K 16K draft head avoids Q2_K's ~40%
-            // acceptance drop on MiniCPM5 Q8_0 DSpark while keeping LM-head latency tiny.
-            Some("16384")
-        } else {
-            None
-        };
+        let default_raw = (self.metal_q4 || sched::calibrated_x_plus()).then_some("16384");
         self.apply_draft_vocab(target_gguf, env_raw.as_deref().or(default_raw))
     }
 
@@ -4575,7 +4568,7 @@ impl DsparkModel {
                                 && rem == 7
                                 && layer.ffn_down.act_type() == Some(ActType::Q8K)
                                 && !layer.ffn_down.is_ane()
-                                && !sched::is_snapdragon()
+                                && !sched::calibrated_x_plus()
                                 && kernels_sys::minicpm5::expert_supported() =>
                             {
                                 Some((g, u))
@@ -6226,6 +6219,7 @@ pub const ECOSPEC_MAX_CHAIN_NOVEL_RATIO: f64 = 0.90;
 #[derive(Clone, Debug)]
 pub struct SpecCostModel {
     hydra: crate::hydra_policy::HydraController,
+    hydra_fast: crate::hydra_policy::HydraController,
     /// EWMA neural draft time (ms).
     pub draft_ms: f64,
     draft_obs: u32,
@@ -6652,6 +6646,7 @@ impl SpecCostModel {
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
             hydra: Default::default(),
+            hydra_fast: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6705,6 +6700,7 @@ impl SpecCostModel {
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
             hydra: Default::default(),
+            hydra_fast: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6774,6 +6770,7 @@ impl SpecCostModel {
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
             hydra: Default::default(),
+            hydra_fast: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6788,6 +6785,7 @@ impl SpecCostModel {
     /// and `sibling_alpha` remain preserved.
     pub fn reset_session(&mut self, reset_verify_for_ctx_drop: bool) {
         self.hydra = Default::default();
+        self.hydra_fast = Default::default();
         self.cal_pred_sum = 24.0;
         self.cal_acc_sum = 24.0;
         self.slot_succ = [0.75; SPEC_TREE_MAX_VERIFY];
@@ -6829,7 +6827,7 @@ impl SpecCostModel {
         b1_nodes: usize,
         is_fast: bool,
     ) -> bool {
-        let s7_min = if is_fast {
+        let s7_min = if is_fast && !self.is_moe() {
             0.35
         } else {
             DEFAULT_SPEC_2BLOCK_MIN_S7
@@ -10880,7 +10878,13 @@ impl DsparkGuard {
         self.probing = false;
     }
 
-    fn hydra_width(eng: &Engine, cost: &mut SpecCostModel, budget: usize, bypass: bool) -> usize {
+    fn hydra_width(
+        eng: &Engine,
+        cost: &mut SpecCostModel,
+        budget: usize,
+        bypass: bool,
+        fast: bool,
+    ) -> usize {
         if bypass || budget <= 1 {
             return budget;
         }
@@ -10891,10 +10895,15 @@ impl DsparkGuard {
         if mode == Some("off") {
             return budget;
         }
-        let k = cost
-            .hydra
-            .calibrated_depth(cost, budget - 1, eng.hydra_slope_us());
-        let width = 1 + cost.hydra.probe(k, budget - 1);
+        let slope = eng.hydra_slope_us();
+        let (k, width) = if fast {
+            let k = cost.hydra_fast.calibrated_depth(cost, budget - 1, slope);
+            (k, 1 + cost.hydra_fast.probe(k, budget - 1))
+        } else {
+            let k = cost.hydra.calibrated_depth(cost, budget - 1, slope);
+            (k, 1 + cost.hydra.probe(k, budget - 1))
+        };
+        let _ = k;
         if mode == Some("trace") {
             eprintln!("dspark-hydra: budget={budget} width={width}");
         }
@@ -11934,11 +11943,32 @@ impl DsparkDriver {
                 .fill_survivals(source, match_len, k, &mut surv[..n]);
         }
         let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-        let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
+        let relaxed_copy = eng.relaxed_copy_verify_active();
+        let (g, active) = if relaxed_copy {
+            eng.verify_copy_relaxed(vpool, &vt[..n], &surv[..n])
+        } else {
+            eng.verify_copy(vpool, &vt[..n], &surv[..n])
+        };
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
             .harvest_verify_linear(&vt[..active], &g[..active]);
-        let a = exact_copy_prefix(&vt[..n], &g[..active]);
+        let a = if relaxed_copy {
+            let mut acc = 0usize;
+            while acc + 1 < active {
+                let (_, pred_val) = eng.gather_argmax_val(acc);
+                if eng
+                    .accepts_child(acc, acc + 1, vt[acc + 1], g[acc], pred_val)
+                    .is_some()
+                {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            acc
+        } else {
+            exact_copy_prefix(&vt[..n], &g[..active])
+        };
         eng.commit(a + 1);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -12258,7 +12288,8 @@ impl DsparkDriver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || fusion || eng.relax_delta() > 0. || sched::is_snapdragon(),
+            adaptive || fusion || sched::calibrated_x_plus(),
+            eng.relax_delta() > 0.,
         );
         if budget == 1 {
             self.guard.clear_probing();
@@ -12308,9 +12339,8 @@ impl DsparkDriver {
         // Horizon and fusion use timing-independent proposal schedules.
         let use_route_price = !adaptive
             && !fusion
-            && !sched::is_snapdragon()
-            && self.cost_model.expert_bytes() != 0
-            && eng.relax_delta() == 0.0;
+            && !sched::calibrated_x_plus()
+            && self.cost_model.expert_bytes() != 0;
         let route_price = use_route_price.then_some(RoutePrice {
             cost: &self.cost_model,
             recent,
@@ -12548,10 +12578,16 @@ impl DsparkDriver {
             eng.plan.desc.n_layer,
             verify_ms,
         );
-        if !adaptive && !fusion && !fast && active <= tree.parents.len() {
-            self.cost_model
-                .hydra
-                .tree(&tree.parents[..active], &path[..commit_m]);
+        if !adaptive && !fusion && active <= tree.parents.len() {
+            if fast {
+                self.cost_model
+                    .hydra_fast
+                    .tree(&tree.parents[..active], &path[..commit_m]);
+            } else {
+                self.cost_model
+                    .hydra
+                    .tree(&tree.parents[..active], &path[..commit_m]);
+            }
         }
         self.cost_model.observe_tree_acceptance_for(
             &tree,
@@ -12798,7 +12834,8 @@ impl DsparkDriver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || eng.relax_delta() > 0. || sched::is_snapdragon(),
+            adaptive || sched::calibrated_x_plus(),
+            eng.relax_delta() > 0.,
         );
         if budget == 1 {
             self.guard.clear_probing();
@@ -15647,7 +15684,7 @@ impl DFlash2Vocab {
     /// (`target_n_vocab >= 100_000`, e.g. Qwen4 `248,320` -> `21.2 MiB` `Q4_K` vs `417 MiB` full head!)
     /// or when no external LM head is supplied.
     pub fn from_env_for_vocab(target_n_vocab: usize, has_external_lm_head: bool) -> Self {
-        let default_static = if sched::is_snapdragon() && target_n_vocab >= 200_000 {
+        let default_static = if sched::calibrated_x_plus() && target_n_vocab >= 200_000 {
             16_384
         } else {
             DEFAULT_DFLASH2_STATIC_VOCAB
@@ -21869,7 +21906,8 @@ impl DFlash2Driver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || fusion || npu_ready || eng.relax_delta() > 0.,
+            adaptive || fusion || npu_ready,
+            eng.relax_delta() > 0.,
         );
         if budget == 1 {
             self.guard.clear_probing();

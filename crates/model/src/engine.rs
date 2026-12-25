@@ -717,6 +717,10 @@ pub struct FastModeV2Config {
     /// Permit the optional planar sidecar only in the fast preset.
     pub allow_oxq3p: bool,
     pub adaptive_verify: bool,
+    /// Allow fixed-width pruned router during exact-argmax (`relax_delta == 0.0`) SAM copy verify.
+    pub pruned_copy_exact: bool,
+    /// Allow Gap12-relaxed linear copy verify (`verify_copy_relaxed` + two-sided `accepts_child`).
+    pub relaxed_copy_verify: bool,
     /// Candidate width for opt-in MiniCPM5 Metal routing. Zero keeps all experts.
     pub mini_metal_k: u8,
     /// Base logit margin delta for Gap12-adaptive relaxed speculative acceptance (`0.0` = strict).
@@ -764,6 +768,8 @@ impl FastModeV2Config {
             turbo_decode: false,
             allow_oxq3p: false,
             adaptive_verify: false,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             relax_delta: 0.0,
             gap_lock: 0.0,
             moe_prune_tau: 0.0,
@@ -791,6 +797,8 @@ impl FastModeV2Config {
             turbo_decode: false,
             allow_oxq3p: true,
             adaptive_verify: true,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             relax_delta: 0.25,
             gap_lock: 2.0,
             moe_prune_tau: 0.035,
@@ -818,6 +826,8 @@ impl FastModeV2Config {
             turbo_decode: true,
             allow_oxq3p: false,
             adaptive_verify: false,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             relax_delta: 0.45,
             gap_lock: 2.5,
             moe_prune_tau: 0.045,
@@ -1202,8 +1212,10 @@ struct Run<'r> {
     union_budget: usize,
     /// Preserve the configured fast router only on explicit greedy workspace replay.
     replay_router: bool,
-    /// Copy verification always requires exact conditional head decisions.
+    /// Copy verification keeps full/pruned copy routing and resident-copy dispatch.
     exact_copy: bool,
+    /// Allow `cand_val` capture and Gap12-relaxed head decisions (`!exact_copy` or `RelaxedCopy`).
+    relaxed_head: bool,
     /// Optional multi-slot packed batch metadata (`verify_multi_slot`); `None` for `B=1` (0 overhead).
     multi_slot: Option<&'r MultiSlotRun>,
 }
@@ -1212,6 +1224,7 @@ struct Run<'r> {
 enum VerifyKind {
     Speculative,
     Copy,
+    RelaxedCopy,
     FastReplay,
 }
 
@@ -2087,6 +2100,8 @@ pub struct Engine<'a> {
     tq4_stale: std::sync::atomic::AtomicBool,
     tq4_tainted: std::sync::atomic::AtomicBool,
     turbo_decode: bool,
+    pruned_copy_exact: bool,
+    relaxed_copy_verify: bool,
     tq_requested: bool,
     /// v0.5.11 batch-aware singleton (`freq[e] == 1`) tail pruning threshold (`0.055` `:fast`, `0.075` `:turbo`).
     moe_tau_solo: f32,
@@ -3368,6 +3383,8 @@ impl<'a> Engine<'a> {
             tq4_stale: std::sync::atomic::AtomicBool::new(false),
             tq4_tainted: std::sync::atomic::AtomicBool::new(false),
             turbo_decode: false,
+            pruned_copy_exact: false,
+            relaxed_copy_verify: false,
             tq_requested: opt.kv_type == Some(KvType::Tq4),
             moe_union_budget: 0,
             moe_budget_lane_floor: 0,
@@ -3501,6 +3518,8 @@ impl<'a> Engine<'a> {
             self.finish_tq4();
         }
         self.turbo_decode = cfg.turbo_decode;
+        self.pruned_copy_exact = cfg.pruned_copy_exact;
+        self.relaxed_copy_verify = cfg.relaxed_copy_verify;
         self.cpm_decode = false;
         self.moe_union_budget = 0;
         self.moe_budget_lane_floor = cfg.moe_budget_lane_floor;
@@ -3594,10 +3613,12 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_expert_used >= 16
     }
 
-    // With relaxation disabled, SAM verifies against all target experts,
-    // including copies discovered inside a pruned neural round.
+    // With relaxation disabled on fixed-width routers, SAM verifies against
+    // all target experts unless the caller explicitly opts in via
+    // `pruned_copy_exact` (e.g. X Elite DSpark `:turbo` fixed-width `k=11`
+    // where cold and warm turns share the exact same router width).
     fn pruned_copy(&self) -> bool {
-        self.relax_delta > 0. && self.fixed_router_width()
+        (self.relax_delta > 0. || self.pruned_copy_exact) && self.fixed_router_width()
     }
 
     fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
@@ -3606,6 +3627,11 @@ impl<'a> Engine<'a> {
 
     pub fn pruned_copy_active(&self) -> bool {
         self.pruned_copy()
+    }
+
+    #[inline]
+    pub fn relaxed_copy_verify_active(&self) -> bool {
+        self.relaxed_copy_verify && self.relax_delta > 0.0 && self.greedy_head_only()
     }
 
     pub fn oxq3p_active(&self) -> bool {
@@ -3811,12 +3837,13 @@ impl<'a> Engine<'a> {
 
     /// True when Hexagon HMX dense speculative verify will dispatch for a pure-dense batch of
     /// `n_tokens` tokens (i.e. `npu_prefill` is ready, `n_tokens >= NPU_DENSE_VERIFY_MIN_T`,
-    /// and either `OXE_NPU_VERIFY=1` or per-request `npu_verify_req` is active).
+    /// and the relaxed greedy request enables NPU verification).
     #[inline]
     pub fn npu_dense_verify_active(&self, n_tokens: usize) -> bool {
         #[cfg(feature = "npu-prefill")]
         {
-            self.plan.desc.n_expert == 0
+            self.is_fast_mode()
+                && self.plan.desc.n_expert == 0
                 && self.plan.desc.num_loops < 2
                 && self.plan.desc.n_recurrent() == 0
                 && self.trace.is_none()
@@ -6574,6 +6601,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -6769,6 +6797,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -6887,6 +6916,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -7344,6 +7374,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -7587,6 +7618,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         if SHARD {
@@ -7680,6 +7712,25 @@ impl<'a> Engine<'a> {
         self.verify_impl(pool, tokens, None, Some(survivals), VerifyKind::Copy)
     }
 
+    /// Verify a greedy `:fast`/`:turbo` copy burst while populating `cand_val` and allowing
+    /// Gap12-adaptive relaxed head checks (still enforcing two-sided hard/tight locks via
+    /// [`Engine::accepts_child`]). Falls back to exact [`VerifyKind::Copy`] when
+    /// `self.relax_delta == 0.0`.
+    pub fn verify_copy_relaxed<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        survivals: &[f32],
+    ) -> ([u32; MAX_LANES], usize) {
+        assert_eq!(tokens.len(), survivals.len());
+        let kind = if self.relax_delta > 0.0 && self.greedy_head_only() {
+            VerifyKind::RelaxedCopy
+        } else {
+            VerifyKind::Copy
+        };
+        self.verify_impl(pool, tokens, None, Some(survivals), kind)
+    }
+
     /// Exact first layer index (`0..n_layer`) where Mid-Verify Lane Drop shrank `active_lanes`
     /// during the most recent `verify*` call, or `n_layer` if all trunk layers ran at full width
     /// (including when only Two-Wave Conditional `Head` skipped Wave B).
@@ -7717,7 +7768,7 @@ impl<'a> Engine<'a> {
     fn replay_kind(&self) -> VerifyKind {
         if self.plan.desc.arch == "minicpm5_moe"
             && self.plan.desc.n_expert_used == 16
-            && self.moe_k_mid == 14
+            && (14..=15).contains(&self.moe_k_mid)
             && self.fixed_router_width()
             && self.relax_delta == 0.
             && self.greedy_head_only()
@@ -7825,6 +7876,7 @@ impl<'a> Engine<'a> {
             union_budget,
             replay_router: kind == VerifyKind::FastReplay,
             exact_copy,
+            relaxed_head: !exact_copy || kind == VerifyKind::RelaxedCopy,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -8087,7 +8139,7 @@ impl<'a> Engine<'a> {
             || n > self.max_batch_rows
             || tokens.iter().any(|&t| t as usize >= d.n_vocab)
             || !self.split_loop_attn_invariant(pos, n - 1, MAX_LANES)
-            || (!sched::is_snapdragon() && self.fused_at(pos + n - 1, MAX_LANES))
+            || (!sched::calibrated_x_plus() && self.fused_at(pos + n - 1, MAX_LANES))
             || !(self.fused_at(pos + n - 1, MAX_LANES)
                 || self.tiled_at_lanes(pos + n - 1, MAX_LANES))
         {
@@ -8098,7 +8150,7 @@ impl<'a> Engine<'a> {
             return None;
         }
         #[cfg(feature = "npu-prefill")]
-        if self.npu_prefill.is_some() && !sched::is_snapdragon() {
+        if self.npu_prefill.is_some() && !sched::calibrated_x_plus() {
             return None;
         }
         if n > self.lanes {
@@ -8155,6 +8207,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: true,
+            relaxed_head: false,
             multi_slot: Some(&ms),
         };
         self.dispatch_run(pool, &run);
@@ -8410,6 +8463,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: Some(&ms),
         };
         self.dispatch_run(pool, &run);
@@ -8507,6 +8561,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
@@ -8552,6 +8607,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
@@ -8610,8 +8666,8 @@ impl<'a> Engine<'a> {
         if self.tiles.rows != 0 {
             self.tiles.head.store(0, Relaxed);
         }
-        // Borrow existing prompt scratch for the entire team job. Never
-        // allocate a second arena or wait for another prefill to finish.
+        // Use the same arena slot as prompt prefill. A short prompt can
+        // leave the slot smaller than the following speculative burst.
         #[cfg(feature = "npu-prefill")]
         let mut arena = self
             .resident_copy_ready(run)
@@ -8624,15 +8680,12 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         let copy_pf = arena
             .as_mut()
-            .and_then(|a| a.as_deref_mut())
-            .and_then(|pf| {
-                pf.prepare_copy_verify(pool.nthreads(), run.toks.len())
-                    .then_some(pf)
-            })
-            .map(|pf| &*pf);
+            .map(|a| self.copy_verify_scratch(a, pool.nthreads(), run.toks.len()));
         #[cfg(feature = "npu-prefill")]
         self.verifying_on_npu
             .store(copy_pf.is_some() || self.verify_on_npu(run), Relaxed);
+        #[cfg(feature = "npu-prefill")]
+        let _copy_lease = copy_pf.map(|_| self.npu_prefill.as_ref().unwrap().begin_verify_lease());
         // Select once per dispatch. The default phase loop has no clock,
         // lock or per-phase calibration branch.
         let execute = if self.calibration.is_some() {
@@ -8665,6 +8718,9 @@ impl<'a> Engine<'a> {
             && self.trace.is_none()
             && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
             && self.npu_prefill.as_ref().is_some_and(|p| {
+                if p.is_failed() {
+                    return false;
+                }
                 if let Some(ms) = run.multi_slot {
                     // Approximate HMX is never a strict target. Only dispatch
                     // homogeneous relaxed batches with a full hardware tile.
@@ -8681,9 +8737,7 @@ impl<'a> Engine<'a> {
                         && ms.n_seqs >= 2
                         && active >= min_rows
                 } else {
-                    self.plan.desc.n_expert == 0
-                        && self.plan.desc.num_loops < 2
-                        && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
+                    self.npu_dense_verify_active(active)
                 }
             })
     }
@@ -8691,10 +8745,10 @@ impl<'a> Engine<'a> {
     #[cfg(feature = "npu-prefill")]
     fn resident_copy_ready(&self, run: &Run<'_>) -> bool {
         run.exact_copy
-            && run.tree.is_none()
+            && !run.replay_router
             && run.multi_slot.is_none()
             && run.lane_offset == 0
-            && run.toks.len() >= 16
+            && (4..=MAX_LANES).contains(&run.toks.len())
             && self.npu_verify_req
             && self.moe_fused
             && !self.cfg.profile
@@ -8705,7 +8759,7 @@ impl<'a> Engine<'a> {
             && self
                 .npu_prefill
                 .as_ref()
-                .is_some_and(|p| p.resident_copy_ready(self.plan.desc.n_expert))
+                .is_some_and(|p| p.resident_copy_ready(run.toks.len()))
     }
 
     fn thread_run<const SHARD: bool, const CALIBRATE: bool>(
@@ -10983,6 +11037,12 @@ impl<'a> Engine<'a> {
             return false;
         }
         let vk_verify_forced = crate::vk_attn::verify_enabled_from_env();
+        // When Hexagon NPU owns prefill, avoid cold-initializing Adreno Vulkan inside
+        // speculative verify unless explicitly requested via `OXE_VK_VERIFY=1`.
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill.is_some() && !vk_verify_forced {
+            return false;
+        }
         let vk_mode = crate::vk_attn::VkAttnMode::from_env()
             .effective_for_verify(self.is_fast_mode(), vk_verify_forced);
         if vk_mode == crate::vk_attn::VkAttnMode::Off {
@@ -14240,10 +14300,11 @@ impl<'a> Engine<'a> {
         // experts in solo decode and in a suffix block. Otherwise a change
         // in sibling lanes alone can invalidate a previously copied prefix.
         let fixed_width = self.fixed_router_width();
-        let v2_batch = nl >= 2
-            && !fixed_width
-            && (self.moe_k_mid > 0 || self.moe_tau_solo > 0.0)
-            && !self.is_moe_edge_layer(l);
+        // Only enter cross-lane frequency pruning when `moe_tau_solo > 0.0`.
+        // When `moe_tau_solo == 0.0`, keep routing 100% per-token deterministic
+        // so sibling draft widths never perturb token logits.
+        let v2_batch =
+            nl >= 2 && !fixed_width && self.moe_tau_solo > 0.0 && !self.is_moe_edge_layer(l);
         if !v2_batch {
             for (ln, ts) in tss.iter_mut().enumerate() {
                 self.route(ts, l, ln);
@@ -14711,7 +14772,7 @@ impl<'a> Engine<'a> {
         let Some(surv) = run.survivals else {
             return cur;
         };
-        let priced = self.route_forest && !self.is_fast_mode();
+        let priced = self.route_forest;
         let mut active = if priced {
             kernels_sys::forest::priced_width(
                 &surv[..cur],
@@ -14870,9 +14931,9 @@ impl<'a> Engine<'a> {
             && n == 1
             && ((!self.cpm5_expert && placement.is_none())
                 || (self.cpm5_expert
-                    && self
-                        .split_wave2
-                        .unwrap_or(matches!(nt, 9..=12) || (nt == 7 && sched::is_snapdragon()))
+                    && self.split_wave2.unwrap_or(
+                        matches!(nt, 9..=12) || (nt == 7 && sched::calibrated_x_plus()),
+                    )
                     && !self.planar_active
                     && self.expert_arena.is_none()
                     && self.ws.sidecar.is_none()))
@@ -16019,7 +16080,7 @@ impl<'a> Engine<'a> {
             if tid == 0 {
                 let mut need_wave_b = false;
                 let mut cur = 0usize;
-                let relaxed = !run.exact_copy && self.relax_delta > 0.0;
+                let relaxed = run.relaxed_head && self.relax_delta > 0.0;
                 loop {
                     let (pred_id, pred_val) = if relaxed {
                         self.gather_argmax_val(cur)
@@ -16194,10 +16255,9 @@ impl<'a> Engine<'a> {
         }
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
         let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
-        let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
-            || self.fast_loop1_cascade
-            || run.stop_after_layer.is_some())
-            && !run.exact_copy
+        let (cand_hits, n_cand_hits, cand_parent_mask) = if !linear_drop
+            && (self.relax_delta > 0.0 || self.fast_loop1_cascade || run.stop_after_layer.is_some())
+            && run.relaxed_head
             && !mtp
             && draft.is_none()
             && tss.len() > 1
@@ -16350,16 +16410,29 @@ impl<'a> Engine<'a> {
             && !mtp
             && !alternate
             && run.stop_after_layer.is_none()
-            && self.relax_delta == 0.
             && !self.fast_loop1_cascade
             && mask == lanes_mask(tss.len())
             && run.multi_slot.is_none()
         {
+            let (tile_hits, n_tile_hits, tile_parent_mask) =
+                if self.relax_delta > 0.0 && run.relaxed_head && draft.is_none() && tss.len() > 1 {
+                    Self::build_cand_hits(run, tss.len(), mask, &(0..d.n_vocab))
+                } else {
+                    ([(0, 0, 0); MAX_LANES], 0, 0)
+                };
             for tile in self.tiles.ranges(&self.tiles.head, d.n_vocab, 0..0, 8) {
                 self.mv_xn_lanes(tss, &w, 0, tile.clone(), |_, ts| ts.tmp.as_mut_ptr());
                 for (ln, ts) in tss.iter().enumerate() {
                     let values = &ts.tmp[..tile.len()];
                     head_top2(values, tile.start, &mut best[ln], &mut best2[ln]);
+                    if tile_parent_mask & (1u32 << ln) != 0 {
+                        for &(par, child_ln, tok) in &tile_hits[..n_tile_hits] {
+                            if par as usize == ln && tok >= tile.start && tok < tile.end {
+                                self.cand_val[child_ln as usize + lane_off]
+                                    .store(values[tok - tile.start].to_bits(), Relaxed);
+                            }
+                        }
+                    }
                     if self.cfg.logits {
                         // SAFETY: each claimed tile is exclusive across workers.
                         unsafe {
@@ -16637,7 +16710,12 @@ impl<'a> Engine<'a> {
                         head_top2(&ts.tmp[..c], r, b, b2);
                         if linear_drop && mask >> (ln + 1) != 0 {
                             let draft = f32::from_bits(self.cand_val[ln + 1].load(Relaxed));
-                            if witness::beats_draft(*b, run.toks[ln + 1], draft) {
+                            let beaten = if self.relax_delta > 0.0 && run.relaxed_head {
+                                draft < b.0 - self.relax_delta
+                            } else {
+                                witness::beats_draft(*b, run.toks[ln + 1], draft)
+                            };
+                            if beaten {
                                 run.active_lanes.fetch_min(ln + 1, Relaxed);
                             }
                         }
@@ -17014,7 +17092,7 @@ impl<'a> Engine<'a> {
         let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
             || self.fast_loop1_cascade
             || run.stop_after_layer.is_some())
-            && !run.exact_copy
+            && run.relaxed_head
             && run.multi_slot.is_none()
             && tss.len() > 1
         {
@@ -18858,7 +18936,30 @@ mod w5c_tests {
         e.relax_delta = 0.;
         assert!(!e.use_cpm_store(false, true));
         assert!(!e.pruned_copy());
-        e.relax_delta = cfg.relax_delta;
+        let mut turbo_exact = FastModeV2Config::turbo();
+        turbo_exact.moe_k_mid = 11;
+        turbo_exact.moe_k_floor = 11;
+        turbo_exact.relax_delta = 0.0;
+        e.set_fast_config_v2(turbo_exact);
+        assert!(!e.pruned_copy());
+        turbo_exact.pruned_copy_exact = true;
+        e.set_fast_config_v2(turbo_exact);
+        assert!(e.pruned_copy());
+        let mut relaxed_cfg = FastModeV2Config::fast();
+        relaxed_cfg.relax_delta = 0.55;
+        e.set_fast_config_v2(relaxed_cfg);
+        {
+            let _head = e.argmax_head_scope();
+            assert!(!e.relaxed_copy_verify_active());
+            relaxed_cfg.relaxed_copy_verify = true;
+            e.set_fast_config_v2(relaxed_cfg);
+            assert!(e.relaxed_copy_verify_active());
+            e.set_fast_config_v2(FastModeV2Config::strict());
+            assert!(!e.relaxed_copy_verify_active());
+            assert!(!e.pruned_copy());
+        }
+        e.set_fast_config_v2(cfg);
+        e.cpm_decode = true;
         assert!(!e.use_cpm_store(true, true));
         assert!(!e.use_cpm_store(true, false));
         e.moe_k_floor = 12;
@@ -19981,18 +20082,57 @@ mod w5c_tests {
             let c = seq.step(&pool, b);
             let toks = [3, a ^ 1, a, b, b ^ 1, c];
             let parents = [-1, 0, 0, 2, 1, 3];
-            // Full logits and relaxed verification must not use witnesses.
-            for relaxed in [false, true] {
+            // Full logits must not use witnesses.
+            {
                 let mut eng = engine();
                 eng.reject_witness = true;
                 eng.route_forest = false;
-                let _scope = relaxed.then(|| eng.argmax_head_scope());
-                if relaxed {
-                    eng.set_fast_config(0.5, 0., 0, false);
-                }
                 let (got, n) = eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
                 assert_eq!(n, 6);
                 assert!(!got[..n].contains(&u32::MAX));
+            }
+            // Relaxed argmax verification uses one-sided witnesses: unreachable
+            // branches may be pruned to u32::MAX, while every reachable lane on
+            // the accepted relaxed walk matches the witness-free run identically.
+            {
+                let mut ref_eng = engine();
+                ref_eng.reject_witness = false;
+                ref_eng.route_forest = false;
+                let _ref_scope = ref_eng.argmax_head_scope();
+                ref_eng.set_fast_config(0.5, 0., 0, false);
+                let (ref_got, ref_n) =
+                    ref_eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
+                assert_eq!(ref_n, 6);
+                assert!(!ref_got[..ref_n].contains(&u32::MAX));
+
+                let mut eng = engine();
+                eng.reject_witness = true;
+                eng.route_forest = false;
+                let _scope = eng.argmax_head_scope();
+                eng.set_fast_config(0.5, 0., 0, false);
+                let (got, n) = eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
+                assert!((1..=6).contains(&n));
+                let mut cur = 0usize;
+                loop {
+                    assert!(cur < n);
+                    assert_eq!(got[cur], ref_got[cur]);
+                    let (_, ref_val) = ref_eng.gather_argmax_val(cur);
+                    let (_, got_val) = eng.gather_argmax_val(cur);
+                    assert_eq!(got_val.to_bits(), ref_val.to_bits());
+                    let next = (cur + 1..6).find(|&child| {
+                        parents[child] == cur as i32
+                            && ref_eng
+                                .accepts_child(cur, child, toks[child], ref_got[cur], ref_val)
+                                .is_some()
+                    });
+                    let Some(child) = next else {
+                        break;
+                    };
+                    assert!(eng
+                        .accepts_child(cur, child, toks[child], got[cur], got_val)
+                        .is_some());
+                    cur = child;
+                }
             }
             for priced in [false, true] {
                 let fixed = engine();

@@ -156,6 +156,24 @@ fn mini_uses_all_quiet_cores_only_on_the_split_profile() {
     assert_eq!(model_pools(Some(Arch::Nanbeige), narrow.clone()), narrow);
 }
 
+// Keep the performance team as a prefix so the PI controller can park
+// efficiency cores in pairs. Never add a CPU outside the allowed set.
+fn order_m2_prefill(decode: &[usize], prefill: &mut [usize]) {
+    if decode == [4, 5, 6, 7] && prefill == [0, 1, 2, 3, 4, 5, 6, 7] {
+        prefill.rotate_left(4);
+    }
+}
+
+#[test]
+fn m2_order_requires_full_allowed_teams() {
+    let mut team = [0, 1, 2, 3, 4, 5, 6, 7];
+    order_m2_prefill(&[4, 5, 6], &mut team);
+    order_m2_prefill(&[4, 5, 6, 7], &mut team[1..]);
+    assert_eq!(team, [0, 1, 2, 3, 4, 5, 6, 7]);
+    order_m2_prefill(&[4, 5, 6, 7], &mut team);
+    assert_eq!(team, [4, 5, 6, 7, 0, 1, 2, 3]);
+}
+
 fn elite_compatible(dt: &[u8]) -> bool {
     dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100")
 }
@@ -172,6 +190,15 @@ pub fn x1_elite() -> bool {
 fn elite_requires_exact_device_id() {
     assert!(elite_compatible(b"board\0qcom,x1e80100\0"));
     assert!(!elite_compatible(b"qcom,x1p42100\0qcom,x1e801001"));
+}
+
+fn collapse_x1_elite_prefill(
+    all_len: usize,
+    decode_len: usize,
+    avoid_irq0: bool,
+    elite: bool,
+) -> bool {
+    all_len == 12 && decode_len == 8 && avoid_irq0 && elite
 }
 
 /// Resolve the same default pools for server launch and CLI memory planning.
@@ -222,8 +249,9 @@ pub fn default_oxe_cpu_pools_for(
         None
     };
     let (decode, prefill) = select_pools(&all, root, stride, apple, interrupts.as_deref());
-    // The 12-core X Elite sustains higher device prefill on the decode team.
-    if all.len() == 12 && decode.len() == 8 && x1_elite() {
+    // The 12-core X Elite sustains higher device prefill on the decode team
+    // unless the caller opted out of CPU 0 avoidance / automatic quiet placement.
+    if collapse_x1_elite_prefill(all.len(), decode.len(), interrupts.is_some(), x1_elite()) {
         return (decode, None);
     }
     // Keep the wider team for dynamic prefill only. An explicit static
@@ -231,6 +259,13 @@ pub fn default_oxe_cpu_pools_for(
     #[cfg(target_os = "linux")]
     if apple && model::engine::pf_tiles() & model::engine::PF_DYN_SPLIT == 0 {
         return (decode, None);
+    }
+    if apple && sched::is_linux_m2() {
+        let mut prefill = prefill;
+        if let Some(wide) = &mut prefill {
+            order_m2_prefill(&decode, wide);
+        }
+        return (decode, prefill);
     }
     if all.len() == 8 && interrupts.is_some() {
         return model_pools(arch, (decode, prefill));
@@ -274,4 +309,9 @@ fn quiet_pools_keep_wider_verification_on_two_and_three_clusters() {
     let (decode, prefill) = select_pools(&all[..8], dir.path(), true, false, Some(""));
     assert_eq!(decode, [4, 1, 5, 2, 6, 3]);
     assert_eq!(prefill.unwrap(), [4, 1, 5, 2, 6, 3, 7]);
+    // Opting out via OXE_ALLOW_CPU0=1 / OXE_CPU_AVOID_IRQ0=0 sets interrupts = None,
+    // which must not collapse the 12-core X Elite prefill pool to 8/8.
+    assert!(collapse_x1_elite_prefill(12, 8, true, true));
+    assert!(!collapse_x1_elite_prefill(12, 8, false, true));
+    assert!(!collapse_x1_elite_prefill(12, 8, true, false));
 }

@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <thread>
 #if defined(__linux__)
 #include <linux/futex.h>
@@ -50,6 +51,30 @@ inline bool fuse_is_snapdragon_oryon() {
         return found;
     }();
     return oryon;
+}
+inline bool fuse_is_calibrated_x_plus() {
+    static const bool xplus = [] {
+        FILE * info = std::fopen("/proc/device-tree/compatible", "rb");
+        if (!info) return false;
+        constexpr char id[] = "qcom,x1p42100";
+        char entry[sizeof(id)];
+        size_t length = 0;
+        bool found = false;
+        for (int byte; (byte = std::fgetc(info)) != EOF;) {
+            if (byte == 0) {
+                if (length == sizeof(id) - 1 && std::memcmp(entry, id, length) == 0) {
+                    found = true;
+                    break;
+                }
+                length = 0;
+            } else if (length < sizeof(entry)) {
+                entry[length++] = static_cast<char>(byte);
+            }
+        }
+        std::fclose(info);
+        return found;
+    }();
+    return xplus;
 }
 #endif
 
@@ -117,7 +142,7 @@ struct FuseBarrier {
     inline void wait_generation(uint32_t g) {
         static const uint32_t cap = []() -> uint32_t {
 #if defined(__linux__) && defined(__aarch64__)
-            const uint32_t default_spins = fuse_is_snapdragon_oryon() ? 65536u : 2048u;
+            const uint32_t default_spins = fuse_is_calibrated_x_plus() ? 65536u : 2048u;
 #else
             const uint32_t default_spins = 2048u;
 #endif

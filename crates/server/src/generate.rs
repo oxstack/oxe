@@ -410,6 +410,26 @@ pub struct Partial {
     pub probs: Vec<TokenProbs>,
 }
 
+/// Per-request accounting, independent of other workers and decode pauses.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PrefillStats {
+    pub pause_ns: u64,
+    pub chunks: u64,
+    pub team_width_sum: u64,
+    pub peak_width: usize,
+}
+
+impl PrefillStats {
+    pub(crate) fn chunk(&mut self, width: usize) {
+        if width == 0 {
+            return;
+        }
+        self.chunks += 1;
+        self.team_width_sum += width as u64;
+        self.peak_width = self.peak_width.max(width);
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Timings {
     pub exactness_sha256: Option<String>,
@@ -417,6 +437,7 @@ pub struct Timings {
     pub cache_n: usize,
     pub prompt_n: usize,
     pub prompt_ms: f64,
+    pub prefill: PrefillStats,
     pub predicted_n: usize,
     pub predicted_ms: f64,
     pub adaptive: crate::adaptive_drafter::Report,
@@ -2716,6 +2737,9 @@ impl<E: Engine> Worker<E> {
         let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
             let step_down = pacer.team_step(self.engine.thermal_teams(), || p.cancelled());
+            if let Some(turn) = telemetry.as_deref_mut() {
+                turn.prefill.pause_ns += pacer.take_pause_ns();
+            }
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2815,6 +2839,8 @@ impl<E: Engine> Worker<E> {
             i += take;
             p.note_progress(self.cache.tokens.len(), None);
             if let Some(turn) = telemetry.as_deref_mut() {
+                turn.prefill
+                    .chunk(self.engine.prefill_team_width(take, step_down));
                 turn.note_prefill(self.cache.tokens.len());
             }
             if i == seg.len() || !self.overlap_progress(p) {
@@ -2842,6 +2868,9 @@ impl<E: Engine> Worker<E> {
         let mut pacer = sched::thermal::PrefillPacer::default();
         while i < seg.len() {
             let step_down = pacer.team_step(self.engine.thermal_teams(), || p.cancelled());
+            if let Some(turn) = telemetry.as_deref_mut() {
+                turn.prefill.pause_ns += pacer.take_pause_ns();
+            }
             if p.cancelled() {
                 self.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -2962,6 +2991,8 @@ impl<E: Engine> Worker<E> {
             i += take;
             p.note_progress(self.cache.tokens.len(), None);
             if let Some(turn) = telemetry.as_deref_mut() {
+                turn.prefill
+                    .chunk(self.engine.prefill_team_width(take, step_down));
                 turn.note_prefill(self.cache.tokens.len());
             }
             if i == seg.len() || !self.overlap_progress(p) {
@@ -4870,6 +4901,7 @@ impl<E: Engine> Worker<E> {
             let last = &prompt[n - 1..];
             let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let logits = self.engine.prefill(last)?.to_vec();
+            turn.prefill.chunk(self.engine.prefill_team_width(1, 0));
             if fast_experts {
                 if p.fast_mode.is_turbo() {
                     self.cache.mark_prefill_taint(n - 1)
@@ -4979,6 +5011,7 @@ impl<E: Engine> Worker<E> {
             audit: audit.then(Default::default),
             auto_horizon: !prefill_only
                 && (fast || audit)
+                && (!crate::cpu_pools::x1_elite() || !p.fast_mode.is_fast())
                 && max_d >= 7
                 && self
                     .engine
@@ -5014,13 +5047,22 @@ impl<E: Engine> Worker<E> {
             spec0,
             // Keep one block of clean KV while a prompt echo is still
             // too short for SAM. A later mode change cannot repair that KV.
+            // On Snapdragon X Elite, only arm the probe on exact-cached `:fast`
+            // replays (`n_cached == n`) so cold prompts, warm follow-up edits,
+            // and `:turbo` requests do not lock into strict mode before a copy.
             copy_until: if fast
                 && p.fast_mode.is_fast()
                 && n >= 256
                 && max_d > 0
-                && (self.engine.probe_prompt_copy()
-                    || (n_cached == n && self.engine.neural_copy_rounds().is_some()))
-            {
+                && if crate::cpu_pools::x1_elite() {
+                    !p.fast_mode.is_turbo()
+                        && n_cached == n
+                        && (self.engine.probe_prompt_copy()
+                            || self.engine.neural_copy_rounds().is_some())
+                } else {
+                    self.engine.probe_prompt_copy()
+                        || (n_cached == n && self.engine.neural_copy_rounds().is_some())
+                } {
                 COPY_PROBE
             } else {
                 0
@@ -5805,7 +5847,10 @@ impl<E: Engine> Worker<E> {
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
                     }
-                    if run.greedy {
+                    if run.greedy
+                        && (p.fast_mode.is_turbo()
+                            || (sched::is_snapdragon() && !crate::cpu_pools::x1_elite()))
+                    {
                         self.engine.set_copy_budget(
                             usize::try_from(p.n_predict)
                                 .unwrap_or(usize::MAX)
@@ -6051,10 +6096,17 @@ impl<E: Engine> Worker<E> {
                             // Keep the same verifier through gaps in a copy (renames,
                             // indentation, etc.). Switching back to a pruned target at
                             // every gap can invalidate the rest of a warm replay.
-                            let verified_copy = copy_before.is_some()
+                            // On Snapdragon X Elite `:turbo`, `verify_copy` / `protect_copy`
+                            // already protects each verbatim copy step without locking
+                            // subsequent non-copy steps into strict mode for 64-256 tokens.
+                            let turbo_lock_bypass =
+                                crate::cpu_pools::x1_elite() && controls.is_turbo();
+                            let verified_copy = !turbo_lock_bypass
+                                && copy_before.is_some()
                                 && result.as_ref().is_some_and(|(extra, _)| extra.len() >= 4)
                                 && copy_before != self.engine.neural_copy_rounds();
-                            let opening_echo = run.copy_until == COPY_PROBE
+                            let opening_echo = !turbo_lock_bypass
+                                && run.copy_until == COPY_PROBE
                                 && run.n_decoded >= COPY_PROBE
                                 && echoes_prompt(&self.cache.tokens, &run.tokens);
                             if verified_copy || opening_echo {
@@ -6347,6 +6399,7 @@ impl<E: Engine> Worker<E> {
                 cache_n: n_cached,
                 prompt_n: prompt.len() - n_cached,
                 prompt_ms,
+                prefill: run.telemetry.prefill,
                 predicted_n: n_decoded,
                 predicted_ms,
                 adaptive: run.adaptive.report,

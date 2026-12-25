@@ -341,6 +341,14 @@ pub fn timings_json(t: &Timings) -> Json {
     let per_tok = |ms: f64, n: usize| if n > 0 { ms / n as f64 } else { 0.0 };
     let per_s = |ms: f64, n: usize| if ms > 0.0 { 1e3 / ms * n as f64 } else { 0.0 };
     let mut j = timings_base(t, per_tok, per_s);
+    if t.prefill.peak_width > 0 {
+        let compute_ms = t.prompt_ms - t.prefill.pause_ns as f64 / 1e6;
+        j["prefill_pause_ns"] = json!(t.prefill.pause_ns);
+        j["prefill_chunks"] = json!(t.prefill.chunks);
+        j["prefill_team_width"] = json!(t.prefill.peak_width);
+        j["wall_prefill_tps"] = json!(per_s(t.prompt_ms, t.prompt_n));
+        j["compute_prefill_tps"] = json!(per_s(compute_ms, t.prompt_n));
+    }
     if let Some(digest) = &t.exactness_sha256 {
         j["exactness_sha256"] = json!(digest);
         j["exactness_scope"] = json!("pos_token_top1_f32");

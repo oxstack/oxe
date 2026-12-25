@@ -1,7 +1,10 @@
 //! Best-effort pacing between prefill chunks and decode steps. Preserve the prompt grid.
 use std::{
     path::PathBuf,
-    sync::OnceLock,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        OnceLock,
+    },
     time::{Duration, Instant},
 };
 
@@ -53,21 +56,35 @@ pub struct PrefillPacer {
     last: Option<Instant>,
     integral: f64,
     step: u8,
+    pause_ns: u64,
 }
 
 static PACING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub fn pacing_workers() -> usize {
-    PACING.load(std::sync::atomic::Ordering::Relaxed)
+    PACING.load(Relaxed)
 }
 struct Waiting;
 impl Drop for Waiting {
     fn drop(&mut self) {
-        PACING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        PACING.fetch_sub(1, Relaxed);
     }
 }
-static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PAUSES: AtomicU64 = AtomicU64::new(0);
+static PAUSE_NS: AtomicU64 = AtomicU64::new(0);
+static TEAM_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// Actual time spent waiting, including scheduler oversleep and partial waits.
+pub fn thermal_pause_ns() -> u64 {
+    PAUSE_NS.load(Relaxed)
+}
+
+/// PI transitions in either direction, excluding unchanged samples.
+pub fn thermal_team_step_count() -> u64 {
+    TEAM_STEPS.load(Relaxed)
+}
+
 pub fn thermal_pauses() -> u64 {
-    PAUSES.load(std::sync::atomic::Ordering::Relaxed)
+    PAUSES.load(Relaxed)
 }
 static SENSOR: OnceLock<Option<Sensor>> = OnceLock::new();
 
@@ -97,6 +114,18 @@ fn thermal_team_hysteresis_before_delay() {
 }
 
 impl PrefillPacer {
+    /// Drain only this pacer's waiting time. Concurrent decode waits belong
+    /// in the process totals but never in another request's prompt timing.
+    pub fn take_pause_ns(&mut self) -> u64 {
+        std::mem::take(&mut self.pause_ns)
+    }
+
+    fn record_wait(&mut self, start: Instant) {
+        let ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.pause_ns = self.pause_ns.saturating_add(ns);
+        PAUSE_NS.fetch_add(ns, Relaxed);
+    }
+
     /// Optional decode feedback. Legacy hysteresis applies only to prefill.
     pub fn before_decode(&mut self, cancelled: impl Fn() -> bool) {
         if cancelled() {
@@ -127,6 +156,7 @@ impl PrefillPacer {
             (1, e) if e <= -3. => 0,
             (step, _) => return step == 2,
         };
+        TEAM_STEPS.fetch_add(1, Relaxed);
         self.integral = 0.;
         false
     }
@@ -164,13 +194,16 @@ impl PrefillPacer {
         let mut waiting = None;
         while !remaining.is_zero() && !cancelled() {
             waiting.get_or_insert_with(|| {
-                PAUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                PACING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Waiting
+                PAUSES.fetch_add(1, Relaxed);
+                PACING.fetch_add(1, Relaxed);
+                (Waiting, Instant::now())
             });
             let slice = remaining.min(Duration::from_millis(50));
             std::thread::sleep(slice);
             remaining -= slice;
+        }
+        if let Some((_guard, start)) = waiting {
+            self.record_wait(start);
         }
         self.last = Some(Instant::now());
     }
@@ -217,7 +250,7 @@ impl PrefillPacer {
                 if cancelled() {
                     return false;
                 }
-                PACING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PACING.fetch_add(1, Relaxed);
                 let _waiting = Waiting;
                 for _ in 0..5 {
                     std::thread::sleep(Duration::from_millis(10));
@@ -240,14 +273,20 @@ impl PrefillPacer {
         // Bound stalls even if a sensor freezes or another process keeps the die hot.
         let mut limit = if self.hot { 70_000 } else { trigger };
         for i in 0..100 {
-            if !matches!(read(), Some(t) if (limit..=125_000).contains(&t)) || !wait() {
+            if !matches!(read(), Some(t) if (limit..=125_000).contains(&t)) {
                 break;
             }
+            let start = Instant::now();
+            let resume = wait();
+            self.record_wait(start);
             if i == 0 {
-                let n = PAUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let n = PAUSES.fetch_add(1, Relaxed);
                 if n.is_multiple_of(128) {
                     eprintln!("thermal pacing paused prefill at threshold {limit} m°C");
                 }
+            }
+            if !resume {
+                break;
             }
             self.hot = true;
             limit = 65_000;
@@ -258,6 +297,24 @@ impl PrefillPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn partial_wait_is_charged_once_to_its_own_pacer() {
+        let mut first = PrefillPacer::default();
+        let mut second = PrefillPacer::default();
+        first.pace(
+            78000,
+            || Some(78000),
+            || {
+                std::thread::sleep(Duration::from_millis(1));
+                false
+            },
+        );
+        let ns = first.take_pause_ns();
+        assert!(ns >= 1_000_000 && thermal_pause_ns() >= ns);
+        assert_eq!(first.take_pause_ns(), 0);
+        assert_eq!(second.take_pause_ns(), 0);
+        assert!(!first.hot);
+    }
     #[test]
     fn cancelled_team_step_preserves_controller() {
         let mut p = PrefillPacer {
