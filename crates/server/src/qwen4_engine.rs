@@ -8575,7 +8575,7 @@ impl Engine for Qwen4Engine {
             eprintln!("qwen4: skipping hibernation, could not copy logits: {err}");
             return false;
         }
-        if self.release_accelerators().is_err() {
+        if self.release_accelerators_inner(false).is_err() {
             return false;
         }
         self.ctx.release_prefill_scratch();
@@ -8711,10 +8711,18 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
     fn release_accelerators(&mut self) -> Result<()> {
-        let logits = self.materialize_logits();
-        if let Err(err) = &logits {
-            eprintln!("qwen4: could not copy logits before accelerator release: {err}");
-        }
+        self.release_accelerators_inner(true)
+    }
+    fn release_accelerators_inner(&mut self, materialize: bool) -> Result<()> {
+        let logits = if materialize {
+            let res = self.materialize_logits();
+            if let Err(err) = &res {
+                eprintln!("qwen4: could not copy logits before accelerator release: {err}");
+            }
+            res
+        } else {
+            Ok(())
+        };
         #[cfg(feature = "flash-npu")]
         {
             // Tear down in strict reverse dependency order so Hexagon FastRPC CDSP PDs close

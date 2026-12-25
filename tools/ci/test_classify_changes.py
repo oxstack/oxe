@@ -9,9 +9,16 @@ from classify_changes import classify
 
 class ClassifyChangesTests(unittest.TestCase):
     def test_arcade_paths(self) -> None:
-        for path in ("apps/oxe-arcade/README.md", "tools/ci/sign_notarize_macos_dmg.sh",
-                     ".github/workflows/release.yml"):
+        for path in (
+            "apps/oxe-arcade/README.md",
+            "Cargo.toml",
+            "crates/oxe-cli/src/preferences.rs",
+            "crates/oxe-cli/src/update_path.rs",
+            "tools/ci/sign_notarize_macos_dmg.sh",
+            ".github/workflows/release.yml",
+        ):
             self.assertTrue(classify("pull_request", [path])["arcade"], path)
+        self.assertFalse(classify("pull_request", ["crates/oxe-cli/src/run_cmd.rs"])["arcade"])
 
     def test_push_main_runs_everything_full(self) -> None:
         self.assertEqual(

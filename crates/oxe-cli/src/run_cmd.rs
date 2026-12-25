@@ -2,6 +2,7 @@ use crate::{models_cmd, pull_cmd, serve_cmd};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 
 const HELP: &str = "usage: oxe run <model|GGUF|FITQ|checkpoint-directory> [prompt] [--endpoint URL] [--config PATH]
        oxe chat [model] [prompt] [--endpoint URL] [--config PATH]
@@ -31,11 +32,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     let requested = pos.first().ok_or(HELP)?.as_str();
-    let (preset, suffix) = [":fast", ":turbo", ":strict", ":1m"]
-        .into_iter()
-        .find_map(|s| requested.strip_suffix(s).map(|p| (p, s)))
-        .unwrap_or((requested, ""));
-    let preset = pull_cmd::alias(preset)?;
+    let (raw_preset, suffix) = split_mode_suffix(requested);
+    let preset = pull_cmd::alias(raw_preset)?;
     let model = format!("{preset}{suffix}");
     let prompt = (pos.len() > 1).then(|| {
         pos[1..]
@@ -67,14 +65,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .filter(|a| a.ip().is_loopback());
     // A direct path is local to this process. Never send it as a model
     // alias to an existing (possibly remote) endpoint.
-    if is_direct_model(&model) {
-        let cfg = models_cmd::direct_config(&model)?;
+    if is_direct_model(preset) {
+        let mut cfg = models_cmd::direct_config(preset)?;
+        if suffix == ":1m" {
+            if let Some(local_cfg) = cfg.models.get_mut("local") {
+                if !local_cfg.image() && local_cfg.audio_kind().is_none() {
+                    local_cfg.long_ctx_1m = true;
+                }
+            }
+        }
+        let direct_model = direct_model_route(suffix);
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let url = format!(
             "http://{}",
             listener.local_addr().map_err(|e| e.to_string())?
         );
-        return serve_cmd::temporary(cfg, listener, move || chat(&url, "local", prompt));
+        return serve_cmd::temporary(cfg, listener, move || chat(&url, &direct_model, prompt));
     }
     let listener = match local.map(TcpListener::bind).transpose() {
         Ok(listener) => listener,
@@ -108,8 +114,104 @@ pub fn run(args: &[String]) -> Result<(), String> {
     chat(&base, &model, prompt)
 }
 
-fn is_direct_model(model: &str) -> bool {
-    std::fs::metadata(model).is_ok_and(|path| path.is_file() || path.is_dir())
+fn split_mode_suffix(requested: &str) -> (&str, &str) {
+    [":fast", ":turbo", ":strict", ":1m"]
+        .into_iter()
+        .find_map(|s| requested.strip_suffix(s).map(|p| (p, s)))
+        .unwrap_or((requested, ""))
+}
+
+fn direct_model_route(suffix: &str) -> String {
+    format!("local{suffix}")
+}
+
+fn is_explicit_path(spec: &str) -> bool {
+    spec.contains('/') || spec.contains('\\') || spec.starts_with('.') || spec.starts_with('~')
+}
+
+fn is_supported_model_file(path: &Path) -> bool {
+    if oxe_control::checkpoint::locate(path)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+        .is_some_and(|n| {
+            n.ends_with(".gguf") || n.ends_with(".fitq") || n.ends_with(".safetensors")
+        })
+}
+
+fn has_checkpoint_markers(dir: &Path) -> bool {
+    if nemoexp::is_directory(dir)
+        || oxe_control::checkpoint::locate(dir)
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut has_config = false;
+    let mut has_weights = false;
+    for entry in entries.flatten() {
+        if !entry.path().is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_ascii_lowercase()) else {
+            continue;
+        };
+        if name.ends_with(".gguf") || name.ends_with(".fitq") {
+            return true;
+        }
+        if name == "config.json" {
+            has_config = true;
+        } else if name.ends_with(".safetensors")
+            || name.ends_with(".safetensors.index.json")
+            || name.ends_with(".bin")
+            || name.ends_with(".npz")
+        {
+            has_weights = true;
+        }
+        if has_config && has_weights {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_direct_model_in(base: &Path, preset: &str) -> bool {
+    if preset.is_empty() {
+        return false;
+    }
+    let raw = Path::new(preset);
+    let path: PathBuf = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    };
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if is_explicit_path(preset) {
+        return meta.is_file() || meta.is_dir();
+    }
+    if meta.is_file() {
+        is_supported_model_file(&path)
+    } else if meta.is_dir() {
+        has_checkpoint_markers(&path)
+    } else {
+        false
+    }
+}
+
+fn is_direct_model(preset: &str) -> bool {
+    is_direct_model_in(Path::new("."), preset)
 }
 
 #[test]
@@ -122,6 +224,61 @@ fn run_cmd_recognizes_hf_mlx_checkpoint_directory() {
     assert!(!is_direct_model(
         dir.path().join("missing").to_str().unwrap()
     ));
+}
+
+#[test]
+fn run_cmd_direct_model_suffixes_and_bare_directory_isolation() {
+    let root = tempfile::tempdir().unwrap();
+
+    // Unrelated local subdirectory `demo` must not shadow a bare catalog alias `demo`.
+    let unrelated = root.path().join("demo");
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(unrelated.join("notes.txt"), b"hello").unwrap();
+    assert!(!is_direct_model_in(root.path(), "demo"));
+    assert!(!is_direct_model_in(
+        root.path(),
+        split_mode_suffix("demo:fast").0
+    ));
+    // Config-only directory without weights also does not count as a bare checkpoint.
+    std::fs::write(unrelated.join("config.json"), b"{}").unwrap();
+    assert!(!is_direct_model_in(root.path(), "demo"));
+    // Explicit path `./demo` (and `./demo:fast` / `./demo:strict` after stripping suffix) IS direct.
+    assert!(is_direct_model_in(root.path(), "./demo"));
+    let (preset_fast, suffix_fast) = split_mode_suffix("./demo:fast");
+    assert_eq!((preset_fast, suffix_fast), ("./demo", ":fast"));
+    assert!(is_direct_model_in(root.path(), preset_fast));
+    assert_eq!(direct_model_route(suffix_fast), "local:fast");
+    let (preset_strict, suffix_strict) = split_mode_suffix("./demo:strict");
+    assert_eq!((preset_strict, suffix_strict), ("./demo", ":strict"));
+    assert!(is_direct_model_in(root.path(), preset_strict));
+    assert_eq!(direct_model_route(suffix_strict), "local:strict");
+
+    // Bare directory with HF/MLX checkpoint markers (`config.json` + `.safetensors`) IS direct.
+    let hf_dir = root.path().join("hf_ckpt");
+    std::fs::create_dir(&hf_dir).unwrap();
+    std::fs::write(hf_dir.join("config.json"), b"{}").unwrap();
+    std::fs::write(hf_dir.join("model.safetensors"), b"").unwrap();
+    assert!(is_direct_model_in(root.path(), "hf_ckpt"));
+    let (hf_preset, hf_suffix) = split_mode_suffix("hf_ckpt:fast");
+    assert!(is_direct_model_in(root.path(), hf_preset));
+    assert_eq!(direct_model_route(hf_suffix), "local:fast");
+
+    // Bare directory containing a `.gguf` file IS direct (including `:strict` suffix).
+    let gguf_dir = root.path().join("gguf_ckpt");
+    std::fs::create_dir(&gguf_dir).unwrap();
+    std::fs::write(gguf_dir.join("model.gguf"), b"").unwrap();
+    let (gguf_preset, gguf_suffix) = split_mode_suffix("gguf_ckpt:strict");
+    assert!(is_direct_model_in(root.path(), gguf_preset));
+    assert_eq!(direct_model_route(gguf_suffix), "local:strict");
+
+    // Explicit absolute path with `:fast` / `:strict` / `:turbo` / `:1m` strips suffix cleanly.
+    for suffix in [":fast", ":strict", ":turbo", ":1m"] {
+        let req = format!("{}{suffix}", hf_dir.display());
+        let (p, s) = split_mode_suffix(&req);
+        assert_eq!(s, suffix);
+        assert!(is_direct_model(p));
+        assert_eq!(direct_model_route(s), format!("local{suffix}"));
+    }
 }
 
 const LIMIT: u64 = 8 << 20;

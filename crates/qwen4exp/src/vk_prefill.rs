@@ -827,6 +827,21 @@ mod imp {
     unsafe impl Sync for Qwen4VkPrefill {}
     unsafe impl Send for Qwen4VkPrefill {}
 
+    const VK_TIMEOUT: i32 = 2;
+    const VK_ERROR_DEVICE_LOST: i32 = -4;
+
+    unsafe fn wait_for_dispatch(f: &VkFns, dev: VkDevice, fence: VkFence) -> i32 {
+        let rc = (f.vkWaitForFences)(dev, 1, &fence, 1, 10_000_000_000);
+        if rc == VK_TIMEOUT {
+            eprintln!(
+                "qwen4-gpu: dispatch fence timed out, waiting for GPU before releasing resources"
+            );
+            (f.vkWaitForFences)(dev, 1, &fence, 1, u64::MAX)
+        } else {
+            rc
+        }
+    }
+
     impl Drop for Qwen4VkPrefill {
         fn drop(&mut self) {
             let state = self.mt.get_mut();
@@ -835,7 +850,12 @@ mod imp {
             }
             unsafe {
                 if state.in_flight {
-                    (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, u64::MAX);
+                    let rc = wait_for_dispatch(&self.f, self.dev, self.fence);
+                    if !matches!(rc, 0 | VK_ERROR_DEVICE_LOST) {
+                        eprintln!("qwen4-gpu: retaining resources after failed fence wait ({rc})");
+                        return;
+                    }
+                    state.in_flight = false;
                 }
                 (self.f.vkDestroyFence)(self.dev, self.fence, null());
                 (self.f.vkDestroyCommandPool)(self.dev, self.cpool, null());
@@ -1603,9 +1623,10 @@ mod imp {
                 if !st.in_flight {
                     st.ok = false;
                 } else {
-                    let rc =
-                        unsafe { (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, u64::MAX) };
-                    st.in_flight = false;
+                    let rc = unsafe { wait_for_dispatch(&self.f, self.dev, self.fence) };
+                    if matches!(rc, 0 | VK_ERROR_DEVICE_LOST) {
+                        st.in_flight = false;
+                    }
                     if rc != 0 {
                         st.ok = false;
                         self.failed.store(true, Ordering::Release);

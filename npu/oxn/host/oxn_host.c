@@ -1237,6 +1237,9 @@ int oxn_host_remap(struct oxn_host * h, int session, uint32_t slot, char * err, 
     const int rc = h->mmap_(s->dom, b->fd, b->p, 0, b->bytes, FASTRPC_MAP_FD_DELAYED);
     if (rc) return fail(h, err, errlen, "fastrpc_mmap existing slot %u: 0x%x", slot, (unsigned) rc);
     b->host_mapped = 1;
+#ifdef __aarch64__
+    cache_range(b->p, b->bytes, 1);
+#endif
     struct oxn_rsp rsp;
     const uint32_t a[3] = { (uint32_t) b->fd, (uint32_t) b->bytes, slot };
     b->pending = 1;
@@ -1427,7 +1430,11 @@ int oxn_memory_alloc(struct oxn_memory_pool*p,size_t bytes,struct oxn_memory**ou
     if(!m->p){free(m);set_err(err,errlen,"CPU shared allocation failed");return -1;}
     m->fd=p->to_fd(m->p);
     if(m->fd<0){p->free_(m->p);free(m);set_err(err,errlen,"CPU allocation has no shared fd");return -1;}
-    memset(m->p,0,bytes);m->pool=p;m->bytes=bytes;p->refs++;
+    memset(m->p,0,bytes);
+#ifdef __aarch64__
+    cache_range(m->p, bytes, 1);
+#endif
+    m->pool=p;m->bytes=bytes;p->refs++;
     *out=m;*ptr=m->p;*fd=m->fd;return 0;
 }
 void oxn_memory_free(struct oxn_memory*m){if(m){struct oxn_memory_pool*p=m->pool;p->free_(m->p);free(m);memory_pool_release(p);}}
@@ -1452,7 +1459,11 @@ int oxn_host_import_weight(struct oxn_host*h,int session,int fd,void*ptr,size_t 
     b->p=ptr;b->fd=fd;b->bytes=bytes;b->borrowed_readonly=1;*slot=sl;
     int rc=h->mmap_(s->dom,fd,ptr,0,bytes,FASTRPC_MAP_FD_DELAYED);
     if(rc)return fail(h,err,errlen,"import fastrpc_mmap: 0x%x",(unsigned)rc);
-    b->host_mapped=1;struct oxn_rsp rsp;const uint32_t a[3]={(uint32_t)fd,(uint32_t)bytes,sl};
+    b->host_mapped=1;
+#ifdef __aarch64__
+    cache_range(ptr, bytes, 0);
+#endif
+    struct oxn_rsp rsp;const uint32_t a[3]={(uint32_t)fd,(uint32_t)bytes,sl};
     b->pending=1;
     if(checked_cmd(h,session,OXN_OP_MMAP,a,3,&rsp,NULL,err,errlen))return -1;
     b->pending=0;

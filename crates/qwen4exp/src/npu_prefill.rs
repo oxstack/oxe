@@ -4572,6 +4572,11 @@ impl Qwen4NpuPrefill {
             self.mt_bar.wait(nth);
 
             if ith == 0 {
+                if q0 == 0 {
+                    oxn::cache::dcache_clean_nodsb(kv_buf.ptr, v_off + k_bytes);
+                }
+                oxn::cache::dcache_clean_nodsb(act_buf.ptr, nq_sub * q_row_bytes);
+                oxn::cache::dcache_dsb();
                 let mut flags = oxn::AttnFlags::CAUSAL;
                 if kv_q8 {
                     flags |= oxn::AttnFlags::KV_Q8;
@@ -4599,6 +4604,7 @@ impl Qwen4NpuPrefill {
                 let ok = match self.ctx.lock() {
                     Ok(guard) => match guard.run_attn(sess, &params) {
                         Ok(_) => {
+                            oxn::cache::dcache_clean_invalidate(out_buf.ptr, nq_sub * q_row_bytes);
                             self.qsa_attn.calls.fetch_add(1, Ordering::Relaxed);
                             if kv_q8 {
                                 self.qsa_attn.kv_q8_calls.fetch_add(1, Ordering::Relaxed);

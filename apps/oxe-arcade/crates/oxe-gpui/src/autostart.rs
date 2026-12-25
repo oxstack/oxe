@@ -6,6 +6,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -360,20 +361,43 @@ pub fn start_background(addr: SocketAddr) -> Result<()> {
     run(Command::new("systemctl").args(["--user", "start", "oxe.service"]))
 }
 
-// Called on the desktop background executor, after validating the unit.
-fn handoff(child: &mut Option<OwnedChild>, start: impl FnOnce() -> Result<()>) -> Result<()> {
+// Called on the desktop background worker, after validating the unit.
+pub(crate) fn handoff_with_cancel(
+    child: &mut Option<OwnedChild>,
+    cancelled: &AtomicBool,
+    start: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        if let Some(waiter) = child.take().and_then(OwnedChild::shutdown) {
+            waiter.wait();
+        }
+        return Err("Cancelled while quitting.".into());
+    }
     if let Some(waiter) = child.take().and_then(OwnedChild::shutdown) {
         waiter.wait();
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Cancelled while quitting.".into());
     }
     start()
 }
 
-pub fn change(
+#[cfg(test)]
+fn handoff(child: &mut Option<OwnedChild>, start: impl FnOnce() -> Result<()>) -> Result<()> {
+    let never = AtomicBool::new(false);
+    handoff_with_cancel(child, &never, start)
+}
+
+pub fn change_with_cancel(
     item: Item,
     enable: bool,
     addr: Option<SocketAddr>,
     child: &mut Option<OwnedChild>,
+    cancelled: &AtomicBool,
 ) -> Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Cancelled while quitting.".into());
+    }
     let path = item.path()?;
     if !enable && !owned(&path)? && item.enabled() {
         return Err("This login service is managed outside Arcade.".into());
@@ -396,9 +420,12 @@ pub fn change(
         let current = true;
         if current && configured(addr) {
             if !item.enabled() {
-                return handoff(child, || service(true, &path));
+                return handoff_with_cancel(child, cancelled, || service(true, &path));
             }
             return Ok(());
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err("Cancelled while quitting.".into());
         }
         disable(&path, || service(false, &path))?;
     }
@@ -432,12 +459,15 @@ pub fn change(
     };
     #[cfg(not(target_os = "macos"))]
     let body = linux_entry(item, &exe, addr)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("Cancelled while quitting.".into());
+    }
     write_new(&path, &body)?;
     // RunAtLoad for the GUI takes effect at next login, avoiding a second window now.
     if item == Engine
-        && let Err(e) = handoff(child, || service(true, &path))
+        && let Err(e) = handoff_with_cancel(child, cancelled, || service(true, &path))
     {
-        fs::remove_file(path)?;
+        let _ = fs::remove_file(path);
         return Err(e);
     }
     Ok(())

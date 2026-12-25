@@ -27,13 +27,37 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       file_version: ${{ steps.v.outputs.file_version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            Cargo.toml
+            apps/oxe-arcade/Cargo.toml
+          sparse-checkout-cone-mode: false
       - id: v
         env:
           REF_NAME: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
           v=$REF_NAME
           re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
           if ! [[ $v =~ $re ]]; then echo "bad version string: $v" >&2; exit 1; fi
+          if [[ $v =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            expected="${BASH_REMATCH[1]}"
+            python3 - "$expected" <<'PY'
+          import sys
+          import tomllib
+
+          expected = sys.argv[1]
+          for manifest in ("Cargo.toml", "apps/oxe-arcade/Cargo.toml"):
+              with open(manifest, "rb") as f:
+                  actual = tomllib.load(f)["workspace"]["package"]["version"]
+              if actual != expected:
+                  sys.exit(
+                      f"release tag v{expected} does not match {manifest} workspace version {actual}"
+                  )
+          PY
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "file_version=$v" >> "$GITHUB_OUTPUT"
 
@@ -85,6 +109,7 @@ jobs:
     environment: release
     env:
       FILE_VERSION: ${{ needs.version.outputs.file_version }}
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,7 +131,10 @@ jobs:
           echo "stage_root=$stage_root" >> "$GITHUB_ENV"
       - name: Assemble Arcade before loading signing credentials
         run: |
+          set -euo pipefail
           pkg=apps/oxe-arcade/packaging/macos
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUSTUP_TOOLCHAIN"
           xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
           python3 -m venv "$RUNNER_TEMP/dmg-venv"
           # Avoid implicit, unpinned source build dependencies on runners.

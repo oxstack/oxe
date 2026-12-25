@@ -55,7 +55,11 @@ fn main() {
         .rev()
         .find_map(|flag| flag.trim_start_matches("-C").strip_prefix("target-cpu="));
     let c_cpu = std::env::var("OXE_C_TARGET_CPU").ok();
-    let target_cpu = c_cpu.as_deref().or(rust_cpu);
+    let target_cpu = c_cpu
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(rust_cpu);
     let apple_linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
         && match target_cpu {
@@ -63,10 +67,12 @@ fn main() {
             _ => {
                 cfg!(target_os = "linux")
                     && std::env::var("HOST").ok() == std::env::var("TARGET").ok()
-                    && std::fs::read("/proc/device-tree/compatible").is_ok_and(|dt| {
-                        dt.split(|&b| b == 0)
-                            .any(|id| matches!(id, b"apple,t8112" | b"apple,arm-platform"))
-                    })
+                    && std::fs::read("/proc/device-tree/compatible")
+                        .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
+                        .is_ok_and(|dt| {
+                            dt.split(|&b| b == 0)
+                                .any(|id| matches!(id, b"apple,t8112" | b"apple,arm-platform"))
+                        })
             }
         };
 

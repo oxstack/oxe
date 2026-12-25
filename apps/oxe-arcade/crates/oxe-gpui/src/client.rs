@@ -142,14 +142,30 @@ pub fn topology(master: &Master) -> Result<Json> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-pub fn catalog(addr: std::net::SocketAddr) -> Result<(Vec<Json>, Json)> {
+pub struct LiveCatalog {
+    pub models: Vec<Json>,
+    pub curated: Vec<Json>,
+    pub integrations: Json,
+}
+
+pub fn catalog(addr: std::net::SocketAddr) -> Result<LiveCatalog> {
     let http = agent(5);
     let mut catalog = get_json(&http, &format!("http://{addr}/_control/v1/models"))?;
-    let models = catalog["installed"]
+    let models = std::mem::take(
+        catalog["installed"]
+            .as_array_mut()
+            .ok_or("Invalid model catalog")?,
+    );
+    let curated = catalog["curated"]
         .as_array_mut()
-        .ok_or("Invalid model catalog")?;
+        .map(std::mem::take)
+        .unwrap_or_default();
     let integrations = get_json(&http, &format!("http://{addr}/_control/v1/integrations"))?;
-    Ok((std::mem::take(models), integrations))
+    Ok(LiveCatalog {
+        models,
+        curated,
+        integrations,
+    })
 }
 
 fn get_json(http: &ureq::Agent, url: &str) -> Result<Json> {
@@ -941,16 +957,19 @@ mod http_tests {
         let (base, worker) = server(vec![
             (
                 "GET /_control/v1/models",
-                json!({"installed":[{"id":"new"}]}).to_string(),
+                json!({"installed":[{"id":"new"}],"curated":[{"id":"qwen4","installed":true}]})
+                    .to_string(),
             ),
             (
                 "GET /_control/v1/integrations",
                 json!({"claude":{"available":true}}).to_string(),
             ),
         ]);
-        let (models, integrations) = catalog(crate::control::address(&base).unwrap()).unwrap();
-        assert_eq!(models[0]["id"], "new");
-        assert_eq!(integrations["claude"]["available"], true);
+        let live = catalog(crate::control::address(&base).unwrap()).unwrap();
+        assert_eq!(live.models[0]["id"], "new");
+        assert_eq!(live.curated[0]["id"], "qwen4");
+        assert_eq!(live.curated[0]["installed"], true);
+        assert_eq!(live.integrations["claude"]["available"], true);
         worker.join().unwrap();
     }
 

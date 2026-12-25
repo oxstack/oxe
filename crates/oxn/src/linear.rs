@@ -440,6 +440,7 @@ impl BackendState {
             // SAFETY: checked mapped length and exclusive backend access.
             unsafe {
                 ptr::copy_nonoverlapping(chunk.as_ptr() as *const u8, cmd_buf.ptr, bytes);
+                crate::cache::dcache_clean(cmd_buf.ptr, bytes);
             }
             let args = BatchArgs {
                 cmd_slot: cmd_buf.slot,

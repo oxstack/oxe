@@ -22,7 +22,7 @@ impl OxeArcadeView {
                     (
                         Item::Engine.enabled(),
                         Item::Arcade.enabled(),
-                        cli_path::installed(),
+                        cli_path::status(),
                     )
                 })
                 .await;
@@ -32,7 +32,7 @@ impl OxeArcadeView {
                 {
                     d.background = background;
                     d.login = login;
-                    d.terminal_installed = terminal;
+                    d.terminal = terminal;
                     cx.notify();
                 }
             });
@@ -54,12 +54,11 @@ impl OxeArcadeView {
         }
     }
 
-    pub(super) fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn set_terminal(&mut self, enable: bool, cx: &mut Context<Self>) {
         if self.busy.is_some() {
             return;
         }
         self.busy = Some("Changing Terminal settings");
-        let enable = !self.desktop.as_ref().is_some_and(|d| d.terminal_installed);
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -164,24 +163,40 @@ impl OxeArcadeView {
             Item::Arcade => d.login,
         };
         self.busy = Some("Changing login settings");
-        let mut child = if item == Item::Engine && enable {
+        let endpoint = self.settings.endpoint.clone();
+        let child = if item == Item::Engine && enable {
             self.engine.take()
         } else {
             None
         };
+        let had_child = child.is_some();
+        let handoff = self.quit.begin_handoff(
+            (item == Item::Engine).then_some(endpoint.as_str()),
+            child,
+            &mut self.shutdowns,
+        );
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let mut handoff = handoff;
+            let result = {
+                let (child, cancelled) = handoff.parts_mut();
+                autostart::change_with_cancel(item, enable, addr, child, cancelled)
+                    .map_err(|e| e.to_string())
+            };
+            handoff.finish();
+            let _ = tx.send_blocking(result);
+        });
         cx.spawn(async move |this, cx| {
-            let (result, child) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = autostart::change(item, enable, addr, &mut child);
-                    (result, child)
-                })
-                .await;
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
             let _ = this.update(cx, |v, cx| {
                 v.busy = None;
-                if child.is_some() {
-                    v.engine = child;
+                v.shutdowns.retain(|p| !p.waiter.is_done());
+                if let Some(child) = v.quit.take_returned() {
+                    v.engine = Some(child);
                 }
+                let consumed_child = had_child && v.engine.is_none();
                 let Some(d) = &mut v.desktop else { return };
                 match result {
                     Ok(()) => {
@@ -200,7 +215,20 @@ impl OxeArcadeView {
                             }
                         }
                     }
-                    Err(e) => v.note = format!("Login settings: {e}"),
+                    Err(e) => {
+                        if item == Item::Engine && consumed_child {
+                            v.events = None;
+                            v.snapshot = None;
+                            v.cockpit = None;
+                            v.advertise = None;
+                            v.model.clear();
+                            d.background = false;
+                            v.sync_desktop(cx);
+                        } else if item == Item::Engine {
+                            v.sync_desktop(cx);
+                        }
+                        v.note = format!("Login settings: {e}");
+                    }
                 }
                 cx.notify()
             });

@@ -1441,8 +1441,9 @@ impl WeightStore {
             return Self::load_ids(g, Self::ids(plan), Some(plan.embd), opt, "");
         };
         let ids = Self::ids(plan);
-        let compatible =
-            std::fs::read("/sys/firmware/devicetree/base/compatible").unwrap_or_default();
+        let compatible = std::fs::read("/proc/device-tree/compatible")
+            .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
+            .unwrap_or_default();
         // MiniCPM5 on X1 faults large, disjoint expert working sets when
         // prefill and decode alternate layouts. Keep the native backing
         // policy and bit-plane head after mandatory verification above.

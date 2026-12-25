@@ -62,8 +62,10 @@ static __attribute__((noinline)) int op_jit_lab(const struct oxn_cmd *cmd, struc
         r->v[2+pass] = HAP_perf_get_qtimer_count() - start;
         uint8_t *out = (uint8_t *)(uintptr_t)g.slot[slot].va + pass*2*m*n;
         memcpy(out, y, 2*m*n);
-        for (unsigned j = 0; j < 2*m*n; j += 32u)
-            asm volatile("dccleaninva(%0)" :: "r"(out+j) : "memory");
+        const uintptr_t line_start = (uintptr_t)out & ~(uintptr_t)31u;
+        const uintptr_t line_end = (uintptr_t)out + (size_t)(2*m*n);
+        for (uintptr_t line = line_start; line < line_end; line += 32u)
+            asm volatile("dccleaninva(%0)" :: "r"((void *)line) : "memory");
         asm volatile("syncht" ::: "memory");
     }
     HAP_compute_res_hmx_unlock(g.res.rctx);
