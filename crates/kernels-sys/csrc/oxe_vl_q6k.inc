@@ -39,7 +39,7 @@ OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const
     {
         if (oxe_apple_silicon() && n == 2048) return oxe_apple_q6(n, s, w, x, nc);
 #ifdef __linux__
-        return oxe_w14_q6_base(n, s, w, x, nc);
+        return (oxe_snapdragon_oryon() ? oxe_w14_q6_keep : oxe_w14_q6_base)(n, s, w, x, nc);
 #else
         return oxe_w14_q6(n, s, w, x, nc);
 #endif

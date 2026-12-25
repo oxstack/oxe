@@ -185,8 +185,21 @@ pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option
 }
 
 #[cfg(any(feature = "npu-device", test))]
+const DECODE_PRESSURE_RESERVE: usize = 2 << 30;
+
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn surplus(free: usize, working: usize) -> Option<usize> {
     free.checked_sub(working)?.checked_sub(3 << 30)
+}
+
+/// Hysteresis floor for post-prefill decode eviction (`1 GiB` below admission's
+/// `3 GiB` reserve) so a freshly admitted multi-PD W4A8 backend is not immediately
+/// evicted by routine KV/checkpoint allocation on 32 GiB hosts while preserving a
+/// hard `2 GiB` safety reserve under `MemorySwapMax=0`.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn surplus_decode(free: usize, working: usize) -> Option<usize> {
+    free.checked_sub(working)?
+        .checked_sub(DECODE_PRESSURE_RESERVE)
 }
 
 #[cfg(test)]
@@ -206,6 +219,15 @@ fn pressure_admission_and_decode_release() {
     assert_eq!(surplus(12 * g, 9 * g), Some(0));
     assert_eq!(surplus(12 * g - 1, 9 * g), None);
     assert_eq!(surplus(host, usize::MAX), None);
+    assert_eq!(surplus_decode(11 * g, 9 * g), Some(0));
+    assert_eq!(surplus_decode(11 * g - 1, 9 * g), None);
+    assert_eq!(surplus_decode(12 * g, 9 * g), Some(g));
+    let w4a8_cap = 2000usize << 20;
+    let w8_cap = 3200usize << 20;
+    let w4a8_tries: Vec<_> = session_attempts_with_pd_cap(Some(9 * g), 4, None, w4a8_cap).collect();
+    assert_eq!(w4a8_tries, vec![4, 3, 2, 1]);
+    let w8_tries: Vec<_> = session_attempts_with_pd_cap(Some(10 * g), 2, None, w8_cap).collect();
+    assert_eq!(w8_tries, vec![2, 1]);
 }
 
 #[cfg(feature = "npu-device")]
@@ -225,12 +247,22 @@ pub(super) fn session_attempts(
     budget: Option<usize>,
     max_sessions: usize,
     w4a8_mirror_bytes: Option<usize>,
-) -> impl Iterator<Item = usize> {
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
+    session_attempts_with_pd_cap(budget, max_sessions, w4a8_mirror_bytes, HOT_TIER_PD_CAP)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn session_attempts_with_pd_cap(
+    budget: Option<usize>,
+    max_sessions: usize,
+    w4a8_mirror_bytes: Option<usize>,
+    pd_cap: usize,
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
     let budget = budget.unwrap_or_default();
     let full = w4a8_mirror_bytes.map_or(0, |bytes| {
         budget.saturating_sub(bytes) / super::MOE_PER_PD_STAGING_OVERHEAD_BYTES
     });
-    let sessions = (budget / HOT_TIER_PD_CAP).max(full).clamp(1, max_sessions);
+    let sessions = (budget / pd_cap).max(full).clamp(1, max_sessions);
     (1..=sessions).rev()
 }
 
@@ -267,8 +299,7 @@ pub(super) fn prepare<T, R>(
 }
 
 pub(super) fn calibrated_x_plus() -> bool {
-    std::fs::read("/proc/device-tree/compatible")
-        .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100"))
+    sched::calibrated_x_plus()
 }
 
 // On X Plus the primary PD starts failing mappings around 2320 MiB.

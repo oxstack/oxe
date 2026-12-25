@@ -52,7 +52,7 @@ OXE_FUNC_END(\name)
     ins v\a\().d[1],v\tmp\().d[0]
     OXE_W13_PAIR d\b,d\tmp,[\base,#(\off+16)]
     ins v\b\().d[1],v\tmp\().d[0]
-.elseif rows == 0
+.elseif rows == 0 || rows == 1
     ldp q\a,q\b,[\base,#\off]
 .else
     OXE_W13_PAIR q\a,q\b,[\base,#\off]
@@ -145,7 +145,9 @@ start \name,\fixed
     add x6,x5,#4
     add x7,x6,#32
 .if \fixed
+    .if rows != 1
     prfm OXE_W13_PREFETCH,[x2,#2304]
+    .endif
     .if block13
     mov v0.16b,v13.16b
     .else
@@ -195,12 +197,12 @@ start \name,\fixed
 .if rows == 0
     prfm OXE_W13_PREFETCH,[x8,#1152]
 .endif
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x8,#2304]
 .endif
     stripe 0
     stripe 64
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x8,#2432]
 .endif
     stripe 128
@@ -402,7 +404,7 @@ start \name,\fixed
 .set block13,0
 .rept (1+\fixed)
 2:
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x2,#3360]
     prfm OXE_W13_PREFETCH,[x2,#3488]
 .endif
@@ -430,20 +432,20 @@ start \name,\fixed
     // One 512-byte low half shares 256 high bytes. Encode all four
     // displacements in the paired loads and advance only between halves.
     .irp half,0,1
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x2,#(3616+768*\half)]
 .endif
     sixgroup 0,0,0
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x2,#(3744+768*\half)]
     prfm OXE_W13_PREFETCH,[x2,#(3872+768*\half)]
 .endif
     sixgroup 0,128,128
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x2,#(4000+768*\half)]
 .endif
     sixgroup 2,256,0
-.if \fixed
+.if \fixed && (rows != 1)
     prfm OXE_W13_PREFETCH,[x2,#(4128+768*\half)]
     prfm OXE_W13_PREFETCH,[x2,#(4256+768*\half)]
 .endif
@@ -504,6 +506,11 @@ finish13 \name,\fixed
     asymmetric oxe_w13_q5_\width,5
     six oxe_w13_q6_\width
 .endr
+#ifdef __linux__
+.set rows,1
+    asymmetric oxe_w13_q4_keep,4
+    six oxe_w13_q6_keep
+#endif
 
 OXE_STACK_NOTE
 #endif

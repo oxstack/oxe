@@ -128,31 +128,25 @@ extern "C" void oxe_w14_q6(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q5_fused(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q4_base(int, float *, const void *, const void *, int);
 extern "C" void oxe_w14_q6_base(int, float *, const void *, const void *, int);
+extern "C" void oxe_w14_q4_keep(int, float *, const void *, const void *, int);
+extern "C" void oxe_w14_q6_keep(int, float *, const void *, const void *, int);
 #endif
 extern "C" bool oxe_w6_split_quant();
+#include "oxe_cpu_implementer.inc"
 // Resolve once for native callers too (including the standalone VL harness).
 static bool oxe_apple_silicon() {
     static const bool apple = [] {
 #if defined(__APPLE__) && defined(__aarch64__)
         return true;
-#elif defined(__linux__) && defined(__aarch64__)
-        auto *info = std::fopen("/proc/cpuinfo", "r");
-        if (!info) return false;
-        char line[256];
-        unsigned id;
-        bool found = false;
-        while (std::fgets(line, sizeof line, info)) {
-            if (std::sscanf(line, "CPU implementer : %x", &id) != 1) continue;
-            found = id == 0x61;
-            if (!found) break;
-        }
-        std::fclose(info);
-        return found;
 #else
-        return false;
+        return oxe_cpu_implementer(0x61);
 #endif
     }();
     return apple;
+}
+static bool oxe_snapdragon_oryon() {
+    static const bool oryon = oxe_cpu_implementer(0x51);
+    return oryon;
 }
 extern "C" bool oxe_w14_range() {
 #ifdef __APPLE__
@@ -172,10 +166,10 @@ extern "C" bool oxe_w14_slice(int type, int k, float *out, const void *w, const 
     if (nc < 8 || nc % 8 || (k != 2048 && k != 2560 && k != 3072 && k != 4096) ||
         !oxe_w14_range() || !oxe_w6_split_quant()) return false;
 #ifdef __linux__
-    // Oryon loses 1-2% (Q4_K) and 25-32% (Q6_K) with streaming prefetch hints
-    // on slices; match the dense Linux dispatch on _base unconditionally.
-    if (type == 4) oxe_w14_q4_base(k, out, w, x, nc);
-    else if (type == 6) oxe_w14_q6_base(k, out, w, x, nc);
+    // Oryon loses throughput with ldnp and streaming prefetch hints on slices;
+    // dispatch temporal ldp (_keep) on Snapdragon Oryon and _base on other Linux hosts.
+    if (type == 4) (oxe_snapdragon_oryon() ? oxe_w14_q4_keep : oxe_w14_q4_base)(k, out, w, x, nc);
+    else if (type == 6) (oxe_snapdragon_oryon() ? oxe_w14_q6_keep : oxe_w14_q6_base)(k, out, w, x, nc);
 #else
     if (type == 4) oxe_w14_q4(k, out, w, x, nc);
     else if (type == 6) oxe_w14_q6(k, out, w, x, nc);

@@ -661,7 +661,7 @@ multi oxe_cpm5_down_q6k_k512_np,oxe_cpm5_down_q6k_k512_2,oxe_cpm5_down_q6k_k512_
 
 // x0 gate, x1 up, x2 down, x3 input table, x4 output table.
 // Keep the packed intermediate inside the frame across both calls.
-.macro whole name,down,lanes,pair=0
+.macro whole name,down,lanes,pair=0,gu4=oxe_w13_gu4
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
     stp x29,x30,[sp,#-32]!
@@ -675,7 +675,7 @@ OXE_SYM(\name):
     add x3,x4,#640
     mov w5,#64
 #ifdef __linux__
-    bl OXE_SYM(oxe_w13_gu4)
+    bl OXE_SYM(\gu4)
 #else
     bl OXE_SYM(oxe_w10_gu4)
 #endif
@@ -741,4 +741,11 @@ whole oxe_cpm5_exp_q444_1,oxe_cpm5_down_q4k_k512_1,1
 whole oxe_cpm5_exp_q446_1,oxe_cpm5_down_q6k_k512_1,1
 whole oxe_cpm5_exp_q444_2,oxe_cpm5_down_q4k_k512_np,2,CPM5_PAIR4
 whole oxe_cpm5_exp_q446_2,oxe_cpm5_down_q6k_k512_np,2,oxe_cpm5_down_q6k_k512_2
+#ifdef __linux__
+.set rows,1
+asymmetric oxe_cpm5_down_q4k_k512_1_keep,4,1
+six oxe_cpm5_down_q6k_k512_1_keep,1
+whole oxe_cpm5_exp_q444_1_keep,oxe_cpm5_down_q4k_k512_1_keep,1,0,oxe_w10_gu4
+whole oxe_cpm5_exp_q446_1_keep,oxe_cpm5_down_q6k_k512_1_keep,1,0,oxe_w10_gu4
+#endif
 OXE_STACK_NOTE

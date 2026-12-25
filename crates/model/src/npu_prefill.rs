@@ -910,6 +910,14 @@ pub fn initial_device_session_count_with_w4a8(
         }
     }
     let budget = mem_avail_bytes.unwrap_or_default().saturating_sub(4 << 30);
+    let cap_ns = if w4a8_mode == oxn::wfmt::W4a8MoeMode::On
+        && multipd::calibrated_x_plus()
+        && mem_avail_bytes.is_none_or(|bytes| bytes < (9usize << 30))
+    {
+        cap_ns.min(2)
+    } else {
+        cap_ns
+    };
     (2..=want_ns.min(cap_ns))
         .rev()
         .find(|&sessions| {
@@ -4860,6 +4868,7 @@ impl Prefill {
         let working = cfg.kv_reserve;
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
+        let snap_mini = plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus();
         let spare = multipd::surplus(free, working).unwrap_or_default();
         eprintln!(
             "oxe: prefill admission free={} MiB CPU+KV={} MiB DMA budget={} MiB",
@@ -4867,7 +4876,11 @@ impl Prefill {
             working >> 20,
             spare >> 20
         );
-        let budget = multipd::live_dma_budget().map(|bytes| bytes.min(spare));
+        let budget = if snap_mini && std::path::Path::new("/dev/dma_heap/system").exists() {
+            Some(spare)
+        } else {
+            multipd::live_dma_budget().map(|bytes| bytes.min(spare))
+        };
         let mirror_bytes = (w4a8 && backend.supports_moe_ffn_w4a8()).then(|| {
             estimate_moe_w4a8_weight_bytes(plan).saturating_add(estimate_dense_weight_bytes(
                 plan,
@@ -4875,8 +4888,16 @@ impl Prefill {
                 cfg.weights,
             ))
         });
-        let attempts =
-            multipd::session_attempts(budget, if full_hot { 4 } else { 3 }, mirror_bytes);
+        let attempts = if snap_mini {
+            let (pd_cap, max_sessions) = if w4a8 {
+                (2000 << 20, 4)
+            } else {
+                (3200 << 20, 2)
+            };
+            multipd::session_attempts_with_pd_cap(budget, max_sessions, mirror_bytes, pd_cap)
+        } else {
+            multipd::session_attempts(budget, if full_hot { 4 } else { 3 }, mirror_bytes)
+        };
         multipd::prepare(
             attempts,
             backend,
@@ -4952,6 +4973,60 @@ impl Prefill {
         let vtcm_bytes = backend.vtcm_bytes() as usize;
         if ns == 0 || ns > 8 {
             return Err("npu prefill: backend session count must be 1..=8".into());
+        }
+        #[cfg(all(target_os = "linux", feature = "npu-device"))]
+        if multipd::calibrated_x_plus()
+            && ws.info.backing.starts_with("file")
+            && matches!(plan.desc.arch.as_str(), "minicpm5_moe" | "nanbeige")
+            && multipd::available()
+                .is_some_and(|avail| avail >= ws.arena.len().saturating_add(4 << 30))
+        {
+            // Parallel read-only clean page-cache prefault on high-RAM Snapdragon hosts
+            // (0 B anonymous RAM, 100% kernel-reclaimable clean page cache) so cold request #1
+            // prefill and token_embd lookups do not stall on lazy NVMe major page faults.
+            let base = ws.arena.base() as usize;
+            let len = ws.arena.len();
+            let w4a8_active = plan.desc.arch == "minicpm5_moe"
+                && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
+            let ranges: Vec<(usize, usize)> = if w4a8_active && len > (1usize << 30) {
+                // W4A8 packs all experts directly into rpcmem; touch only the head + tail
+                // dense/embedding/output regions (~1 GiB total).
+                vec![(0, 512usize << 20), (len - (512usize << 20), len)]
+            } else {
+                vec![(0, len)]
+            };
+            let n_workers = pack_cpus.len().clamp(1, 4);
+            std::thread::scope(|s| {
+                for &(r_start, r_end) in &ranges {
+                    let span = r_end.saturating_sub(r_start);
+                    if span == 0 {
+                        continue;
+                    }
+                    let chunk = span.div_ceil(n_workers);
+                    for wi in 0..n_workers {
+                        let lo = r_start + wi * chunk;
+                        let hi = (lo + chunk).min(r_end);
+                        if lo >= hi {
+                            continue;
+                        }
+                        s.spawn(move || {
+                            // SAFETY: `[base + lo .. base + hi)` lies strictly inside the live
+                            // read-only `ws.arena` mapping for the duration of this scope.
+                            unsafe {
+                                let ptr = (base + lo) as *const u8;
+                                let mut off = 0usize;
+                                let bytes = hi - lo;
+                                let mut acc = 0u8;
+                                while off < bytes {
+                                    acc = acc.wrapping_add(std::ptr::read_volatile(ptr.add(off)));
+                                    off += 4096;
+                                }
+                                std::hint::black_box(acc);
+                            }
+                        });
+                    }
+                }
+            });
         }
         let moe_ycol_cap =
             ns == 3 && plan.desc.arch == "minicpm5_moe" && backend.supports_moe_ycol();
@@ -18609,8 +18684,15 @@ pub fn host_headroom() -> Option<usize> {
 }
 
 #[cfg(feature = "npu-device")]
-pub fn decode_under_pressure(weights: &WeightStore, kv: usize) -> bool {
+pub fn decode_under_pressure(weights: &WeightStore, kv: usize, snap_mini: bool) -> bool {
+    let use_decode_reserve = snap_mini && multipd::calibrated_x_plus();
     multipd::available_after_weights(multipd::weight_margins(weights))
-        .and_then(|free| multipd::surplus(free, kv))
+        .and_then(|free| {
+            if use_decode_reserve {
+                multipd::surplus_decode(free, kv)
+            } else {
+                multipd::surplus(free, kv)
+            }
+        })
         .is_none()
 }

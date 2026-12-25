@@ -2262,6 +2262,12 @@ impl SpecPrefetcher {
         if next_pool.all_warm {
             return 0;
         }
+        // At high partial residency (>= 180/256 experts/layer) on Snapdragon, speculative
+        // P1 NVMe prefetches are mostly unused (~69% waste) and stall demand misses on the
+        // single background I/O worker.
+        if sched::calibrated_x_plus() && next_pool.n >= 180 && next_pool.n < EXPERTS {
+            return 0;
+        }
         let mut budget = if next_pool.n == EXPERTS {
             if cur_misses >= 6 {
                 0
@@ -2436,8 +2442,11 @@ impl SpecPrefetcher {
         }
 
         // P2: 1-hit transitions keyed by topic-specific cold experts (`cold_targets`).
+        // On high-residency Snapdragon hosts (quota >= 160), avoid clogging the single NVMe
+        // io_uring worker with low-confidence 1-hit / recent speculative reads (>70% waste).
+        let skip_low_conf_spec = sched::calibrated_x_plus() && np.n >= 160;
         let mut cold_trans_hits = 0usize;
-        if !in_backoff && n_cands < budget {
+        if !skip_low_conf_spec && !in_backoff && n_cands < budget {
             for &ec in cold_targets {
                 let eu = ec as usize;
                 if eu >= EXPERTS {
@@ -2453,7 +2462,11 @@ impl SpecPrefetcher {
         // P3: Recent history at Layer `l+1` — only for multi-token verify batches (where step
         // s-1's experts rotated out of Window) or when cross-layer transitions had zero signal
         // yet (cold start), so we never backfill high-confidence decode hits with stale tokens.
-        if !in_backoff && n_cands < budget && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0)) {
+        if !skip_low_conf_spec
+            && !in_backoff
+            && n_cands < budget
+            && (nt_eff >= 2 || (n_hi == 0 && cold_trans_hits == 0))
+        {
             let rlen = (self.recent_len[next_l] as usize).min(TOP_K);
             for &re in &self.recent[next_l][..rlen] {
                 try_add(re, &mut cands, &mut n_cands);
@@ -2461,7 +2474,12 @@ impl SpecPrefetcher {
         }
 
         // P4: Remaining 1-hit anchor transitions (`conf == 1`) only when no stronger signal fired.
-        if !in_backoff && n_cands < budget && n_hi == 0 && cold_trans_hits == 0 {
+        if !skip_low_conf_spec
+            && !in_backoff
+            && n_cands < budget
+            && n_hi == 0
+            && cold_trans_hits == 0
+        {
             for &ea in &anchor[..alen] {
                 let eu = ea as usize;
                 if eu >= EXPERTS {
@@ -2610,11 +2628,16 @@ impl SpinBarrier {
     fn wait(&self, nth: usize) {
         static SPINS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
         let spins = *SPINS.get_or_init(|| {
+            let default_spins = if sched::calibrated_x_plus() {
+                65_536
+            } else {
+                2048
+            };
             std::env::var("OXE_QWEN4_SPINS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .filter(|&v| v <= 65536)
-                .unwrap_or(2048)
+                .filter(|&v| v <= 65_536)
+                .unwrap_or(default_spins)
         });
         self.wait_park(nth, spins);
     }
@@ -3685,7 +3708,9 @@ impl Qwen4Experts {
 
         let stq = crate::stq::Sidecar::new(weights, model_path)?;
         let os_floor_for = |available: u64| {
-            if available >= (16u64 << 30) {
+            if sched::calibrated_x_plus() && available >= (14u64 << 30) {
+                1024u64 << 20
+            } else if available >= (16u64 << 30) {
                 2304u64 << 20
             } else {
                 2816u64 << 20
@@ -4262,7 +4287,7 @@ impl Qwen4Experts {
             io_thread: Some(io_thread),
             prewarm: Arc::new(PrewarmCtl {
                 #[cfg(target_os = "linux")]
-                streamed_x_plus: streamed_width.is_some() && quota < EXPERTS,
+                streamed_x_plus: sched::calibrated_x_plus() && quota < EXPERTS,
                 ..PrewarmCtl::new()
             }),
             prewarm_thread: None,
@@ -4354,6 +4379,13 @@ impl Qwen4Experts {
 
     pub fn is_fully_resident(&self) -> bool {
         self.quota_per_layer >= EXPERTS
+    }
+
+    /// True when Zipfian expert residency is high enough (`>= 180/256`, ~95%+ routed hits in RAM)
+    /// that wide speculative verification and native MTP trees avoid NVMe thrash on 32 GiB hosts.
+    #[inline]
+    pub fn is_high_resident(&self) -> bool {
+        self.quota_per_layer >= 180
     }
 
     /// Only the streamed Q4_K_S expert layout cleared the v73 prefill audit.
@@ -7212,10 +7244,11 @@ impl Qwen4Experts {
     }
 
     /// Clean+invalidate cached rpcmem (`dc civac`, DMA -> CPU) before reading device
-    /// outputs. Covers `[ptr, ptr + bytes)` using runtime `CTR_EL0.DminLine` including
+    /// outputs. Call `dcache_dsb` before reading the invalidated range. Covers `[ptr, ptr + bytes)` using runtime `CTR_EL0.DminLine` including
     /// non-aligned head/tail bytes.
     #[cfg(feature = "npu-prefill")]
-    pub(crate) unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
+    #[inline]
+    unsafe fn invalidate_moe_bank_nodsb(ptr: *const u8, bytes: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             if Self::sync_banks_enabled() {
@@ -7230,7 +7263,6 @@ impl Qwen4Experts {
                             None => break,
                         };
                     }
-                    std::arch::asm!("dsb sy", options(nostack));
                 }
             }
         }
@@ -7238,48 +7270,22 @@ impl Qwen4Experts {
         let _ = (ptr, bytes);
     }
 
-    /// Invalidate only the active row-pairs of one 32-row HMX output tile in
-    /// parallel across worker threads right before `unpack_expert_y_tile`,
-    /// using runtime `CTR_EL0.DminLine` (`dcache_line_bytes()`).
+    /// Invalidate the active row-pairs of one HMX output tile before unpacking.
     #[cfg(feature = "npu-prefill")]
-    unsafe fn sync_expert_y_tile(src_y: *const u16, np: usize, rt: usize) {
+    unsafe fn invalidate_expert_y_tile_no_dsb(src_y: *const u16, np: usize, rt: usize) {
         const NKT: usize = N_EMBD / 32;
-        let m_base = rt * 32;
-        let p_count = np.saturating_sub(m_base).min(32).div_ceil(2);
+        let p_count = np.saturating_sub(rt * 32).min(32).div_ceil(2);
         if p_count == 0 {
             return;
         }
-        let tile_rt = src_y.add(rt * NKT * 1024);
+        let tile = src_y.add(rt * NKT * 1024);
         if p_count == 16 {
-            // Full 32-row tile is contiguous across all `NKT` sub-blocks.
-            Self::sync_moe_bank(tile_rt.cast_mut().cast(), NKT * 2048);
-            return;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            if !Self::sync_banks_enabled() {
-                return;
-            }
-            let active_bytes = p_count * 128;
-            let line = Self::dcache_line_bytes();
+            Self::invalidate_moe_bank_nodsb(tile.cast(), NKT * 2048);
+        } else {
             for kt in 0..NKT {
-                let ptr = tile_rt.add(kt * 1024).cast::<u8>();
-                if let Some((lead, total)) = dcache_sync_offsets(ptr.addr(), active_bytes, line) {
-                    let base = ptr.sub(lead);
-                    let mut off = 0usize;
-                    while off < total {
-                        std::arch::asm!("dc civac, {}", in(reg) base.add(off), options(nostack));
-                        off = match off.checked_add(line) {
-                            Some(next) => next,
-                            None => break,
-                        };
-                    }
-                }
+                Self::invalidate_moe_bank_nodsb(tile.add(kt * 1024).cast(), p_count * 128);
             }
-            std::arch::asm!("dsb sy", options(nostack));
         }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let _ = tile_rt;
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -7399,13 +7405,8 @@ impl Qwen4Experts {
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
                 let pairs = &sh.b_pairs[start + local];
-                if !Self::pack_expert_x_tile(
-                    c.src,
-                    c.src_nb2,
-                    pairs,
-                    rt,
-                    st.x.ptr.add(w.x_offs[wi]).cast(),
-                ) {
+                let dst_x = st.x.ptr.add(w.x_offs[wi]).cast::<u16>();
+                if !Self::pack_expert_x_tile(c.src, c.src_nb2, pairs, rt, dst_x) {
                     w.failed.store(true, Release);
                 } else {
                     const TILE_BYTES: usize = 32 * N_EMBD * 2;
@@ -7416,6 +7417,30 @@ impl Qwen4Experts {
                     cleaned = true;
                 }
             }
+        }
+        if ith == 0 && !w.failed.load(Acquire) {
+            let d_rel = (w.args.d_off - st.d_off) as usize;
+            std::ptr::copy_nonoverlapping(
+                w.descs.as_ptr(),
+                st.d.ptr.add(d_rel).cast(),
+                w.descs.len(),
+            );
+            if w.gather_rows && !w.tok_idx.is_empty() {
+                let idx_base = (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
+                std::ptr::copy_nonoverlapping(
+                    w.tok_idx.as_ptr(),
+                    st.d.ptr.add(d_rel + idx_base).cast(),
+                    w.tok_idx.len(),
+                );
+            }
+            let descriptors = std::mem::size_of_val(w.descs.as_slice());
+            let bytes = if w.gather_rows && !w.tok_idx.is_empty() {
+                descriptors.next_multiple_of(64) + std::mem::size_of_val(w.tok_idx.as_slice())
+            } else {
+                descriptors
+            };
+            Self::clean_moe_bank_nodsb(st.d.ptr.add(d_rel), bytes);
+            cleaned = true;
         }
         if cleaned {
             Self::dcache_dsb();
@@ -7458,29 +7483,6 @@ impl Qwen4Experts {
             let x_failed = sh.moe_x_failed.load(Acquire);
             if w.gather_rows && x_failed {
                 w.failed.store(true, Release);
-            }
-            if !w.failed.load(Acquire) {
-                let d_rel = (w.args.d_off - st.d_off) as usize;
-                std::ptr::copy_nonoverlapping(
-                    w.descs.as_ptr(),
-                    st.d.ptr.add(d_rel).cast(),
-                    w.descs.len(),
-                );
-                if w.gather_rows && !w.tok_idx.is_empty() {
-                    let idx_base = (w.descs.len() * std::mem::size_of::<oxn::MoeDesc>() + 63) & !63;
-                    std::ptr::copy_nonoverlapping(
-                        w.tok_idx.as_ptr(),
-                        st.d.ptr.add(d_rel + idx_base).cast(),
-                        w.tok_idx.len(),
-                    );
-                }
-                let descriptors = std::mem::size_of_val(w.descs.as_slice());
-                let bytes = if w.gather_rows && !w.tok_idx.is_empty() {
-                    descriptors.next_multiple_of(64) + std::mem::size_of_val(w.tok_idx.as_slice())
-                } else {
-                    descriptors
-                };
-                Self::clean_moe_bank(st.d.ptr.add(d_rel), bytes);
             }
             // The planner alternates disjoint X/Y/D and cold-weight banks.
             // Defer the even bank only when its partner will be staged before
@@ -7565,24 +7567,33 @@ impl Qwen4Experts {
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
-            loop {
-                let ti = w.next_unpack.fetch_add(1, Relaxed);
-                if ti >= total_tiles {
-                    break;
+            if ith < total_tiles {
+                for ti in (ith..total_tiles).step_by(nth) {
+                    let (wi, rt) = w.tiles[ti];
+                    let local = w.locals[wi];
+                    let pairs = &sh.b_pairs[start + local];
+                    let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                    Self::invalidate_expert_y_tile_no_dsb(y_ptr, pairs.len(), rt);
                 }
-                let (wi, rt) = w.tiles[ti];
-                let local = w.locals[wi];
-                let pairs = &sh.b_pairs[start + local];
-                let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
-                // Clean+invalidate the active row-pairs of each disjoint 32-row
-                // output tile in parallel across compute workers before unpacking.
-                Self::sync_expert_y_tile(y_ptr, pairs.len(), rt);
-                if !Self::unpack_expert_y_tile(y_ptr, pairs, rt, c.dst.cast(), c.dst_nb1, c.dst_nb2)
-                {
-                    (&*self.npu.unwrap())
-                        .moe_unpack_failures
-                        .fetch_add(1, Relaxed);
-                    w.failed.store(true, Release);
+                Self::dcache_dsb();
+                for ti in (ith..total_tiles).step_by(nth) {
+                    let (wi, rt) = w.tiles[ti];
+                    let local = w.locals[wi];
+                    let pairs = &sh.b_pairs[start + local];
+                    let y_ptr = st.y.ptr.add(w.y_offs[wi]).cast();
+                    if !Self::unpack_expert_y_tile(
+                        y_ptr,
+                        pairs,
+                        rt,
+                        c.dst.cast(),
+                        c.dst_nb1,
+                        c.dst_nb2,
+                    ) {
+                        (&*self.npu.unwrap())
+                            .moe_unpack_failures
+                            .fetch_add(1, Relaxed);
+                        w.failed.store(true, Release);
+                    }
                 }
             }
         }
@@ -9524,24 +9535,22 @@ impl Qwen4Experts {
                             if let Some(st_x) = gather_st_x {
                                 // Pack `[nt, N_EMBD]` row-major fp16 once across all threads before
                                 // wave 0 submits (`launch_moe_wave` provides the join barrier).
+                                let mut wrote_x = false;
                                 for t in t0..t1 {
                                     if skip_active && skip_mask[t] != 0 {
                                         continue;
                                     }
                                     let x = (c.src as *const u8).add(t * c.src_nb2) as *const f32;
-                                    if !Self::pack_moe_x_rowmajor_row(
-                                        x,
-                                        N_EMBD,
-                                        st_x.add(t * N_EMBD),
-                                    ) {
+                                    let dst_row = st_x.add(t * N_EMBD);
+                                    if !Self::pack_moe_x_rowmajor_row(x, N_EMBD, dst_row) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    } else {
+                                        Self::clean_moe_bank_nodsb(dst_row.cast(), N_EMBD * 2);
+                                        wrote_x = true;
                                     }
                                 }
-                                if t1 > t0 {
-                                    Self::clean_moe_bank(
-                                        st_x.add(t0 * N_EMBD).cast(),
-                                        (t1 - t0) * N_EMBD * 2,
-                                    );
+                                if wrote_x {
+                                    Self::dcache_dsb();
                                 }
                             }
                             if !(*self.sh.get()).moe_waves.is_empty() {
@@ -9549,6 +9558,8 @@ impl Qwen4Experts {
                             }
                         }
 
+                        #[cfg(feature = "npu-prefill")]
+                        let mut wrote_steal_x = false;
                         for t in t0..t1 {
                             if skip_active && skip_mask[t] != 0 {
                                 if skip_zero_here {
@@ -9571,26 +9582,19 @@ impl Qwen4Experts {
                             #[cfg(feature = "npu-prefill")]
                             if is_prep_steal {
                                 if let Some(st_x) = gather_st_x {
-                                    if !Self::pack_moe_x_rowmajor_row(
-                                        x,
-                                        N_EMBD,
-                                        st_x.add(t * N_EMBD),
-                                    ) {
+                                    let dst_row = st_x.add(t * N_EMBD);
+                                    if !Self::pack_moe_x_rowmajor_row(x, N_EMBD, dst_row) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
+                                    } else {
+                                        Self::clean_moe_bank_nodsb(dst_row.cast(), N_EMBD * 2);
+                                        wrote_steal_x = true;
                                     }
                                 }
                             }
                         }
                         #[cfg(feature = "npu-prefill")]
-                        if is_prep_steal {
-                            if let Some(st_x) = gather_st_x {
-                                if t1 > t0 {
-                                    Self::clean_moe_bank(
-                                        st_x.add(t0 * N_EMBD).cast(),
-                                        (t1 - t0) * N_EMBD * 2,
-                                    );
-                                }
-                            }
+                        if wrote_steal_x {
+                            Self::dcache_dsb();
                         }
                         self.barrier.wait(nth);
 
@@ -10340,7 +10344,6 @@ struct MoeWave {
     tiles: Vec<(usize, usize)>,
     next_copy: AtomicUsize,
     next_tile: AtomicUsize,
-    next_unpack: AtomicUsize,
     failed: std::sync::atomic::AtomicBool,
 }
 
@@ -10847,7 +10850,6 @@ fn plan_moe_waves_with_limit(
             tiles: Vec::new(),
             next_copy: AtomicUsize::new(0),
             next_tile: AtomicUsize::new(0),
-            next_unpack: AtomicUsize::new(0),
             failed: std::sync::atomic::AtomicBool::new(false),
         };
 
@@ -11126,7 +11128,6 @@ fn plan_moe_waves_with_limit(
                     tiles: b_tiles,
                     next_copy: AtomicUsize::new(0),
                     next_tile: AtomicUsize::new(0),
-                    next_unpack: AtomicUsize::new(0),
                     failed: std::sync::atomic::AtomicBool::new(false),
                 };
                 w.args.experts = da as u32;

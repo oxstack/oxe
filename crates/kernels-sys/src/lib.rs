@@ -1104,7 +1104,7 @@ pub unsafe fn try_q_gate_q4(
             );
         }
         // SAFETY: complete eight-row panels, fixed eight blocks per row.
-        let kernel = if wave14_range() {
+        let kernel = if wave14_range() && !sched::is_snapdragon() {
             oxe_q_gate_q4
         } else {
             oxe_q_gate_q4_base
@@ -1145,9 +1145,22 @@ pub unsafe fn try_k4_v6(
                 vo: *mut f32,
                 rows: i32,
             );
+            fn oxe_k4_v6_keep(
+                k: *const u8,
+                v: *const u8,
+                x: *const u8,
+                ko: *mut f32,
+                vo: *mut f32,
+                rows: i32,
+            );
         }
         // SAFETY: panel sizes checked above, storage guaranteed by caller.
-        unsafe { oxe_k4_v6(k, v, x, ko, vo, rows as i32) };
+        let kernel = if sched::is_snapdragon() {
+            oxe_k4_v6_keep
+        } else {
+            oxe_k4_v6
+        };
+        unsafe { kernel(k, v, x, ko, vo, rows as i32) };
         return true;
     }
     false
@@ -1203,8 +1216,20 @@ unsafe fn try_gemv_expert_1lane(
         unsafe extern "C" {
             fn oxe_w13_q4_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
             fn oxe_w13_q6_4(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
+            #[cfg(target_os = "linux")]
+            fn oxe_w13_q4_keep(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
+            #[cfg(target_os = "linux")]
+            fn oxe_w13_q6_keep(k: i32, out: *mut f32, w: *const u8, a: *const u8, nc: i32);
         }
         let kernel = match ty {
+            #[cfg(target_os = "linux")]
+            QType::Q4K if sched::is_snapdragon() => oxe_w13_q4_keep,
+            #[cfg(target_os = "linux")]
+            QType::Q6K
+                if sched::is_snapdragon() && !matches!((k, nc), (2560, 256) | (4096, 2048)) =>
+            {
+                oxe_w13_q6_keep
+            }
             QType::Q4K => oxe_w13_q4_4,
             // These two shapes beat v0.6.0 but trailed the Wave 12 schedule.
             QType::Q6K if !matches!((k, nc), (2560, 256) | (4096, 2048)) => oxe_w13_q6_4,
