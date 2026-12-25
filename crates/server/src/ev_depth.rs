@@ -82,6 +82,10 @@ pub(crate) struct Controller {
     planner: crate::spec_cost::Planner,
 }
 
+fn depth_enabled(setting: Option<&std::ffi::OsStr>, short_dspark: bool) -> bool {
+    setting.map_or(short_dspark, |value| value == "1")
+}
+
 impl Controller {
     pub fn for_request<E: crate::engine::Engine>(
         engine: &E,
@@ -89,17 +93,18 @@ impl Controller {
         tuned: bool,
         allow_relaxed: bool,
     ) -> Option<Box<Self>> {
+        let short_dspark = allow_relaxed && engine.relaxed_ev_depth();
         (!tuned
-            && (!params.fast_mode.is_fast() || (allow_relaxed && engine.relaxed_ev_depth()))
+            && (!params.fast_mode.is_fast() || short_dspark)
             && params.sampling.temperature <= 0.
             && params.spec_depth.is_none()
             && (2..=MAX).contains(&engine.spec_max_depth())
-            && std::env::var("OXE_EV_DEPTH").as_deref() == Ok("1")
+            && depth_enabled(std::env::var_os("OXE_EV_DEPTH").as_deref(), short_dspark)
             && engine.neural_copy_rounds().is_some())
         .then(|| {
             Box::new(Self {
                 relaxed: params.fast_mode.is_fast(),
-                short_dspark: allow_relaxed && engine.relaxed_ev_depth(),
+                short_dspark,
                 ..Self::default()
             })
         })
@@ -179,6 +184,15 @@ impl Controller {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_default_respects_explicit_depth_setting() {
+        for qualified in [false, true] {
+            assert_eq!(depth_enabled(None, qualified), qualified);
+            assert!(depth_enabled(Some("1".as_ref()), qualified));
+            assert!(!depth_enabled(Some("0".as_ref()), qualified));
+            assert!(!depth_enabled(Some("invalid".as_ref()), qualified));
+        }
+    }
     #[test]
     fn short_dspark_copy_bounds_the_next_probe() {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);

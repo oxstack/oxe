@@ -20,6 +20,10 @@ pub(crate) struct Metrics {
     verified: AtomicU64,
     hits: AtomicU64,
     bytes: AtomicU64,
+    prefill_compute_ns: AtomicU64,
+    prefill_chunks: AtomicU64,
+    prefill_tokens: AtomicU64,
+    prefill_team_width: AtomicU64,
 }
 pub(crate) struct Lease(Arc<[AtomicU8; MAX_BATCH_SEQS]>, usize);
 impl Drop for Lease {
@@ -39,6 +43,10 @@ impl Metrics {
             verified: 0.into(),
             hits: 0.into(),
             bytes: 0.into(),
+            prefill_compute_ns: 0.into(),
+            prefill_chunks: 0.into(),
+            prefill_tokens: 0.into(),
+            prefill_team_width: 0.into(),
         }
     }
     pub fn enter(&self, gp: &GenParams, spec: bool) -> Option<Lease> {
@@ -64,6 +72,16 @@ impl Metrics {
         self.requests.fetch_add(1, Relaxed);
         if memo {
             return;
+        }
+        if t.prompt_n > 0 {
+            let wall_ns = (t.prompt_ms * 1e6).round() as u64;
+            self.prefill_compute_ns
+                .fetch_add(wall_ns.saturating_sub(t.prefill.pause_ns), Relaxed);
+            self.prefill_tokens.fetch_add(t.prompt_n as u64, Relaxed);
+            self.prefill_chunks.fetch_add(t.prefill.chunks, Relaxed);
+            // Cumulative worker-chunks. Divide by chunks for mean team width.
+            self.prefill_team_width
+                .fetch_add(t.prefill.team_width_sum, Relaxed);
         }
         self.accepted.fetch_add(t.draft_n_accepted, Relaxed);
         self.drafted.fetch_add(t.draft_n, Relaxed);
@@ -132,6 +150,16 @@ impl Metrics {
             ("kv_cache_hits", self.hits.load(Relaxed)),
             ("kv_cache_reused_bytes", self.bytes.load(Relaxed)),
             ("thermal_pauses", sched::thermal::thermal_pauses()),
+            ("thermal_pause_count", sched::thermal::thermal_pauses()),
+            ("thermal_pause_ns", sched::thermal::thermal_pause_ns()),
+            (
+                "thermal_team_step_count",
+                sched::thermal::thermal_team_step_count(),
+            ),
+            ("prefill_compute_ns", self.prefill_compute_ns.load(Relaxed)),
+            ("prefill_tokens", self.prefill_tokens.load(Relaxed)),
+            ("prefill_chunks", self.prefill_chunks.load(Relaxed)),
+            ("prefill_team_width", self.prefill_team_width.load(Relaxed)),
         ] {
             writeln!(
                 out,
@@ -177,4 +205,38 @@ fn prometheus_and_slot_lifetimes() {
     }
     drop(lease);
     assert!(m.render().contains("oxe_active_slots 0\n"));
+}
+
+#[test]
+fn prefill_rates_exclude_only_request_local_thermal_wait() {
+    let m = Metrics::new(0);
+    let mut t = Timings {
+        prompt_n: 120,
+        prompt_ms: 1500.0,
+        prefill: crate::generate::PrefillStats {
+            pause_ns: 500_000_000,
+            chunks: 2,
+            team_width_sum: 14,
+            peak_width: 8,
+        },
+        ..Default::default()
+    };
+    let timings = crate::api::timings_json(&t);
+    assert_eq!(timings["wall_prefill_tps"], 80.0);
+    assert_eq!(timings["compute_prefill_tps"], 120.0);
+    assert_eq!(timings["prefill_team_width"], 8);
+    m.record(&t, false);
+    m.record(&t, true);
+    t.prompt_n = 0;
+    m.record(&t, false);
+    for line in [
+        "oxe_prefill_tokens_total 120",
+        "oxe_prefill_chunks_total 2",
+        "oxe_prefill_compute_ns_total 1000000000",
+        "oxe_prefill_team_width_total 14",
+    ] {
+        assert!(m.render().lines().any(|l| l == line));
+    }
+    t.prefill.pause_ns = 1_500_000_000;
+    assert_eq!(crate::api::timings_json(&t)["compute_prefill_tps"], 0.0);
 }

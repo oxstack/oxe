@@ -1059,6 +1059,11 @@ impl ActiveSlot {
                 cache_n: self.cache_n,
                 prompt_n: self.prompt_n,
                 prompt_ms: self.prompt_ms,
+                prefill: self
+                    .telemetry
+                    .as_ref()
+                    .map(|t| t.prefill)
+                    .unwrap_or_default(),
                 predicted_n: self.n_decoded,
                 predicted_ms,
                 draft_n: self.draft_n,
@@ -1607,6 +1612,7 @@ fn admit_primary_slot<E: Engine>(
         let mut pacer = sched::thermal::PrefillPacer::default();
         for (idx, &(end, last)) in plan_steps.iter().enumerate() {
             pacer.before_chunk(|| req.gp.cancelled());
+            telemetry.prefill.pause_ns += pacer.take_pause_ns();
             if req.gp.cancelled() {
                 w.engine.clear_prefill_lookahead();
                 return Err(GenError::Cancelled);
@@ -1634,6 +1640,9 @@ fn admit_primary_slot<E: Engine>(
                 None
             };
             w.cache.appended(seg);
+            telemetry
+                .prefill
+                .chunk(w.engine.prefill_team_width(seg.len(), 0));
             telemetry.note_prefill(end);
             if w.engine.hot_enabled()
                 && !scoped
@@ -1726,6 +1735,7 @@ fn admit_primary_slot<E: Engine>(
                 cache_n,
                 prompt_n,
                 prompt_ms,
+                prefill: telemetry.prefill,
                 predicted_n: 0,
                 predicted_ms: 0.0,
                 resume_src,

@@ -423,6 +423,25 @@ pub fn is_apple_silicon() -> bool {
     })
 }
 
+fn m2_compatible(dt: &[u8]) -> bool {
+    dt.split(|&b| b == 0).any(|id| id == b"apple,t8112")
+}
+
+/// Match the base Apple M2 on Linux by its exact device-tree compatible ID.
+pub fn is_linux_m2() -> bool {
+    static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && *M2.get_or_init(|| {
+            std::fs::read("/proc/device-tree/compatible").is_ok_and(|v| m2_compatible(&v))
+        })
+}
+
+#[test]
+fn m2_requires_exact_device() {
+    assert!(m2_compatible(b"board\0apple,t8112\0apple,arm-platform"));
+    assert!(!m2_compatible(b"apple,t81120\0apple,t8103"));
+}
+
 /// Compute masks of live server engines, including teams still starting up.
 #[cfg(target_os = "linux")]
 static COMPUTE: std::sync::Mutex<Vec<Arc<[usize]>>> = std::sync::Mutex::new(Vec::new());

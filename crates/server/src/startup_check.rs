@@ -1603,6 +1603,25 @@ fn astra_proposal_flags() {
 }
 
 #[test]
+fn m2_qualification_settings() {
+    let env = [
+        ("OXE_THERMAL_PACE".into(), "auto".into()),
+        ("OXE_THERMAL_PI_TARGET_C".into(), "78".into()),
+        ("OXE_BATCH_MAX_SEQS".into(), "1".into()),
+        ("OXE_FORBID_FALLBACK".into(), "1".into()),
+        ("OXE_PF_GROUP".into(), "1".into()),
+        ("OXE_M2_REPLAY_K14".into(), "1".into()),
+        ("OXE_EV_DEPTH".into(), "1".into()),
+    ];
+    let report = check_env(&env);
+    assert!(report.errors.is_empty() && report.warnings.is_empty());
+    for (target, ok) in [("54", false), ("55", true), ("79", false)] {
+        let check = check_env(&[("OXE_THERMAL_PI_TARGET_C".into(), target.into())]);
+        assert_eq!(check.errors.is_empty(), ok);
+    }
+}
+
+#[test]
 fn adaptive_and_rewind_settings() {
     let valid = |key: &str, value: &str| check_env(&[(key.into(), value.into())]).errors.is_empty();
     for key in [

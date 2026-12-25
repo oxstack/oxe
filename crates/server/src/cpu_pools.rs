@@ -156,6 +156,24 @@ fn mini_uses_all_quiet_cores_only_on_the_split_profile() {
     assert_eq!(model_pools(Some(Arch::Nanbeige), narrow.clone()), narrow);
 }
 
+// Keep the performance team as a prefix so the PI controller can park
+// efficiency cores in pairs. Never add a CPU outside the allowed set.
+fn order_m2_prefill(decode: &[usize], prefill: &mut [usize]) {
+    if decode == [4, 5, 6, 7] && prefill == [0, 1, 2, 3, 4, 5, 6, 7] {
+        prefill.rotate_left(4);
+    }
+}
+
+#[test]
+fn m2_order_requires_full_allowed_teams() {
+    let mut team = [0, 1, 2, 3, 4, 5, 6, 7];
+    order_m2_prefill(&[4, 5, 6], &mut team);
+    order_m2_prefill(&[4, 5, 6, 7], &mut team[1..]);
+    assert_eq!(team, [0, 1, 2, 3, 4, 5, 6, 7]);
+    order_m2_prefill(&[4, 5, 6, 7], &mut team);
+    assert_eq!(team, [4, 5, 6, 7, 0, 1, 2, 3]);
+}
+
 fn elite_compatible(dt: &[u8]) -> bool {
     dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100")
 }
@@ -231,6 +249,13 @@ pub fn default_oxe_cpu_pools_for(
     #[cfg(target_os = "linux")]
     if apple && model::engine::pf_tiles() & model::engine::PF_DYN_SPLIT == 0 {
         return (decode, None);
+    }
+    if apple && sched::is_linux_m2() {
+        let mut prefill = prefill;
+        if let Some(wide) = &mut prefill {
+            order_m2_prefill(&decode, wide);
+        }
+        return (decode, prefill);
     }
     if all.len() == 8 && interrupts.is_some() {
         return model_pools(arch, (decode, prefill));

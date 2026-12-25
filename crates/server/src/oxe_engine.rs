@@ -27,6 +27,7 @@ use model::engine::{
 };
 use model::mtp::{MtpDriver, MtpWeights};
 use model::weights::LoadOptions;
+use sched::is_linux_m2;
 use sched::{DetachedPool, Team};
 use std::path::Path;
 use std::time::Duration;
@@ -476,7 +477,7 @@ impl OxeEngine {
             _ => None,
         };
         // Reuse the existing decode team at the lowest power level.
-        // Only opt in for the explicit M2 performance-first topology.
+        // Only the M2 performance-first topology supports both intermediate steps.
         let middle_pool = if cpus == [4, 5, 6, 7]
             && prefill_cpus == Some(&[4, 5, 6, 7, 0, 1, 2, 3][..])
             && sched::thermal::pi_enabled()
@@ -832,6 +833,28 @@ impl OxeEngine {
                 }
             }
         };
+        // Reclaimable file cache only. Sample after the draft has loaded,
+        // reserving the full context and normal weight headroom. A missing
+        // budget or constrained host keeps demand paging.
+        if is_linux_m2()
+            && matches!(plan.desc.arch.as_str(), "nanbeige" | "minicpm5_moe")
+            && ws.info.backing == "file"
+            && n_ctx <= 16_384
+        {
+            let context = eng
+                .ctx_mem()
+                .total(cpus.len(), prefill_cpus.unwrap_or(cpus).len());
+            let budget = crate::cow_pool::headroom()
+                .unwrap_or_default()
+                .saturating_sub(context)
+                .saturating_sub(model::weights::AUTO_THP_HEADROOM_BYTES as usize);
+            if let Some(report) = ws.warm_file_cache(budget)? {
+                eprintln!(
+                    "oxe-server: warmed {} bytes of mapped weights",
+                    report.bytes
+                );
+            }
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let eng = {
             let mut core = eng;
@@ -1614,6 +1637,20 @@ fn verify_pool(prefill: &Option<DetachedPool>) -> Option<&DetachedPool> {
         .filter(|_| !sched::is_apple_silicon() && !sched::is_snapdragon())
 }
 
+fn prompt_team<'a>(
+    wide: &'a Option<DetachedPool>,
+    middle: &'a Option<DetachedPool>,
+    decode: &'a DetachedPool,
+    tokens: usize,
+    step: u8,
+) -> &'a DetachedPool {
+    match step {
+        1 => team_for(middle, decode, tokens),
+        2 => decode,
+        _ => team_for(wide, decode, tokens),
+    }
+}
+
 /// The team for a prompt segment of `n_tokens` (fields, not `&self`: the caller also borrows `mtp`).
 fn team_for<'a>(
     prefill_pool: &'a Option<DetachedPool>,
@@ -1768,15 +1805,6 @@ fn try_workspace_sam_bypass(
     let mut tail_buf = [0u32; crate::workspace_sam::SAM_QUERY_WINDOW];
     let tail_len = build_workspace_sam_tail(live_sam.tokens(), anchor, &mut tail_buf);
     scope.try_draft_min_avail(&tail_buf[..tail_len], 6, 4, max_draft, out)
-}
-
-fn is_linux_m2() -> bool {
-    static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    cfg!(target_os = "linux")
-        && *M2.get_or_init(|| {
-            std::fs::read("/proc/device-tree/compatible")
-                .is_ok_and(|v| v.split(|&b| b == 0).any(|s| s == b"apple,t8112"))
-        })
 }
 
 fn prefer_workspace_replay(
@@ -2078,11 +2106,15 @@ impl OxeEngine {
             let live_min_match = model::dflash::SAM_MIN_MATCH;
             // Grow after complete hits. A position gap resets the window.
             let locked = self.copy_end.take() == Some(p);
-            let ramp = greedy
-                && self.copy_rows > 0
-                && d.short_dense_verify
-                && !adaptive
-                && triple.is_none();
+            // A short strict edit can use the same exact, bounded SAM probe.
+            // Keep it inside the normal verifier and leave replay unchanged.
+            let copy_rows = if self.copy_rows == 0 && self.short_draft_start.is_some() && p < 256 {
+                16
+            } else {
+                self.copy_rows
+            };
+            let ramp =
+                greedy && copy_rows > 0 && d.short_dense_verify && !adaptive && triple.is_none();
             if !locked {
                 self.copy_horizon = Default::default();
                 if let Some(r) = &mut self.turbo_copy {
@@ -2101,10 +2133,7 @@ impl OxeEngine {
                     width
                 },
             );
-            let rows = self
-                .copy_rows
-                .min(self.eng.n_ctx.saturating_sub(p))
-                .min(width);
+            let rows = copy_rows.min(self.eng.n_ctx.saturating_sub(p)).min(width);
             let sam_k_max = if ramp {
                 sam_k_max.min(rows.saturating_sub(1))
             } else {
@@ -3824,8 +3853,9 @@ impl Engine for OxeEngine {
     fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
         self.set_strict_greedy(greedy && !mode.is_fast());
         self.short_draft_start = None;
+        // Limit unproductive short neural proposals in strict mode too.
+        // The target verifier, acceptance and replay checks stay unchanged.
         if greedy
-            && mode.is_fast()
             && self.eng.pos() < 256
             && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify)
             && is_linux_m2()
@@ -3850,7 +3880,7 @@ impl Engine for OxeEngine {
             && self.fixed_dspark_target()
             && self.eng.pos() < 256
             && is_linux_m2()
-            && std::env::var("OXE_M2_REPLAY_K14").as_deref() == Ok("1");
+            && std::env::var_os("OXE_M2_REPLAY_K14").is_none_or(|v| v == "1");
     }
     fn set_copy_budget(&mut self, rows: usize) {
         self.copy_budget = rows.clamp(1, 64);
@@ -4066,6 +4096,16 @@ impl Engine for OxeEngine {
         self.observe_sam_scope(tokens);
         Ok(self.eng.logits())
     }
+    fn prefill_team_width(&self, tokens: usize, step: u8) -> usize {
+        prompt_team(
+            &self.prefill_pool,
+            &self.middle_pool,
+            &self.pool,
+            tokens,
+            step,
+        )
+        .nthreads()
+    }
     fn thermal_teams(&self) -> bool {
         self.middle_pool.is_some()
     }
@@ -4093,11 +4133,13 @@ impl Engine for OxeEngine {
         }
         self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
-        let team = match self.thermal_step {
-            1 => team_for(&self.middle_pool, &self.pool, tokens.len()),
-            2 => &self.pool,
-            _ => team_for(&self.prefill_pool, &self.pool, tokens.len()),
-        };
+        let team = prompt_team(
+            &self.prefill_pool,
+            &self.middle_pool,
+            &self.pool,
+            tokens.len(),
+            self.thermal_step,
+        );
         if let Some(d) = &mut self.dspark {
             if tokens.len() == 1 {
                 let mut out = Vec::new();
@@ -4173,11 +4215,13 @@ impl Engine for OxeEngine {
         }
         self.ensure_kv(self.eng.pos() + tokens.len())?;
         self.ws_last_step = None;
-        let team = match self.thermal_step {
-            1 => team_for(&self.middle_pool, &self.pool, tokens.len()),
-            2 => &self.pool,
-            _ => team_for(&self.prefill_pool, &self.pool, tokens.len()),
-        };
+        let team = prompt_team(
+            &self.prefill_pool,
+            &self.middle_pool,
+            &self.pool,
+            tokens.len(),
+            self.thermal_step,
+        );
         if let Some(d) = &mut self.dspark {
             dspark_prefill_batched(&mut self.eng, d, team, tokens, self.ubatch, true, None);
         } else if let Some(d) = &mut self.dflash2 {
@@ -4985,9 +5029,11 @@ impl Engine for OxeEngine {
                 .map(|(ml, v)| (*ml, v.as_slice()))
                 .collect();
             d.episodic.clear_rejected_edges();
-            let turbo_misses = self
+            // Both relaxed aliases stop at the first control row. Only an
+            // unbroken linear path can use the last vacant verification lane.
+            let short_misses = self
                 .short_draft_start
-                .filter(|_| self.turbo_copy.is_some() && self.eng.pos() < 256)
+                .filter(|_| self.copy_rows > 0 && self.eng.pos() < 256)
                 .map(|(offered, accepted, _)| {
                     d.stats
                         .drafted
@@ -5001,7 +5047,7 @@ impl Engine for OxeEngine {
                 token,
                 &hint_refs,
                 &mut out,
-                turbo_misses,
+                short_misses,
             );
             if d.horizon {
                 if let Some(scope) = &self.sam_scope {
