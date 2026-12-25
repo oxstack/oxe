@@ -1961,7 +1961,7 @@ impl OxeEngine {
                 *deferred = Some((copy_src, match_len));
                 return false;
             }
-            d.guard.reset_plain_backoff();
+            d.guard.reset_plain_backoff_for_match(match_len);
             let limit = d.copy_survivals.dspark_copy_limit(
                 copy_src,
                 match_len,
