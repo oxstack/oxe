@@ -35,6 +35,37 @@ pub fn check_response(response: &mut ureq::http::Response<ureq::Body>) -> Result
     })
 }
 
+/// Never forward local engine credentials to a remote endpoint.
+pub fn local_auth(url: &str) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+    use std::io::Read;
+    let uri = url.parse::<ureq::http::Uri>()?;
+    if !uri.host().is_some_and(|host| {
+        host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }) {
+        return Ok(None);
+    }
+    let Some(path) = std::env::var_os("OXE_API_KEY_FILE").filter(|p| !p.is_empty()) else {
+        return Ok(None);
+    };
+    let mut keys = String::new();
+    std::fs::File::open(path)?
+        .take(65537)
+        .read_to_string(&mut keys)?;
+    if keys.len() > 65536 {
+        return Err("Oversized key file".into());
+    }
+    let key = keys
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with('#'))
+        .ok_or("Empty key file")?;
+    Ok(Some(format!("Bearer {key}")))
+}
+
 /// Ask the loopback supervisor to release its resident model.
 pub fn unload(addr: std::net::SocketAddr) -> Result<serde_json::Value, String> {
     if !addr.ip().is_loopback() || addr.port() == 0 {
@@ -48,8 +79,12 @@ pub fn unload(addr: std::net::SocketAddr) -> Result<serde_json::Value, String> {
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .build()
         .new_agent();
-    let mut response = agent
-        .post(format!("http://{addr}/_control/v1/unload"))
+    let url = format!("http://{addr}/_control/v1/unload");
+    let mut request = agent.post(&url);
+    if let Some(auth) = local_auth(&url).map_err(|e| e.to_string())? {
+        request = request.header("Authorization", auth);
+    }
+    let mut response = request
         .send_empty()
         .map_err(|e| format!("Cannot reach local oxe serve at {addr}: {e}"))?;
     let status = response.status();

@@ -38,11 +38,42 @@ pub fn status(value: &Json) -> Json {
 }
 
 pub enum Update {
-    Catalog,
-    Snapshot(Json, Json),
+    Catalog(u64),
+    Snapshot(Json, Json, u64),
     Status(Json),
     Jobs(Json),
     Disconnected(String),
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogEvent {
+    #[serde(default)]
+    catalog_revision: u64,
+    #[serde(default)]
+    status: Json,
+    #[serde(default)]
+    jobs: Json,
+}
+
+impl Update {
+    pub fn refresh_revision(&self, last: u64, restored: bool) -> Option<u64> {
+        match self {
+            Self::Catalog(rev) => Some(*rev),
+            Self::Snapshot(_, _, rev) if restored || *rev != last => Some(*rev),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn replacement_snapshot_recovers_lost_catalog_without_reconnecting() {
+    let old: CatalogEvent = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.catalog_revision, 0);
+    let snapshot = Update::Snapshot(Json::Null, Json::Null, 3);
+    assert_eq!(snapshot.refresh_revision(1, false), Some(3));
+    assert_eq!(snapshot.refresh_revision(3, false), None);
+    assert_eq!(snapshot.refresh_revision(3, true), Some(3));
+    assert_eq!(Update::Catalog(0).refresh_revision(0, false), Some(0));
 }
 
 pub struct Subscription {
@@ -145,12 +176,18 @@ async fn listen(addr: SocketAddr, tx: &Sender<Update>) -> Result<()> {
             } else if let Some(data) = field.strip_prefix("data:") {
                 let value: Json = serde_json::from_str(data)?;
                 let update = match event.as_str() {
-                    "snapshot" => Some(Update::Snapshot(
-                        status(&value["status"]),
-                        value["jobs"].clone(),
-                    )),
+                    "snapshot" => {
+                        let data: CatalogEvent = serde_json::from_value(value)?;
+                        Some(Update::Snapshot(
+                            status(&data.status),
+                            data.jobs,
+                            data.catalog_revision,
+                        ))
+                    }
                     "status" => Some(Update::Status(status(&value))),
-                    "catalog" => Some(Update::Catalog),
+                    "catalog" => Some(Update::Catalog(
+                        serde_json::from_value::<CatalogEvent>(value)?.catalog_revision,
+                    )),
                     "jobs" => Some(Update::Jobs(value)),
                     _ => None,
                 };
@@ -189,7 +226,10 @@ fn dropping_subscription_closes_idle_stream() {
         )
         .unwrap();
     assert!(matches!(sub.updates.recv_blocking(), Ok(Update::Jobs(_))));
-    assert!(matches!(sub.updates.recv_blocking(), Ok(Update::Catalog)));
+    assert!(matches!(
+        sub.updates.recv_blocking(),
+        Ok(Update::Catalog(0))
+    ));
     // A normal EOF should reconnect and deliver a fresh snapshot.
     drop(stream);
     assert!(matches!(
@@ -215,10 +255,10 @@ fn dropping_subscription_closes_idle_stream() {
         stream.read_exact(&mut byte).unwrap();
         request.push(byte[0]);
     }
-    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: snapshot\ndata: {}\n\n").unwrap();
+    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\nevent: snapshot\ndata: {\"catalog_revision\":7}\n\n").unwrap();
     assert!(matches!(
         sub.updates.recv_blocking(),
-        Ok(Update::Snapshot(..))
+        Ok(Update::Snapshot(_, _, 7))
     ));
     drop(sub);
     assert_eq!(stream.read(&mut [0]).unwrap(), 0);

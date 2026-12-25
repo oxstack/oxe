@@ -4,7 +4,10 @@ use serde::Serialize;
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
@@ -65,6 +68,7 @@ impl Registry {
 #[derive(Default)]
 pub struct Jobs {
     registry: Mutex<Registry>,
+    catalog_revision: AtomicU64,
     events: OnceLock<broadcast::Sender<Event>>,
 }
 
@@ -79,7 +83,14 @@ impl Jobs {
             .get()
             .map_or(0, broadcast::Sender::receiver_count)
     }
+    pub fn catalog_revision(&self) -> u64 {
+        self.catalog_revision.load(Ordering::Acquire)
+    }
     pub fn notify(&self, event: Event) {
+        // Advance even without subscribers so a replacement snapshot covers lost events.
+        if event == Event::Catalog {
+            self.catalog_revision.fetch_add(1, Ordering::Release);
+        }
         if let Some(tx) = self.events.get().filter(|tx| tx.receiver_count() != 0) {
             let _ = tx.send(event);
         }
