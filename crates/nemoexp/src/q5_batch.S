@@ -15,10 +15,12 @@
     sdot v30.4s, v17.16b, v25.4b[1]
     sdot v30.4s, v18.16b, v25.4b[2]
     sdot v30.4s, v19.16b, v25.4b[3]
-    sdot v30.4s, v20.16b, v26.4b[0]
-    sdot v30.4s, v21.16b, v26.4b[1]
-    sdot v30.4s, v22.16b, v26.4b[2]
-    sdot v30.4s, v23.16b, v26.4b[3]
+    movi v28.4s, #0
+    sdot v28.4s, v20.16b, v26.4b[0]
+    sdot v28.4s, v21.16b, v26.4b[1]
+    sdot v28.4s, v22.16b, v26.4b[2]
+    sdot v28.4s, v23.16b, v26.4b[3]
+    add v30.4s, v30.4s, v28.4s
     scvtf v30.4s, v30.4s
     // Two rounding points per block. FMLA would change logits.
     fmul v30.4s, v30.4s, v27.4s
@@ -60,8 +62,10 @@
     ldr d24, [x0], #8
     ldr q25, [x0], #16
     fcvtl v24.4s, v24.4h
-    ldp q16, q17, [x0], #32
-    ldp q18, q19, [x0], #32
+    prfm pldl1strm, [x0, #1024]
+    ldp q16, q17, [x0]
+    ldp q18, q19, [x0, #32]
+    add x0, x0, #64
     // SRI inserts the high nibble into its sign mask before BIF overwrites the source.
     cmtst v26.16b, v25.16b, v8.16b
     cmtst v20.16b, v25.16b, v12.16b

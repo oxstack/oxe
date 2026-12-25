@@ -80,6 +80,92 @@ SY:
     .endr
 6:
     ret
+
+#include "../../kernels-sys/csrc/oxe_asm_macros.h"
+// One block, including zero-padded tails. Match the reference's four
+// butterfly stages exactly, starting with even/odd lanes.
+.p2align 4
+OXE_FUNC_BEGIN(oxq2h_rotate16)
+OXE_SYM(oxq2h_rotate16):
+    adr x2, 1f
+    ldp q0, q1, [x0]
+    ldp q2, q3, [x0, #32]
+    ldp q4, q5, [x2]
+    ldp q6, q7, [x2, #32]
+    fmul v0.4s, v0.4s, v4.4s
+    fmul v1.4s, v1.4s, v5.4s
+    fmul v2.4s, v2.4s, v6.4s
+    fmul v3.4s, v3.4s, v7.4s
+    uzp1 v4.4s, v0.4s, v1.4s
+    uzp2 v5.4s, v0.4s, v1.4s
+    uzp1 v6.4s, v2.4s, v3.4s
+    uzp2 v7.4s, v2.4s, v3.4s
+    fadd v0.4s, v4.4s, v5.4s
+    fsub v1.4s, v4.4s, v5.4s
+    fadd v2.4s, v6.4s, v7.4s
+    fsub v3.4s, v6.4s, v7.4s
+    trn1 v4.4s, v0.4s, v1.4s
+    trn2 v5.4s, v0.4s, v1.4s
+    trn1 v6.4s, v2.4s, v3.4s
+    trn2 v7.4s, v2.4s, v3.4s
+    fadd v0.4s, v4.4s, v5.4s
+    fsub v1.4s, v4.4s, v5.4s
+    fadd v2.4s, v6.4s, v7.4s
+    fsub v3.4s, v6.4s, v7.4s
+    zip1 v4.2d, v0.2d, v1.2d
+    zip2 v5.2d, v0.2d, v1.2d
+    zip1 v6.2d, v2.2d, v3.2d
+    zip2 v7.2d, v2.2d, v3.2d
+    fadd v0.4s, v4.4s, v5.4s
+    fsub v1.4s, v4.4s, v5.4s
+    fadd v2.4s, v6.4s, v7.4s
+    fsub v3.4s, v6.4s, v7.4s
+    fadd v4.4s, v0.4s, v2.4s
+    fadd v5.4s, v1.4s, v3.4s
+    fsub v6.4s, v0.4s, v2.4s
+    fsub v7.4s, v1.4s, v3.4s
+    stp q4, q5, [x1]
+    stp q6, q7, [x1, #32]
+    ret
+.p2align 4
+1:
+    // Sign mask 0x96b5.
+    .float -0.25, 0.25,-0.25, 0.25
+    .float -0.25,-0.25, 0.25,-0.25
+    .float  0.25,-0.25,-0.25, 0.25
+    .float -0.25, 0.25, 0.25,-0.25
+OXE_FUNC_END(oxq2h_rotate16)
+
+// s0 is the rounded block or panel scale. FCVTAS matches Rust round(),
+// including halfway away from zero. Saturate like the i8 cast.
+.p2align 4
+OXE_FUNC_BEGIN(oxq2h_quant16)
+OXE_SYM(oxq2h_quant16):
+    fcmp s0, #0.0
+    b.eq 1f
+    dup v0.4s, v0.s[0]
+    ldp q1, q2, [x0]
+    ldp q3, q4, [x0, #32]
+    fdiv v1.4s, v1.4s, v0.4s
+    fdiv v2.4s, v2.4s, v0.4s
+    fdiv v3.4s, v3.4s, v0.4s
+    fdiv v4.4s, v4.4s, v0.4s
+    fcvtas v1.4s, v1.4s
+    fcvtas v2.4s, v2.4s
+    fcvtas v3.4s, v3.4s
+    fcvtas v4.4s, v4.4s
+    sqxtn v5.4h, v1.4s
+    sqxtn v6.4h, v3.4s
+    sqxtn2 v5.8h, v2.4s
+    sqxtn2 v6.8h, v4.4s
+    sqxtn v7.8b, v5.8h
+    sqxtn2 v7.16b, v6.8h
+    str q7, [x1]
+    ret
+1:
+    stp xzr, xzr, [x1]
+    ret
+OXE_FUNC_END(oxq2h_quant16)
 #ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits
 #endif

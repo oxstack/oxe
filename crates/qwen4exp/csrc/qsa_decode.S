@@ -31,10 +31,10 @@
     fmov w6, s0
 1:
 .if \half
-    prfm pldl1keep, [x0, #1024]
-    prfm pldl1keep, [x0, #1280]
-    prfm pldl1keep, [x0, #1536]
-    prfm pldl1keep, [x0, #1792]
+    prfm pldl1strm, [x0, #1024]
+    prfm pldl1strm, [x0, #1280]
+    prfm pldl1strm, [x0, #1536]
+    prfm pldl1strm, [x0, #1792]
 .endif
     mov x4, x1
     mov x5, x0

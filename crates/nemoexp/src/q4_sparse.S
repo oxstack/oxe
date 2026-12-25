@@ -262,9 +262,6 @@ OXE_FUNC_END(nemo_q4_sparse_cols_m1)
     ldr q5, [x12], #16
     ldrh w16, [x6, x8]
     ldr q3, [x6, x5]
-.if \is_hi == 0
-    prfm pldl1keep, [x6, x5]
-.endif
     lsl w16, w16, #16
     fmov s12, w16
     fmul v12.4s, v5.4s, v12.s[0]

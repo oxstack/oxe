@@ -50,6 +50,8 @@ OXE_SYM(\name):
     stp d12,d13,[sp,#32]
     stp d14,d15,[sp,#48]
     movi v14.16b,#15
+    prfm pldl1strm,[x0,#1024]
+    prfm pldl1strm,[x0,#1152]
     mov w11,#2
 1:  narrow_acc ldp
     mov x6,x1

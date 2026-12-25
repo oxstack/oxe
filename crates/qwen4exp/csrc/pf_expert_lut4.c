@@ -673,7 +673,7 @@ typedef void lut4_kernel(const block_lut4_r4 *, const void *, const block_q8_K *
                          float * const *, int64_t, int64_t, int, int8x16_t);
 extern void pf_lut4_pack(void *, const block_q8_K * const *, int64_t, int);
 extern void pf_lut4_decode(const block_lut4_r4 *, const block_q8_K *, float *, int64_t, int64_t, int8x16_t);
-extern lut4_kernel pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4, pf_lut4_5, pf_lut4_6, pf_lut4_7, pf_lut4_8;
+extern lut4_kernel pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4;
 
 // Keep the existing staging bounds and share the packed activation across gate and up.
 // A duplicate last input supplies the unused SMMLA column. Only nl destinations exist.
@@ -681,17 +681,22 @@ static __attribute__((noinline)) void lut4_asm_run(int8x16_t lut, int64_t nb, in
         const block_lut4_r4 * bx, const block_lut4_r4 * up, const block_q8_K ** y,
         float * const * s, float * const * s_up, int nl) {
     static lut4_kernel * const kernels[] = {
-        pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4, pf_lut4_5, pf_lut4_6, pf_lut4_7, pf_lut4_8
+        pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4
     };
     const int pairs = (nl + 1) / 2;
-    lut4_kernel * kernel = kernels[pairs - 1];
     if (nl & 1) y[nl] = y[nl - 1];
     // Bounded by the dispatch guard (8 pairs x 16 blocks x 512 B).
     // Pack only the active blocks so short K does not stride by 8 KiB.
     _Alignas(64) int8_t xp[pairs][nb][512];
     pf_lut4_pack(xp, y, nb, pairs);
-    kernel(bx, xp, y, s, nb, ng, nl, lut);
-    if (up) kernel(up, xp, y, s_up, nb, ng, nl, lut);
+    // Four pairs leave eight registers for the FP folds. Revisit weights
+    // for the remaining lanes while sharing the original packed inputs.
+    for (int i = 0; i < pairs; i += 4) {
+        const int n = nl - 2 * i > 8 ? 8 : nl - 2 * i;
+        lut4_kernel * kernel = kernels[(n - 1) / 2];
+        kernel(bx, xp + i, y + 2 * i, s + 2 * i, nb, ng, n, lut);
+        if (up) kernel(up, xp + i, y + 2 * i, s_up + 2 * i, nb, ng, n, lut);
+    }
 }
 #endif
 #endif

@@ -766,17 +766,27 @@ OXE_FUNC_END(nemo_mx_down_group_2l_fp16)
     ldr x27, [x6, x26, lsl #3]
     ldr s7, [x27, x23, lsl #2]
     ldr x27, [x7, x26, lsl #3]
-    ldp q2, q3, [x27, #(\t * 128)]
+    // The first lane owns a disjoint strip. Keep its first eight
+    // outputs live for all selected neurons in this block.
     ldp q4, q5, [x27, #(\t * 128 + 32)]
     fmul v24.4s, v16.4s, v7.s[0]
-    fadd v2.4s, v2.4s, v24.4s
     fmul v25.4s, v17.4s, v7.s[0]
+.if \t == 0
+    cbnz w26, 71f
+    fadd v0.4s, v0.4s, v24.4s
+    fadd v1.4s, v1.4s, v25.4s
+    b 72f
+71:
+.endif
+    ldp q2, q3, [x27, #(\t * 128)]
+    fadd v2.4s, v2.4s, v24.4s
     fadd v3.4s, v3.4s, v25.4s
+    stp q2, q3, [x27, #(\t * 128)]
+72:
     fmul v26.4s, v18.4s, v7.s[0]
     fadd v4.4s, v4.4s, v26.4s
     fmul v27.4s, v19.4s, v7.s[0]
     fadd v5.4s, v5.4s, v27.4s
-    stp q2, q3, [x27, #(\t * 128)]
     stp q4, q5, [x27, #(\t * 128 + 32)]
     ldp q2, q3, [x27, #(\t * 128 + 64)]
     ldp q4, q5, [x27, #(\t * 128 + 96)]
@@ -795,13 +805,13 @@ OXE_FUNC_END(nemo_mx_down_group_2l_fp16)
 
 // Build FP16 scale vectors for one tile into v8..v11 from [x0 + t*32].
 .macro dg_h_load_tile_scales t
-    ldp q0, q1, [x0, #(\t * 32)]
-    sub v0.16b, v0.16b, v29.16b
-    sub v1.16b, v1.16b, v29.16b
-    shll v8.8h, v0.8b, #8
-    shll2 v9.8h, v0.16b, #8
-    shll v10.8h, v1.8b, #8
-    shll2 v11.8h, v1.16b, #8
+    ldp q24, q25, [x0, #(\t * 32)]
+    sub v24.16b, v24.16b, v29.16b
+    sub v25.16b, v25.16b, v29.16b
+    shll v8.8h, v24.8b, #8
+    shll2 v9.8h, v24.16b, #8
+    shll v10.8h, v25.8b, #8
+    shll2 v11.8h, v25.16b, #8
     shl v8.8h, v8.8h, #2
     shl v9.8h, v9.8h, #2
     shl v10.8h, v10.8h, #2
@@ -1005,6 +1015,8 @@ OXE_SYM(\name):
     shl v14.8h, v14.8h, #2
     shl v15.8h, v15.8h, #2
 .endif
+    ldr x8, [x7]
+    ldp q0, q1, [x8]
 .p2align 4
 3:
     rbit w23, w22
@@ -1033,6 +1045,7 @@ OXE_SYM(\name):
 .endif
 5:
     cbnz w22, 3b
+    stp q0, q1, [x8]
 6:
     add x21, x21, #32
     add x0, x0, x5

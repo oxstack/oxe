@@ -375,7 +375,7 @@ finish13 \name,\fixed
     mla v25.4s,v6.4s,v7.4s
 .if rows == 0
     prfm pldl1strm,[x6,#1680]
-    prfm pldl1strm,[x6,#1936]
+    prfm pldl1strm,[x6,#1744]
     add x6,x6,#128
     add x7,x7,#128
 .endif
