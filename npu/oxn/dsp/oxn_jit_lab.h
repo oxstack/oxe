@@ -60,12 +60,15 @@ static __attribute__((noinline)) int op_jit_lab(const struct oxn_cmd *cmd, struc
         }
         asm volatile("syncht" ::: "memory");
         r->v[2+pass] = HAP_perf_get_qtimer_count() - start;
-        uint8_t *out = (uint8_t *)(uintptr_t)g.slot[slot].va + pass*2*m*n;
-        memcpy(out, y, 2*m*n);
-        const uintptr_t line_start = (uintptr_t)out & ~(uintptr_t)31u;
-        const uintptr_t line_end = (uintptr_t)out + (size_t)(2*m*n);
-        for (uintptr_t line = line_start; line < line_end; line += 32u)
-            asm volatile("dccleaninva(%0)" :: "r"((void *)line) : "memory");
+        const size_t out_bytes = (size_t)2u * (size_t)m * (size_t)n;
+        uint8_t *out = (uint8_t *)(uintptr_t)g.slot[slot].va + pass * out_bytes;
+        memcpy(out, y, out_bytes);
+        if (out_bytes > 0) {
+            const uintptr_t line_start = (uintptr_t)out & ~(uintptr_t)31u;
+            const uintptr_t line_end = (uintptr_t)out + out_bytes;
+            for (uintptr_t line = line_start; line < line_end; line += 32u)
+                asm volatile("dccleaninva(%0)" :: "r"((void *)line) : "memory");
+        }
         asm volatile("syncht" ::: "memory");
     }
     HAP_compute_res_hmx_unlock(g.res.rctx);

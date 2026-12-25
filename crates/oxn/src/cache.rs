@@ -18,7 +18,7 @@ pub const fn line_stride_from_ctr(ctr_el0: u64) -> usize {
 #[inline]
 pub const fn sync_offsets(addr: usize, len: usize, line: usize) -> Option<(usize, usize)> {
     debug_assert!(line.is_power_of_two());
-    if len == 0 {
+    if len == 0 || addr.checked_add(len).is_none() {
         return None;
     }
     let lead = addr & (line - 1);
@@ -79,11 +79,16 @@ pub unsafe fn dcache_clean_nodsb(ptr: *const u8, len: usize) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let line = dcache_line_bytes();
-        if let Some((lead, total)) = sync_offsets(ptr.addr(), len, line) {
-            let base = ptr.sub(lead);
+        let addr = ptr.addr();
+        if let Some((_, total)) = sync_offsets(addr, len, line) {
+            let base = addr & !(line - 1);
             let mut off = 0usize;
             while off < total {
-                std::arch::asm!("dc cvac, {}", in(reg) base.add(off), options(nostack));
+                std::arch::asm!(
+                    "dc cvac, {}",
+                    in(reg) base.wrapping_add(off),
+                    options(nostack)
+                );
                 off = match off.checked_add(line) {
                     Some(next) => next,
                     None => break,
@@ -108,11 +113,16 @@ pub unsafe fn dcache_clean_invalidate_nodsb(ptr: *const u8, len: usize) {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
         let line = dcache_line_bytes();
-        if let Some((lead, total)) = sync_offsets(ptr.addr(), len, line) {
-            let base = ptr.sub(lead);
+        let addr = ptr.addr();
+        if let Some((_, total)) = sync_offsets(addr, len, line) {
+            let base = addr & !(line - 1);
             let mut off = 0usize;
             while off < total {
-                std::arch::asm!("dc civac, {}", in(reg) base.add(off), options(nostack));
+                std::arch::asm!(
+                    "dc civac, {}",
+                    in(reg) base.wrapping_add(off),
+                    options(nostack)
+                );
                 off = match off.checked_add(line) {
                     Some(next) => next,
                     None => break,
@@ -180,6 +190,7 @@ mod tests {
         assert_eq!((0..total).step_by(128).collect::<Vec<_>>(), vec![0, 128]);
         // Overflow guard returns None.
         assert_eq!(sync_offsets(0x103f, usize::MAX, 64), None);
+        assert_eq!(sync_offsets(usize::MAX - 10, 32, 64), None);
     }
 
     #[test]

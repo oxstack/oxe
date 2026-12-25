@@ -147,6 +147,7 @@ struct MiniProgram {
         if (names.count > StageTimer::capacity) return;
         MiniArchive cache;
         if (narrow) cache.open(device,source,panelWidth,gpuChain);
+        const bool openedExisting = cache.archive != nil && !cache.writing;
         NSMutableArray *result = [NSMutableArray array];
         for (unsigned i = 0; i < names.count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
@@ -160,12 +161,13 @@ struct MiniProgram {
                     cache.writing=false;
                 }
                 desc.binaryArchives=@[cache.archive];
+                error=nil;
                 op=[device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
                                                      reflection:nil error:&error];
                 if (!op) {
                     NSLog(@"Metal: archive pipeline load failed for %@ (%@); falling back to live compile",
                           names[i], error.localizedDescription);
-                    if (!cache.writing && cache.url)
+                    if (openedExisting && cache.url)
                         [NSFileManager.defaultManager removeItemAtURL:cache.url error:nil];
                     cache.archive=nil;
                     cache.writing=false;

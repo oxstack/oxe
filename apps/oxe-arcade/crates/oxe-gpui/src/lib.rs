@@ -1143,7 +1143,9 @@ impl OxeArcadeView {
                     })
                     .await;
                 let _ = this.update(cx, |v, cx| {
-                    v.busy = None;
+                    if v.busy == Some("Starting") {
+                        v.busy = None;
+                    }
                     v.shutdowns.retain(|p| !p.waiter.is_done());
                     if v.quit.is_quitting() || v.settings.endpoint != url || v.snapshot.is_some() {
                         cx.notify();

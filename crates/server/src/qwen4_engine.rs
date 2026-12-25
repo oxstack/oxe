@@ -8416,6 +8416,63 @@ impl Qwen4Engine {
         // Reset the selected mode after configure_fast_mode_v2 switches it.
         self.spec_cost.mean_acc = None;
     }
+
+    fn release_accelerators_inner(&mut self, materialize: bool) -> Result<()> {
+        let logits = if materialize {
+            let res = self.materialize_logits();
+            if let Err(err) = &res {
+                eprintln!("qwen4: could not copy logits before accelerator release: {err}");
+            }
+            res
+        } else {
+            Ok(())
+        };
+        #[cfg(feature = "flash-npu")]
+        {
+            // Tear down in strict reverse dependency order so Hexagon FastRPC CDSP PDs close
+            // cleanly on SIGTERM before process exit:
+            // 1. Detach all NPU and routed-expert callbacks from `self.ctx`.
+            // SAFETY: setting callback function pointers to None / null is always safe.
+            unsafe {
+                self.ctx.set_npu_mm_fn(None, std::ptr::null_mut(), 0);
+                self.ctx.set_npu_hc_mix_fn(None, std::ptr::null_mut());
+                self.ctx.set_npu_hc_chain_fn(None, std::ptr::null_mut());
+                self.ctx.set_npu_shexp_chain_fn(None, std::ptr::null_mut());
+                self.ctx.set_npu_direct_act_fn(None, std::ptr::null_mut());
+            }
+        }
+        // SAFETY: worker is exclusive and all graph calls have returned.
+        unsafe {
+            self.ctx.set_expert_fn(None, std::ptr::null_mut());
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        release_metal_scratch();
+        // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
+        if let Some(mut exp) = self._experts.take() {
+            exp.stop_prewarm();
+            // SAFETY: clearing verify drop handles and NPU raw pointer before dropping.
+            unsafe {
+                exp.set_verify_drop_handles(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                );
+                #[cfg(feature = "flash-npu")]
+                exp.set_npu(std::ptr::null());
+            }
+            drop(exp);
+        }
+        // 3. Drop `_npu` so all Hexagon FastRPC CDSP sessions close cleanly.
+        #[cfg(feature = "flash-npu")]
+        if let Some(npu) = self._npu.take() {
+            drop(npu);
+            eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
+        }
+        // SIGTERM exits without running destructors. Save only after all
+        // accelerators have been released, with exclusive worker access.
+        self._model.save_ple_cache();
+        logits
+    }
 }
 
 impl Engine for Qwen4Engine {
@@ -8712,62 +8769,6 @@ impl Engine for Qwen4Engine {
     }
     fn release_accelerators(&mut self) -> Result<()> {
         self.release_accelerators_inner(true)
-    }
-    fn release_accelerators_inner(&mut self, materialize: bool) -> Result<()> {
-        let logits = if materialize {
-            let res = self.materialize_logits();
-            if let Err(err) = &res {
-                eprintln!("qwen4: could not copy logits before accelerator release: {err}");
-            }
-            res
-        } else {
-            Ok(())
-        };
-        #[cfg(feature = "flash-npu")]
-        {
-            // Tear down in strict reverse dependency order so Hexagon FastRPC CDSP PDs close
-            // cleanly on SIGTERM before process exit:
-            // 1. Detach all NPU and routed-expert callbacks from `self.ctx`.
-            // SAFETY: setting callback function pointers to None / null is always safe.
-            unsafe {
-                self.ctx.set_npu_mm_fn(None, std::ptr::null_mut(), 0);
-                self.ctx.set_npu_hc_mix_fn(None, std::ptr::null_mut());
-                self.ctx.set_npu_hc_chain_fn(None, std::ptr::null_mut());
-                self.ctx.set_npu_shexp_chain_fn(None, std::ptr::null_mut());
-                self.ctx.set_npu_direct_act_fn(None, std::ptr::null_mut());
-            }
-        }
-        // SAFETY: worker is exclusive and all graph calls have returned.
-        unsafe {
-            self.ctx.set_expert_fn(None, std::ptr::null_mut());
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        release_metal_scratch();
-        // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
-        if let Some(mut exp) = self._experts.take() {
-            exp.stop_prewarm();
-            // SAFETY: clearing verify drop handles and NPU raw pointer before dropping.
-            unsafe {
-                exp.set_verify_drop_handles(
-                    std::ptr::null_mut(),
-                    std::ptr::null(),
-                    std::ptr::null(),
-                );
-                #[cfg(feature = "flash-npu")]
-                exp.set_npu(std::ptr::null());
-            }
-            drop(exp);
-        }
-        // 3. Drop `_npu` so all Hexagon FastRPC CDSP sessions close cleanly.
-        #[cfg(feature = "flash-npu")]
-        if let Some(npu) = self._npu.take() {
-            drop(npu);
-            eprintln!("qwen4-npu: released Hexagon FastRPC CDSP sessions");
-        }
-        // SIGTERM exits without running destructors. Save only after all
-        // accelerators have been released, with exclusive worker access.
-        self._model.save_ple_cache();
-        logits
     }
     fn finish_decode(&mut self) {
         if let Some(d) = &mut self.vdraft {
