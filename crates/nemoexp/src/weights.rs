@@ -986,6 +986,10 @@ impl Matrix {
             });
             return;
         }
+        #[cfg(nemo_router_asm)]
+        if width == 1 {
+            sched::forbid_fallback("Nano BF16 router_flat ASM fallback");
+        }
         // Visit all lanes while each BF16 row is hot. Keep the FP32
         // horizontal reduction inside router_row in its original order.
         crate::dispatch::chunks(flat, width, 16, |i, dst| {
@@ -1351,6 +1355,10 @@ impl Matrix {
         #[cfg(nemo_batch_asm)]
         if self.half_rows(x, &mut out) {
             return buffers.finish(out, 1);
+        }
+        #[cfg(nemo_batch_asm)]
+        if self.kind == Kind::Half && x.len() == 1 {
+            sched::forbid_fallback("Nano F16 half_rows ASM fallback");
         }
         let per = if rows <= 72 {
             rows.max(1)

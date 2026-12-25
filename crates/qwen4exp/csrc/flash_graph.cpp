@@ -21,6 +21,7 @@
 
 #include "mtp_screen.h"
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include "../../kernels-sys/csrc/oxe_plane_head.h"
 #include "async_plane.h"
@@ -28,6 +29,16 @@
 #if defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
+
+static bool fg_forbid_fallback() {
+    static const bool forbid = [] {
+        const char * v = std::getenv("OXE_FORBID_FALLBACK");
+        if (!v) return false;
+        v += std::strspn(v, " \t\r\n");
+        return *v == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
+    }();
+    return forbid;
+}
 
 #ifdef FG_WAVE3
 #include <cstdlib>
@@ -3060,6 +3071,9 @@ static void fg_vk_qsa_launch_op(ggml_tensor * dst, int ith, int nth, void *) {
             (const int32_t *) mask->data, mask->nb[1],
             scale, v_q40 ? 1 : 0,
             ith, nth, async_ud);
+        if (rc < 0) {
+            GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan QSA launch failed");
+        }
     }
     if (ith == 0) {
         if (rc != 0) ((float *) dst->data)[0] = -1.0f;
@@ -3091,6 +3105,7 @@ static void fg_vk_qsa_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             rc = wait_fn(t_gpu, q->ne[2], (float *) dst->data, dst->nb[1], dst->nb[2], ith, nth, async_ud);
         }
         if (rc != 0) {
+            GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan QSA wait failed");
             // Seamless fallback for `[0..t_gpu)` only.
             qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, 0, t_gpu);
         }
@@ -3103,6 +3118,9 @@ static void fg_vk_qsa_wait_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         if (wait_fn) {
             void * async_ud = g_vk_qsa_async_ud.load(std::memory_order_acquire);
             rc = wait_fn(q->ne[1], q->ne[2], (float *) dst->data, dst->nb[1], dst->nb[2], ith, nth, async_ud);
+        }
+        if (rc != 0) {
+            GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan QSA wait failed");
         }
     }
     if (rc != 0) {
@@ -4032,14 +4050,21 @@ static void qwen4_attention_impl(
                     qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, t_gpu, n_rows);
                     const int rc_wait = wait_fn(t_gpu, heads, (float *) dst->data, dst->nb[1], dst->nb[2], ith, nth, async_ud);
                     if (rc_wait != 0) {
+                        GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan QSA hybrid wait failed");
                         qwen4_attention_row_range(dst, q, k, v, mask, ith, nth, scale, v_q40, 0, t_gpu);
                     }
                     return;
+                } else if (rc_sub < 0) {
+                    GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan QSA hybrid launch failed");
                 }
             }
         } else if (t_gpu == n_rows) {
-            if (qsa_vk_try_dispatch(dst, q, k, v, mask, ith, nth, scale, v_q40) == 0) {
+            const int rc_vk = qsa_vk_try_dispatch(dst, q, k, v, mask, ith, nth, scale, v_q40);
+            if (rc_vk == 0) {
                 return;
+            }
+            if (rc_vk < 0) {
+                GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan QSA dispatch failed");
             }
         }
     }
@@ -6350,11 +6375,13 @@ void npu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                         (float *) dst->data + (size_t) (t_npu + t_cpu) * O,
                         ith, nth, c->gpu_mm_ud);
                     if (rc_gpu_w != 0) {
+                        GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan dense projection wait failed");
                         if (ith == 0) c->gpu_failed = true;
                         repack_mm_slice_f32(w, (const float *) x->data + (size_t) (t_npu + t_cpu) * K,
                                             (float *) dst->data + (size_t) (t_npu + t_cpu) * O, (size_t) O, t_gpu, ith, nth);
                     }
                 } else {
+                    GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan dense projection launch failed");
                     if (ith == 0) c->gpu_failed = true;
                 }
             }
@@ -6417,6 +6444,9 @@ void gpu_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     }
     if (rc != 0) {
+        if (c && c->gpu_mm_fn) {
+            GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: Vulkan dense projection failed");
+        }
         if (c && ith == 0) c->gpu_failed = true;
         if (can_cpu) {
             repack_mm_op(dst, ith, nth, nullptr);
@@ -6520,13 +6550,7 @@ static void fused_cpu_rows(fg_ctx *c, const ggml_tensor *x, ggml_tensor *dst,
                            int64_t tokens, int64_t width, int ith, int nth,
                            std::initializer_list<const ggml_tensor *> weights,
                            const ggml_tensor *down = nullptr) {
-    static const bool forbid = [] {
-        const char *v = std::getenv("OXE_FORBID_FALLBACK");
-        if (!v) return false;
-        v += std::strspn(v, " \t\r\n");
-        return *v == '1' && v[1 + std::strspn(v + 1, " \t\r\n")] == '\0';
-    }();
-    GGML_ASSERT(!forbid && "OXE_FORBID_FALLBACK=1: fused NPU projection");
+    GGML_ASSERT(!fg_forbid_fallback() && "OXE_FORBID_FALLBACK=1: fused NPU projection");
     GGML_ASSERT(dst->nb[1] == width * sizeof(float));
     if (c && ith == 0) c->npu_failed = true;
     const int64_t groups = (tokens + 3) / 4;

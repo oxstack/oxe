@@ -307,7 +307,7 @@ def report(args):
                 )
             )
     receipt = {
-        "host": platform.node(),
+        "host": args.host_label,
         "platform": platform.platform(),
         "max_tokens": args.tokens,
         "files": {str(p): file_hash(p) for p in files},
@@ -353,6 +353,11 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True, help="output file stem")
     parser.add_argument("--cache-dir", default=Path.home())
     parser.add_argument("--tokens", type=int, default=64)
+    parser.add_argument(
+        "--host-label",
+        default=f"{platform.system()} {platform.machine()}",
+        help="generic hardware label recorded in receipts (never records private hostnames)",
+    )
     parser.add_argument("--exactness", action="store_true")
     args = parser.parse_args()
     for name in ("oxe", "llama"):

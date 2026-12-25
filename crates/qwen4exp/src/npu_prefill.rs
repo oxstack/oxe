@@ -7491,7 +7491,10 @@ unsafe extern "C" fn npu_mm_cb(
     }
     let npu = &*(ud as *const Qwen4NpuPrefill);
     let Ok(name) = CStr::from_ptr(w_name).to_str() else {
-        npu.failed.store(true, Ordering::Release);
+        if ith == 0 {
+            let _ = npu.latch_fail_and_release();
+            sched::forbid_fallback("Qwen4 HMX dense invalid tensor name");
+        }
         return -1;
     };
     let (ku, ou, tu) = (k as usize, o as usize, t as usize);
@@ -7509,8 +7512,11 @@ unsafe extern "C" fn npu_mm_cb(
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && npu.latch_fail_and_release() {
-                eprintln!("qwen4-npu: disabled after error ({e}); falling back to CPU");
+            if ith == 0 {
+                if npu.latch_fail_and_release() {
+                    eprintln!("qwen4-npu: disabled after error ({e}); falling back to CPU");
+                }
+                sched::forbid_fallback("Qwen4 HMX dense failed");
             }
             -1
         }
@@ -7546,7 +7552,10 @@ unsafe extern "C" fn npu_hc_mix_cb(
     }
     let npu = &*(ud as *const Qwen4NpuPrefill);
     let Ok(name) = CStr::from_ptr(w_name).to_str() else {
-        npu.failed.store(true, Ordering::Release);
+        if ith == 0 {
+            let _ = npu.latch_fail_and_release();
+            sched::forbid_fallback("Qwen4 HMX hc_mix invalid tensor name");
+        }
         return -1;
     };
     let (ku, eu, tu) = (k as usize, embd as usize, t as usize);
@@ -7556,11 +7565,17 @@ unsafe extern "C" fn npu_hc_mix_cb(
             .map(|()| 0)
     } else if lo.is_null() {
         if xn.is_null() {
+            if ith == 0 {
+                sched::forbid_fallback("Qwen4 HMX hc_mix missing xn");
+            }
             return -1;
         }
         npu.wait_hc_mix_mt(eu, tu, xn, mixed, ith as usize, nth as usize)
     } else {
         if xn.is_null() {
+            if ith == 0 {
+                sched::forbid_fallback("Qwen4 HMX hc_mix missing xn");
+            }
             return -1;
         }
         let ls = std::slice::from_raw_parts(lo, tu * ku);
@@ -7570,8 +7585,11 @@ unsafe extern "C" fn npu_hc_mix_cb(
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && npu.latch_fail_and_release() {
-                eprintln!("qwen4-npu: hc_mix disabled after error ({e}); falling back to CPU");
+            if ith == 0 {
+                if npu.latch_fail_and_release() {
+                    eprintln!("qwen4-npu: hc_mix disabled after error ({e}); falling back to CPU");
+                }
+                sched::forbid_fallback("Qwen4 HMX hc_mix failed");
             }
             -1
         }
@@ -7613,19 +7631,28 @@ unsafe extern "C" fn npu_hc_chain_cb(
     let res: Result<c_int, String> = match phase {
         crate::graph::FG_HC_CHAIN_WAIT => {
             if mixed.is_null() {
+                if ith == 0 {
+                    sched::forbid_fallback("Qwen4 HMX hc_chain missing mixed output");
+                }
                 return -1;
             }
             npu.wait_hc_mix_mt(eu, tu, xn, mixed, ith as usize, nth as usize)
         }
         crate::graph::FG_HC_CHAIN_LAUNCH => {
             if w_down_name.is_null() || w_up_name.is_null() {
+                if ith == 0 {
+                    sched::forbid_fallback("Qwen4 HMX hc_chain missing tensor name");
+                }
                 return -1;
             }
             let (Ok(dname), Ok(uname)) = (
                 CStr::from_ptr(w_down_name).to_str(),
                 CStr::from_ptr(w_up_name).to_str(),
             ) else {
-                npu.failed.store(true, Ordering::Release);
+                if ith == 0 {
+                    let _ = npu.latch_fail_and_release();
+                    sched::forbid_fallback("Qwen4 HMX hc_chain invalid tensor name");
+                }
                 return -1;
             };
             let xs = std::slice::from_raw_parts(xn, tu * ku);
@@ -7645,13 +7672,19 @@ unsafe extern "C" fn npu_hc_chain_cb(
         }
         crate::graph::FG_HC_CHAIN_SYNC => {
             if w_down_name.is_null() || w_up_name.is_null() || mixed.is_null() {
+                if ith == 0 {
+                    sched::forbid_fallback("Qwen4 HMX hc_chain missing sync argument");
+                }
                 return -1;
             }
             let (Ok(dname), Ok(uname)) = (
                 CStr::from_ptr(w_down_name).to_str(),
                 CStr::from_ptr(w_up_name).to_str(),
             ) else {
-                npu.failed.store(true, Ordering::Release);
+                if ith == 0 {
+                    let _ = npu.latch_fail_and_release();
+                    sched::forbid_fallback("Qwen4 HMX hc_chain invalid tensor name");
+                }
                 return -1;
             };
             let xs = std::slice::from_raw_parts(xn, tu * ku);
@@ -7670,13 +7703,23 @@ unsafe extern "C" fn npu_hc_chain_cb(
             )
             .map(|()| 0)
         }
-        _ => return -1,
+        _ => {
+            if ith == 0 {
+                sched::forbid_fallback("Qwen4 HMX hc_chain unknown phase");
+            }
+            return -1;
+        }
     };
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && npu.latch_fail_and_release() {
-                eprintln!("qwen4-npu: hc_chain disabled after error ({e}); falling back to CPU");
+            if ith == 0 {
+                if npu.latch_fail_and_release() {
+                    eprintln!(
+                        "qwen4-npu: hc_chain disabled after error ({e}); falling back to CPU"
+                    );
+                }
+                sched::forbid_fallback("Qwen4 HMX hc_chain failed");
             }
             -1
         }
@@ -7706,13 +7749,19 @@ unsafe extern "C" fn npu_shexp_chain_cb(
     let res: Result<c_int, String> = match phase {
         crate::graph::FG_SHEXP_CHAIN_LAUNCH => {
             if w_gu_name.is_null() || w_down_name.is_null() || x.is_null() {
+                if ith == 0 {
+                    sched::forbid_fallback("Qwen4 HMX shexp_chain missing launch argument");
+                }
                 return -1;
             }
             let (Ok(guname), Ok(dname)) = (
                 CStr::from_ptr(w_gu_name).to_str(),
                 CStr::from_ptr(w_down_name).to_str(),
             ) else {
-                npu.failed.store(true, Ordering::Release);
+                if ith == 0 {
+                    let _ = npu.latch_fail_and_release();
+                    sched::forbid_fallback("Qwen4 HMX shexp_chain invalid tensor name");
+                }
                 return -1;
             };
             let xs = std::slice::from_raw_parts(x, tu * ku);
@@ -7731,17 +7780,30 @@ unsafe extern "C" fn npu_shexp_chain_cb(
         }
         crate::graph::FG_SHEXP_CHAIN_WAIT => {
             if y.is_null() {
+                if ith == 0 {
+                    sched::forbid_fallback("Qwen4 HMX shexp_chain missing output");
+                }
                 return -1;
             }
             npu.wait_shexp_chain_mt(ou, tu, y, ith as usize, nth as usize)
         }
-        _ => return -1,
+        _ => {
+            if ith == 0 {
+                sched::forbid_fallback("Qwen4 HMX shexp_chain unknown phase");
+            }
+            return -1;
+        }
     };
     match res {
         Ok(rc) => rc,
         Err(e) => {
-            if ith == 0 && npu.latch_fail_and_release() {
-                eprintln!("qwen4-npu: shexp_chain disabled after error ({e}); falling back to CPU");
+            if ith == 0 {
+                if npu.latch_fail_and_release() {
+                    eprintln!(
+                        "qwen4-npu: shexp_chain disabled after error ({e}); falling back to CPU"
+                    );
+                }
+                sched::forbid_fallback("Qwen4 HMX shexp_chain failed");
             }
             -1
         }

@@ -162,6 +162,7 @@ fn names_read() -> BTreeMap<String, Vec<String>> {
         "qwen4exp/csrc/flash_graph.cpp",
         "qwen4exp/csrc/flash_fuse_common.h",
         "qwen4exp/csrc/flash_mtp.inc",
+        "qwen4exp/csrc/qsa_union.inc",
         "qwen4exp/csrc/chain.inc",
         "qwen4exp/csrc/chain.mm",
         "qwen4exp/csrc/step_encoder.inc",

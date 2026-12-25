@@ -86,7 +86,7 @@ These are calculated payload differences. The sidecar uses reclaimable file-back
 
 ## Apple M2 projection measurements
 
-Asahi Linux on air, Apple M2, CPU 7, Rust 1.100.1, release profile. Each number is the median of five runs of the per-run median of 21 warmed calls, in microseconds per projection. M is the number of rows sharing one expert. IQ4_XS uses the production LUT4 layout and Q4_K uses the production 8×8 repack. Both include Q8_K activation preparation. STQ includes input copy, rotation, Q8 preparation, dot products and scaling. Gate and up share input preparation in the complete expert. The portable column uses the Rust integer oracle with the same packed weights. These synthetic hot-cache measurements exclude routing, loading, packing and graph execution.
+Asahi Linux on Apple M2, CPU 7, Rust 1.100.1, release profile. Each number is the median of five runs of the per-run median of 21 warmed calls, in microseconds per projection. M is the number of rows sharing one expert. IQ4_XS uses the production LUT4 layout and Q4_K uses the production 8×8 repack. Both include Q8_K activation preparation. STQ includes input copy, rotation, Q8 preparation, dot products and scaling. Gate and up share input preparation in the complete expert. The portable column uses the Rust integer oracle with the same packed weights. These synthetic hot-cache measurements exclude routing, loading, packing and graph execution.
 
 | Projection | M | IQ4_XS | Q4_K | 2.0 ASM | 2.0 Rust | 2.5 ASM | 2.5 Rust | 3.0 ASM | 3.0 Rust |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

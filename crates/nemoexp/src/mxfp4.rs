@@ -85,6 +85,8 @@ pub fn gemv(w: &[u8], x: &[f32], y: &mut [f32]) -> Result<(), &'static str> {
         }
         return Ok(());
     }
+    #[cfg(nemo_block_asm)]
+    sched::forbid_fallback("Nano MXFP4 gemv ASM fallback");
     for (out, row) in y.iter_mut().zip(matrix) {
         #[cfg(target_arch = "aarch64")]
         if x.len().is_multiple_of(32) {
@@ -156,6 +158,8 @@ pub fn gemv_i8(w: &[u8], x: &[i8], multipliers: &[f32], y: &mut [f32]) -> Result
         }
         return Ok(());
     }
+    #[cfg(nemo_block_asm)]
+    sched::forbid_fallback("Nano MXFP4 gemv_i8 ASM fallback");
     for (out, row) in y.iter_mut().zip(matrix) {
         *out = 0.;
         for ((block, v), &factor) in row
@@ -480,6 +484,8 @@ fn strip(
     if down_strip_asm(outputs, scales, codes, a, masks, offset, dst) {
         return;
     }
+    #[cfg(nemo_block_asm)]
+    sched::forbid_fallback("Nano MXFP4 down_strip ASM fallback");
     dst.fill(0.);
     let mut end = 0;
     while end < masks.len() {
@@ -1626,6 +1632,8 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
         }
         #[cfg(all(test, nemo_block_asm))]
         UP_FALLBACKS.set(UP_FALLBACKS.get() + 1);
+        #[cfg(nemo_block_asm)]
+        sched::forbid_fallback("Nano MXFP4 up_rows 1-lane ASM fallback");
         a[0].chunks_mut(4).enumerate().for_each(|(i, dst)| {
             let rows: [&[u8]; 4] =
                 std::array::from_fn(|k| &up[(4 * i + k.min(dst.len() - 1)) * stride..][..stride]);
@@ -1671,6 +1679,8 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
         }
         #[cfg(all(test, nemo_block_asm))]
         UP_FALLBACKS.set(UP_FALLBACKS.get() + 1);
+        #[cfg(nemo_block_asm)]
+        sched::forbid_fallback("Nano MXFP4 up_rows Q8 ASM fallback");
         let sums = up.chunks(4 * stride).map(|tile| {
             let last = tile.len() / stride - 1;
             let rows: [&[u8]; 4] = std::array::from_fn(|i| &tile[i.min(last) * stride..][..stride]);
@@ -1707,6 +1717,8 @@ pub(crate) fn up_rows(up: &[u8], stride: usize, inputs: &[&Input<'_>], a: &mut [
         }
         #[cfg(all(test, nemo_block_asm))]
         UP_FALLBACKS.set(UP_FALLBACKS.get() + 1);
+        #[cfg(nemo_block_asm)]
+        sched::forbid_fallback("Nano MXFP4 up_rows shared ASM fallback");
         let sums = up.chunks_exact(stride).map(|row| {
             let mut sums = [0.; 8];
             {
@@ -2327,6 +2339,8 @@ fn grouped_strip(
             return;
         }
     }
+    #[cfg(nemo_block_asm)]
+    sched::forbid_fallback("Nano MXFP4 grouped_strip ASM fallback");
     for t in 0..tiles {
         grouped_tile(latent, scales, codes, hidden, tile_start + t, t * 32, rows);
     }

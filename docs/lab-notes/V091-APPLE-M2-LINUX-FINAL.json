@@ -11,7 +11,7 @@
     "v090": "2ca78462406a0658614b25ace81a37a4c931b41f293ff23828da0626e1964e79",
     "llama-server": "c2fe896789454d94c4f2e0c4f0d2e9f6ca8c8f8a7e4aa4eec0d2fb978bea2af2"
   },
-  "host": "air, Apple M2 16 GiB, Linux 7.3.0-11-1-ARCH aarch64",
+  "host": "Apple M2 16 GiB, Linux 7.3.0-11-1-ARCH aarch64",
   "clock_ticks_per_s": 100,
   "models": {
     "M": "MiniCPM5-15B-A2.5B Q4_K_M",

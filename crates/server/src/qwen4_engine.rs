@@ -8301,6 +8301,10 @@ impl Engine for Qwen4Engine {
             // and verification. Switching it off discards its resident pages.
             self.configure_request_controls(controls);
             self.governor.configure(controls.is_fast(), 8);
+            if let Some(exp) = &self._experts {
+                exp.set_stq_decode(sidecar_decode_mode(request));
+                exp.set_lowrank_decode(controls.is_fast().then_some(controls.is_turbo()));
+            }
         } else {
             self.set_decode_mode(controls);
             // Copy probes temporarily tighten token controls only.

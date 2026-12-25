@@ -30,7 +30,10 @@ OXE_VL_INLINE void oxe_vl_q6k_1lane_impl(int n, float * s, const void * w, const
 #ifdef KERNELS_SYS_REQUIRE_WIDE
     if (!oxe_w6_split_quant()) __builtin_trap();
 #endif
-    if (!oxe_w6_split_quant()) return ggml_gemv_q6_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
+    if (!oxe_w6_split_quant()) {
+        oxe_vl_forbid_fallback("oxe_vl_q6k_1lane split-quant fallback");
+        return ggml_gemv_q6_K_8x8_q8_K(n, s, 0, w, x, 1, nc);
+    }
     if (oxe_w14_slice(6, n, s, w, x, nc)) return;
     if (oxe_w14_dense(n, nc) || (n == 2048 && (nc == 151936 || nc == 248320)))
     {
@@ -68,6 +71,9 @@ static void oxe_vl_q6k_1lane_impl(int n, float * s0, const void * vx, const void
     constexpr int MAX_PRE_NB = 48;
     alignas(64) int8_t q8_pre[MAX_PRE_NB][2][4][64];
     const bool use_pre = (nb <= MAX_PRE_NB);
+    if (!use_pre) {
+        oxe_vl_forbid_fallback("oxe_vl_q6k_1lane_fallback");
+    }
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             const int8_t * qa = y0[b].qs;
@@ -343,6 +349,9 @@ static __attribute__((noinline)) void oxe_vl_q6k_run(
     alignas(64) int8_t      x_pre[MAX_PRE_NB][2][4][NP][64];
     alignas(64) float32x4_t xd_pre[MAX_PRE_NB][NP];
     const bool use_pre = (nb <= MAX_PRE_NB);
+    if (!use_pre) {
+        oxe_vl_forbid_fallback("oxe_vl_q6k_run_fallback");
+    }
     if (use_pre) {
         for (int b = 0; b < nb; b++) {
             for (int p = 0; p < NP; p++) {
@@ -737,6 +746,7 @@ static void oxe_vl_q6k_run_wide(
     } else if (nb <= 48) {
         oxe_vl_q6k_run_wide_large_k<NP>(n, s, vx, vy, nl, nc);
     } else {
+        oxe_vl_forbid_fallback("oxe_vl_q6k_run_wide_fallback");
         oxe_vl_q6k_run_wide_fallback<NP>(n, s, vx, vy, nl, nc);
     }
 }
