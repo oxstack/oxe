@@ -6161,11 +6161,13 @@ impl OxeEngine {
                     cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.025);
                     cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.025);
                 }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if cfg.turbo && self.fixed_dspark_target() {
                     // Relaxed acceptance moves the stream away from what the
-                    // DSpark drafter predicts. On this target it lost more
+                    // DSpark drafter predicts. On macOS Metal it lost more
                     // proposals than it saved verification passes, so :turbo
-                    // fell below :fast. Keep the other turbo knobs.
+                    // fell below :fast. Gate to macOS arm64 so Linux/Snapdragon
+                    // preserve their measured :turbo policies.
                     cfg.relax_delta = 0.;
                 }
                 let mut v2 = if cfg.turbo {

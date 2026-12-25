@@ -8,10 +8,11 @@ version remains 0.9.9. Raw per-pass data is in
 ## Outcome
 
 - **MiniCPM5 `:turbo` deficit: root cause found and fixed.** Relaxed
-  acceptance (`relax_delta` 1.9) on the fixed-DSpark target moved the
-  stream away from the drafter's proposals. Setting it to 0 for `:turbo`
-  there raised turbo sequence matches from 4–5/10 to 10/10 in every pass
-  and turbo from 97.83 to 99.12 tok/s (median).
+  acceptance (`relax_delta` 1.1 after `for_router(16)` clamp from 1.9) on
+  the macOS arm64 fixed-DSpark target moved the stream away from the
+  drafter's proposals. Setting it to 0 for `:turbo` on macOS arm64 raised
+  turbo sequence matches from 4–5/10 to 10/10 in every pass and turbo from
+  97.83 to 99.12 tok/s (median).
 - **Clean `:strict <= :fast <= :turbo` is not achieved on MiniCPM5.** After
   the fix turbo is level with strict, but the five-pass medians are
   strict 99.74, fast 101.16 and turbo 99.12. Calls per request are now
@@ -21,7 +22,7 @@ version remains 0.9.9. Raw per-pass data is in
   turbo target pass cheaper, which this round did not find.
 - **Nanbeige ordering is not reproducible and no policy cause exists.**
   Modes make near-identical calls (46/46/46 on prose in one pass, 4/4/4
-  on the 4K copy in all), yet the same arm varies by up to 50% between runs. Over eight
+  on the 4K copy in all), yet the same arm varies by up to 33% between runs. Over eight
   identical-code passes the medians are strict 34.42, fast 34.11 and
   turbo 35.50, so fast sits below strict. Seven and six worker threads
   did not reduce the spread.
@@ -75,7 +76,7 @@ Prefill, cold edit and warm edit (ms, after build, medians):
 | Nanbeige | 12,045.8 | 2,175.5 | 1,798.1 |
 | Qwen4 | 5,331.2 | 1,176.0 | 809.4 |
 
-Warm edit has three-pass spreads of 235–301 ms on MiniCPM5 and one
+Warm edit has five-pass spreads of 235–301 ms on MiniCPM5 and one
 2,001 ms outlier on Qwen4, so treat single values as indicative.
 
 ## MiniCPM5 root cause
@@ -99,7 +100,7 @@ with the same behaviour, which shows the size of the noise floor.
 
 ## Rejected experiments
 
-- Router floor for turbo alone: no effect (96.68 against 97.83 before).
+- Router floor for turbo alone: no effect (96.66 against 97.83 before).
 - Nanbeige at 7 and 6 workers: medians 28.09 and 27.37 plain, spread
   unchanged. Workers already run at user-interactive QoS and the machine
   has 8 performance cores.
@@ -121,9 +122,9 @@ per-mode wall times exist. Three runs matched both Round 7 digests with
 
 | Seconds | Run 1 | Run 2 | Run 3 |
 |---|---:|---:|---:|
-| DiT | 27.250 | 27.595 | 27.631 |
-| VAE | 1.462 | 1.460 | 1.459 |
-| Total | 28.714 | 29.058 | 29.093 |
+| DiT | 27.250 | 27.631 | 27.595 |
+| VAE | 1.462 | 1.459 | 1.460 |
+| Total | 28.714 | 29.093 | 29.058 |
 
 - Latent `12b8cee19d16b36af5499b04a90bf80d17397116f343b5a72a7bacdf037445df`
 - RGB `7f1ba0a8ebb42e3dc3e5acc876d8f8aa27f50cb137e4ebb676c69b7046ff08db`
@@ -162,6 +163,7 @@ material or secrets in 2,602 tracked files.
 released v0.9.9 through HTTP requests, three-run medians. This round
 measured the engine in-process in alternating arms, so the two are not
 comparable as ratios. For orientation only, v0.9.9 showed MiniCPM5 at
-77.03 (strict), 82.64 (fast) and 85.95 (turbo) tok/s on prose with 100%,
-19.97% and 59.01% token agreement. The repository has no v0.10.x Apple
-M4 Pro note to compare against.
+77.03 (strict), 82.64 (fast) and 85.95 (turbo) tok/s on prose (with
+100%, 19.97% and 59.01% token agreement pooled across all five tasks;
+prose-only agreement was 100%, 18.8% and 29.7%). The repository has no
+v0.10.x Apple M4 Pro note to compare against.
