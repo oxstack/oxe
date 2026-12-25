@@ -18220,11 +18220,18 @@ mod tests {
             attached.unwrap().moe_hot_slots_per_layer,
             plan.desc.n_expert + 1
         );
+        assert!(!eng.resident_copy_verify_active(4));
         eng.npu_prefill.as_mut().unwrap().copy_verify = true;
+        assert!(!eng.resident_copy_verify_active(4));
         eng.verify_copy(&pool, &tokens, &[1.; 32]);
         assert_eq!(reference(&eng), strict);
         eng.set_fast_config(0.20, 0., 0, true);
         for n in [3, 4, 7, 16, 32] {
+            assert_eq!(
+                eng.resident_copy_verify_active(n),
+                n >= 4,
+                "active width {n}"
+            );
             let before = eng.npu_prefill_stats().unwrap().moe_zero_copy_experts;
             eng.verify_copy(&pool, &tokens[..n], &[1.; 32][..n]);
             let stats = eng.npu_prefill_stats().unwrap();
@@ -18233,6 +18240,7 @@ mod tests {
             assert!((0..n).all(|i| eng.logits_lane(i).iter().all(|x| x.is_finite())));
         }
         eng.set_fast_config(0., 0., 0, false);
+        assert!(!eng.resident_copy_verify_active(32));
         eng.verify_copy(&pool, &tokens, &[1.; 32]);
         assert_eq!(reference(&eng), strict);
     }
@@ -18241,7 +18249,36 @@ mod tests {
     #[test]
     fn resident_w4a8_copy_verify_matches_cpu_logits() {
         use crate::npu_prefill::{Config, TEST_NPU_MOE_PCT, TEST_W4A8_MOE_MODE};
+        struct TempFile(std::path::PathBuf);
+        impl Drop for TempFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        struct W4a8ModeGuard(Option<oxn::wfmt::W4a8MoeMode>);
+        impl W4a8ModeGuard {
+            fn set(mode: oxn::wfmt::W4a8MoeMode) -> Self {
+                Self(TEST_W4A8_MOE_MODE.with(|cell| cell.replace(Some(mode))))
+            }
+        }
+        impl Drop for W4a8ModeGuard {
+            fn drop(&mut self) {
+                TEST_W4A8_MOE_MODE.with(|cell| cell.set(self.0));
+            }
+        }
+        struct MoePctGuard(Option<Option<usize>>);
+        impl MoePctGuard {
+            fn set(pct: usize) -> Self {
+                Self(TEST_NPU_MOE_PCT.with(|cell| cell.replace(Some(Some(pct)))))
+            }
+        }
+        impl Drop for MoePctGuard {
+            fn drop(&mut self) {
+                TEST_NPU_MOE_PCT.with(|cell| cell.set(self.0));
+            }
+        }
         let path = std::env::temp_dir().join(format!("moe-copy-cos-{}.gguf", std::process::id()));
+        let _file1 = TempFile(path.clone());
         crate::testkit::mini_minicpm5_mixed_model(&path);
         let (plan, ws, pool) = load_prefill_test_parts(&path, 4);
         let mut eng = Engine::with_options(
@@ -18286,19 +18323,19 @@ mod tests {
             }
         }
 
-        TEST_W4A8_MOE_MODE.with(|mode| mode.set(Some(oxn::wfmt::W4a8MoeMode::On)));
-        let attached = eng.enable_npu_prefill(
-            &Gguf::open(&path).unwrap(),
-            &ws.info.model_sha256,
-            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
-            Config {
-                pack_threads: 1,
-                ..Default::default()
-            },
-            pool.cpus(),
-        );
-        TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
-        std::fs::remove_file(path).unwrap();
+        let attached = {
+            let _mode = W4a8ModeGuard::set(oxn::wfmt::W4a8MoeMode::On);
+            eng.enable_npu_prefill(
+                &Gguf::open(&path).unwrap(),
+                &ws.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
+                Config {
+                    pack_threads: 1,
+                    ..Default::default()
+                },
+                pool.cpus(),
+            )
+        };
         assert_eq!(
             attached.unwrap().moe_hot_slots_per_layer,
             plan.desc.n_expert + 1
@@ -18306,7 +18343,7 @@ mod tests {
         eng.npu_prefill.as_mut().unwrap().copy_verify = true;
 
         for pct in [100usize, 60] {
-            TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(pct))));
+            let _pct = MoePctGuard::set(pct);
             for (label, cfg, n, ref_lanes) in &cpu_refs {
                 eng.set_fast_config_v2(*cfg);
                 let before = eng.npu_prefill_stats().unwrap().moe_zero_copy_experts;
@@ -18342,6 +18379,7 @@ mod tests {
         // Native Q4_K (`W4A8=Off`) through the exact same `resident_copy_moe` path must
         // match CPU logits to high cosine and exact top-1 across both PCT=100 and PCT=60.
         let path2 = std::env::temp_dir().join(format!("moe-copy-q4k-{}.gguf", std::process::id()));
+        let _file2 = TempFile(path2.clone());
         crate::testkit::mini_minicpm5_mixed_model(&path2);
         let (plan2, ws2, pool2) = load_prefill_test_parts(&path2, 4);
         let mut eng2 = Engine::with_options(
@@ -18363,25 +18401,25 @@ mod tests {
         eng2.set_fast_config_v2(cfg_full);
         eng2.verify_copy_relaxed(&pool2, &tokens[..16], &[1.; 32][..16]);
         let cpu_q4k: Vec<Vec<f32>> = (0..16).map(|i| eng2.logits_lane(i).to_vec()).collect();
-        TEST_W4A8_MOE_MODE.with(|mode| mode.set(Some(oxn::wfmt::W4a8MoeMode::Off)));
-        let _ = eng2
-            .enable_npu_prefill(
-                &Gguf::open(&path2).unwrap(),
-                &ws2.info.model_sha256,
-                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
-                Config {
-                    pack_threads: 1,
-                    ..Default::default()
-                },
-                pool2.cpus(),
-            )
-            .unwrap();
-        TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
-        std::fs::remove_file(path2).unwrap();
+        {
+            let _mode = W4a8ModeGuard::set(oxn::wfmt::W4a8MoeMode::Off);
+            let _ = eng2
+                .enable_npu_prefill(
+                    &Gguf::open(&path2).unwrap(),
+                    &ws2.info.model_sha256,
+                    Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
+                    Config {
+                        pack_threads: 1,
+                        ..Default::default()
+                    },
+                    pool2.cpus(),
+                )
+                .unwrap();
+        }
         eng2.npu_prefill.as_mut().unwrap().copy_verify = true;
         eng2.npu_prefill.as_mut().unwrap().fully_resident_w4a8_moe = true;
         for pct in [100usize, 60] {
-            TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(pct))));
+            let _pct = MoePctGuard::set(pct);
             eng2.verify_copy_relaxed(&pool2, &tokens[..16], &[1.; 32][..16]);
             let mut min_cos = 1.0f64;
             let mut top1 = 0usize;
@@ -18410,7 +18448,6 @@ mod tests {
                 "native Q4_K pct={pct}: min_cos={min_cos:.6} top1={top1}/16"
             );
         }
-        TEST_NPU_MOE_PCT.with(|c| c.set(None));
     }
 
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]

@@ -5123,6 +5123,7 @@ impl Prefill {
         // Four sessions eliminated the W4A8 host bank, but slowed native
         // 1K serial prefill. Keep the native layout available for experiments.
         let w4a8 = w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
+        let w4a8_supported = w4a8 && backend.supports_moe_ffn_w4a8();
         let full_hot_override = match std::env::var("OXE_NPU_FULL_HOT").as_deref().map(str::trim) {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
@@ -5134,7 +5135,7 @@ impl Prefill {
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
         let snap_mini = plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus();
-        let spare = if snap_mini && w4a8 {
+        let spare = if snap_mini && w4a8_supported {
             multipd::surplus_decode(free, working).unwrap_or_default()
         } else {
             multipd::surplus(free, working).unwrap_or_default()
@@ -5150,7 +5151,7 @@ impl Prefill {
         } else {
             multipd::live_dma_budget().map(|bytes| bytes.min(spare))
         };
-        let mirror_bytes = (w4a8 && backend.supports_moe_ffn_w4a8()).then(|| {
+        let mirror_bytes = w4a8_supported.then(|| {
             estimate_moe_w4a8_weight_bytes(plan).saturating_add(estimate_dense_weight_bytes(
                 plan,
                 g,
@@ -5299,15 +5300,6 @@ impl Prefill {
         let pd_usage = Arc::new(PdUsage::new(ns));
         #[cfg(feature = "npu-device")]
         let guarded_dma = backend.name() == "device" && plan.desc.arch == "minicpm5_moe";
-        #[cfg(feature = "npu-device")]
-        if guarded_dma
-            && multipd::calibrated_x_plus()
-            && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off
-        {
-            pd_usage
-                .dma_host_reserve
-                .store(multipd::DECODE_PRESSURE_RESERVE, Ordering::Release);
-        }
         let mut backend = Box::new(BoundedBackend {
             inner: backend,
             usage: Arc::clone(&pd_usage),
@@ -5419,6 +5411,12 @@ impl Prefill {
         let moe_w4a8_supported = moe_supported && ctx.supports_moe_ffn_w4a8();
         let moe_w4a8_mode = w4a8_moe_prepare_mode();
         let moe_w4a8_active = moe_w4a8_supported && moe_w4a8_mode != oxn::wfmt::W4a8MoeMode::Off;
+        #[cfg(feature = "npu-device")]
+        if guarded_dma && multipd::calibrated_x_plus() && moe_w4a8_active {
+            pd_usage
+                .dma_host_reserve
+                .store(multipd::DECODE_PRESSURE_RESERVE, Ordering::Release);
+        }
         let moe_gather_rows_supported = moe_supported && ctx.supports_moe_ffn_gather_rows();
         // Native Q6_K dense FFN via `OXN_OP_MOE_FFN` (`MOE_KIND_Q6K_8X8`) is capped at `R_cap=8`
         // (`6x` weight re-streaming on long prompts) and disables Dense DualPipe, so when Wave 5

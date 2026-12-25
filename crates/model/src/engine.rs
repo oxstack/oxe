@@ -3867,6 +3867,32 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// True when resident MiniCPM5 W4A8 copy-verify MoE offload (`OXE_NPU_MOE_VERIFY=1`)
+    /// is armed and will dispatch for a linear copy burst of `n_tokens` rows.
+    #[inline]
+    pub fn resident_copy_verify_active(&self, n_tokens: usize) -> bool {
+        #[cfg(feature = "npu-prefill")]
+        {
+            (4..=MAX_LANES).contains(&n_tokens)
+                && self.npu_verify_req
+                && self.moe_fused
+                && !self.cfg.profile
+                && self.trace.is_none()
+                && self.plan.desc.arch == "minicpm5_moe"
+                && self.plan.desc.ff_shexp > 0
+                && self.plan.desc.n_recurrent() == 0
+                && self
+                    .npu_prefill
+                    .as_ref()
+                    .is_some_and(|p| p.resident_copy_ready(n_tokens))
+        }
+        #[cfg(not(feature = "npu-prefill"))]
+        {
+            let _ = n_tokens;
+            false
+        }
+    }
+
     /// True when Hexagon HMX dense speculative verify is armed for batches of width
     /// `>= NPU_DENSE_VERIFY_MIN_T` (used by `DFlash2Driver` to switch to HMX flat-tile Tree-DP).
     #[inline]
@@ -8827,18 +8853,7 @@ impl<'a> Engine<'a> {
             && !run.replay_router
             && run.multi_slot.is_none()
             && run.lane_offset == 0
-            && (4..=MAX_LANES).contains(&run.toks.len())
-            && self.npu_verify_req
-            && self.moe_fused
-            && !self.cfg.profile
-            && self.trace.is_none()
-            && self.plan.desc.arch == "minicpm5_moe"
-            && self.plan.desc.ff_shexp > 0
-            && self.plan.desc.n_recurrent() == 0
-            && self
-                .npu_prefill
-                .as_ref()
-                .is_some_and(|p| p.resident_copy_ready(run.toks.len()))
+            && self.resident_copy_verify_active(run.toks.len())
     }
 
     fn thread_run<const SHARD: bool, const CALIBRATE: bool>(

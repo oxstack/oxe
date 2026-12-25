@@ -2074,17 +2074,21 @@ impl OxeEngine {
                 && sched::calibrated_x_plus()
                 && self.eng.is_fast_mode()
                 && self.eng.relax_delta() > 0.0;
-            let (g, active) = if relaxed_copy || xplus_fast_copy {
-                self.eng.verify_copy_relaxed(vteam, &vt[..n], &surv[..n])
-            } else if self.fast_replay
-                && greedy
-                && prefer_wide
-                && (copy_src == model::dflash::LinearCopySource::WorkspaceSam || elite_dspark)
-            {
-                self.eng.verify_fast_replay(vteam, &vt[..n], &surv[..n])
-            } else {
-                self.eng.verify_copy(vteam, &vt[..n], &surv[..n])
-            };
+            let (g, active) =
+                if relaxed_copy || (xplus_fast_copy && self.eng.resident_copy_verify_active(n)) {
+                    self.eng.verify_copy_relaxed(vteam, &vt[..n], &surv[..n])
+                } else if xplus_fast_copy {
+                    self.eng
+                        .verify_with_survivals(vteam, &vt[..n], None, &surv[..n])
+                } else if self.fast_replay
+                    && greedy
+                    && prefer_wide
+                    && (copy_src == model::dflash::LinearCopySource::WorkspaceSam || elite_dspark)
+                {
+                    self.eng.verify_fast_replay(vteam, &vt[..n], &surv[..n])
+                } else {
+                    self.eng.verify_copy(vteam, &vt[..n], &surv[..n])
+                };
             d.recycler.observe_verify(&vt[..active], &g[..active]);
             d.ouroboros
                 .harvest_verify_linear(&vt[..active], &g[..active]);

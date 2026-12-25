@@ -7012,6 +7012,7 @@ impl Qwen4Experts {
     // Only thread zero changes the staging plan, after retiring all RPCs
     // from the previous group and before publishing the next claimed bitmap.
     #[cfg(feature = "npu-prefill")]
+    #[expect(clippy::too_many_arguments)]
     fn plan_hmx_group(
         &self,
         sh: &mut Shared,
