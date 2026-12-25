@@ -77,6 +77,7 @@ pub(crate) struct Controller {
     curves: [[Curve; 2]; 2],
     copy: bool,
     short_dspark: bool,
+    relaxed: bool,
     turbo: bool,
     full_hit: bool,
     planner: crate::spec_cost::Planner,
@@ -98,6 +99,7 @@ impl Controller {
             && engine.neural_copy_rounds().is_some())
         .then(|| {
             Box::new(Self {
+                relaxed: params.fast_mode.is_fast(),
                 turbo: params.fast_mode.is_turbo(),
                 short_dspark: allow_relaxed && engine.relaxed_ev_depth(),
                 ..Self::default()
@@ -113,10 +115,9 @@ impl Controller {
         past: usize,
         engine: &E,
     ) -> usize {
-        // A short local copy can end in the middle of an identifier.
-        // Stay below the six-token DSpark threshold that unlocks a
-        // full-width tree on the first probe after that copy.
-        let cap = if self.short_dspark && self.copy && past < 256 {
+        // A depth of six unlocks a full-width DSpark tree. Bound short
+        // relaxed probes and the first strict probe after a local copy.
+        let cap = if self.short_dspark && (self.copy || self.relaxed) && past < 256 {
             cap.min(5)
         } else {
             cap.min(MAX)
@@ -127,7 +128,7 @@ impl Controller {
         // Keep productive turbo blocks below the wide tree threshold.
         // A miss immediately returns control to the measured cost curve.
         if self.short_dspark && self.turbo && self.full_hit && past < 256 {
-            return cap.min(5);
+            return cap.min(4);
         }
         if self.planner.probe() {
             self.planner.rounds += 1;
@@ -203,15 +204,16 @@ mod tests {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
         let mut c = Controller {
             short_dspark: true,
+            relaxed: true,
             turbo: true,
             ..Controller::default()
         };
         c.plain(10.);
         c.observe(50, false, 3, 3, 3, 10.);
-        assert_eq!(c.priced(7, 54, &engine), 5);
+        assert_eq!(c.priced(7, 54, &engine), 4);
         assert_eq!(c.priced(2, 54, &engine), 2);
         c.observe(54, false, 5, 5, 4, 10.);
-        assert_eq!(c.priced(7, 59, &engine), 7);
+        assert_eq!(c.priced(7, 59, &engine), 1);
     }
 
     #[test]

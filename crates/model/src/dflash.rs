@@ -5237,12 +5237,12 @@ pub struct DsparkTreeDraft {
 }
 
 impl DsparkTreeDraft {
-    // Parents precede their children. Keep the anchor and a closed prefix.
-    // The parent row already predicts the control token, so the target
-    // still decides it and no speculative KV follows the boundary.
-    fn limit_before_control(&mut self, is_control: impl Fn(u32) -> bool) {
+    // Parents precede children. Keep the anchor and a closed prefix
+    // through the control row so the verifier can finish the block.
+    // The normal exact match still governs acceptance of that token.
+    fn limit_at_control(&mut self, is_control: impl Fn(u32) -> bool) {
         if let Some(end) = (1..self.len).find(|&i| is_control(self.tokens[i])) {
-            self.len = end;
+            self.len = end + 1;
         }
     }
 }
@@ -5254,12 +5254,12 @@ fn short_control_boundary_preserves_anchor_and_parent() {
         ..Default::default()
     };
     tree.tokens[..5].copy_from_slice(&[7, 1, 2, 7, 3]);
-    tree.limit_before_control(|id| id == 9);
+    tree.limit_at_control(|id| id == 9);
     assert_eq!(tree.len, 5);
-    tree.limit_before_control(|id| id == 7);
-    assert_eq!(tree.len, 3);
-    tree.limit_before_control(|id| id == 1);
-    assert_eq!(tree.len, 1);
+    tree.limit_at_control(|id| id == 7);
+    assert_eq!(tree.len, 4);
+    tree.limit_at_control(|id| id == 1);
+    assert_eq!(tree.len, 2);
 }
 
 impl Default for DsparkTreeDraft {
@@ -21637,7 +21637,7 @@ impl DFlash2Driver {
         self.step_with_control_boundary(eng, pool, verify_pool, x, extra_hints, out, false);
     }
 
-    /// Optionally stop the proposal before a predicted control token.
+    /// Optionally stop the proposal at a predicted control token.
     #[expect(clippy::needless_range_loop)]
     #[allow(clippy::too_many_arguments)]
     pub fn step_with_control_boundary<P: Team + ?Sized>(
@@ -22025,7 +22025,7 @@ impl DFlash2Driver {
         };
         let mut tree = sel.to_dspark_tree();
         if stop_at_control && !adaptive {
-            tree.limit_before_control(|id| eng.is_strict_token(id));
+            tree.limit_at_control(|id| eng.is_strict_token(id));
         }
 
         if tree.len <= 1 {

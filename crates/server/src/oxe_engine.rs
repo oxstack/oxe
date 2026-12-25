@@ -1780,15 +1780,14 @@ fn prefer_workspace_replay(
     replay && dense && pos < 256 && m2()
 }
 
-// A wider fast probe preserves productive short edit drafts. Restore
+// Give fast a longer observation window than turbo. Restore
 // full width when cumulative acceptance recovers or a copy takes over.
 fn short_draft_budget(offered: u64, accepted: u64, turbo: bool) -> usize {
-    if offered < 8 || accepted > offered / 2 {
-        usize::MAX
-    } else if turbo {
+    let window = if turbo { 8 } else { 12 };
+    if offered >= window && accepted <= offered / 2 {
         3
     } else {
-        4
+        usize::MAX
     }
 }
 
@@ -5763,10 +5762,10 @@ HugePages_Total:       0
     fn short_drafts_back_off_and_recover() {
         assert_eq!(short_draft_budget(7, 0, true), usize::MAX);
         assert_eq!(short_draft_budget(8, 4, true), 3);
-        assert_eq!(short_draft_budget(8, 4, false), 4);
-        assert_eq!(short_draft_budget(7, 2, false), usize::MAX);
-        assert_eq!(short_draft_budget(12, 4, false), 4);
-        assert_eq!(short_draft_budget(15, 6, false), 4);
+        assert_eq!(short_draft_budget(8, 4, false), usize::MAX);
+        assert_eq!(short_draft_budget(11, 2, false), usize::MAX);
+        assert_eq!(short_draft_budget(12, 4, false), 3);
+        assert_eq!(short_draft_budget(15, 7, false), 3);
         assert_eq!(short_draft_budget(15, 8, false), usize::MAX);
         assert_eq!(short_draft_budget(11, 7, false), usize::MAX);
     }
