@@ -20076,18 +20076,57 @@ mod w5c_tests {
             let c = seq.step(&pool, b);
             let toks = [3, a ^ 1, a, b, b ^ 1, c];
             let parents = [-1, 0, 0, 2, 1, 3];
-            // Full logits and relaxed verification must not use witnesses.
-            for relaxed in [false, true] {
+            // Full logits must not use witnesses.
+            {
                 let mut eng = engine();
                 eng.reject_witness = true;
                 eng.route_forest = false;
-                let _scope = relaxed.then(|| eng.argmax_head_scope());
-                if relaxed {
-                    eng.set_fast_config(0.5, 0., 0, false);
-                }
                 let (got, n) = eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
                 assert_eq!(n, 6);
                 assert!(!got[..n].contains(&u32::MAX));
+            }
+            // Relaxed argmax verification uses one-sided witnesses: unreachable
+            // branches may be pruned to u32::MAX, while every reachable lane on
+            // the accepted relaxed walk matches the witness-free run identically.
+            {
+                let mut ref_eng = engine();
+                ref_eng.reject_witness = false;
+                ref_eng.route_forest = false;
+                let _ref_scope = ref_eng.argmax_head_scope();
+                ref_eng.set_fast_config(0.5, 0., 0, false);
+                let (ref_got, ref_n) =
+                    ref_eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
+                assert_eq!(ref_n, 6);
+                assert!(!ref_got[..ref_n].contains(&u32::MAX));
+
+                let mut eng = engine();
+                eng.reject_witness = true;
+                eng.route_forest = false;
+                let _scope = eng.argmax_head_scope();
+                eng.set_fast_config(0.5, 0., 0, false);
+                let (got, n) = eng.verify_with_survivals(&pool, &toks, Some(&parents), &[1.; 6]);
+                assert!((1..=6).contains(&n));
+                let mut cur = 0usize;
+                loop {
+                    assert!(cur < n);
+                    assert_eq!(got[cur], ref_got[cur]);
+                    let (_, ref_val) = ref_eng.gather_argmax_val(cur);
+                    let (_, got_val) = eng.gather_argmax_val(cur);
+                    assert_eq!(got_val.to_bits(), ref_val.to_bits());
+                    let next = (cur + 1..6).find(|&child| {
+                        parents[child] == cur as i32
+                            && ref_eng
+                                .accepts_child(cur, child, toks[child], ref_got[cur], ref_val)
+                                .is_some()
+                    });
+                    let Some(child) = next else {
+                        break;
+                    };
+                    assert!(eng
+                        .accepts_child(cur, child, toks[child], got[cur], got_val)
+                        .is_some());
+                    cur = child;
+                }
             }
             for priced in [false, true] {
                 let fixed = engine();
