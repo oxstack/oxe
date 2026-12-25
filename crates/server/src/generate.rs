@@ -7085,7 +7085,9 @@ mod v055_ttft_tests {
         params.ephemeral = true;
         params.cache_prompt = false;
         params.spec_depth = None;
-        assert!(crate::ev_depth::Controller::for_request(&w.engine, &params, false).is_some());
+        assert!(
+            crate::ev_depth::Controller::for_request(&w.engine, &params, false, false).is_some()
+        );
         let priced = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
         params.spec_depth = Some(0);
         let plain = w.generate(&tok, &prompt, &params, &mut |_| true).unwrap();
