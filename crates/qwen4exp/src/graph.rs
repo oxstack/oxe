@@ -368,7 +368,7 @@ kernel_decls! {
     fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
-    fn fg_ctx_set_npu_verify_min_tokens(c: *mut FgCtx, min_tokens: c_int);
+    fn fg_ctx_set_npu_verify_min_tokens(c: *mut FgCtx, min_tokens: c_int, routed: c_int);
     fn fg_ctx_set_npu_limits(c: *mut FgCtx, max_act_bytes: usize, max_out_bytes: usize);
     fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_ctx_set_npu_hc_chain_fn(c: *mut FgCtx, f: Option<NpuHcChainFn>, ud: *mut c_void);
@@ -2695,10 +2695,17 @@ impl GraphCtx {
     pub unsafe fn set_npu_mm_fn(&mut self, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: usize) {
         fg_ctx_set_npu_mm_fn(self.c, f, ud, min_tokens as c_int)
     }
-    /// Set opt-in minimum verify width (`0` disables; `16` enables `M=16..31` async HMX overlap).
+    /// Set opt-in minimum verify width (`0` disables HMX verify).
     pub fn set_npu_verify_min_tokens(&mut self, min_tokens: usize) {
-        // SAFETY: valid context; plain scalar threshold update.
-        unsafe { fg_ctx_set_npu_verify_min_tokens(self.c, min_tokens as c_int) }
+        self.set_npu_verify(min_tokens, false);
+    }
+
+    /// Enable routed W4A8 overlap when the attached expert executor has W4A8 mirrors.
+    pub fn set_npu_verify(&mut self, min_tokens: usize, routed: bool) {
+        // SAFETY: valid context; scalar threshold and mode update.
+        unsafe {
+            fg_ctx_set_npu_verify_min_tokens(self.c, min_tokens as c_int, c_int::from(routed))
+        }
     }
     /// Set the NPU activation and output staging buffer size limits (bytes) used to guard dispatch.
     pub fn set_npu_limits(&mut self, max_act_bytes: usize, max_out_bytes: usize) {

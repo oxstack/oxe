@@ -163,7 +163,7 @@ pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option
             return None;
         }
         let leaf = root.join(path);
-        for dir in leaf.ancestors().take_while(|d| *d != root) {
+        for dir in leaf.ancestors().take_while(|d| d.starts_with(root)) {
             let max = match read_to_string(dir.join("memory.max")) {
                 Ok(v) => v,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -217,23 +217,33 @@ pub(super) fn live_dma_budget() -> Option<usize> {
     )
 }
 
-// Budget the full per-PD tier, including staging, dense weights and slab rounding.
+// A full W4A8 mirror needs the actual packed bytes, not four maximum
+// per-PD virtual address windows. Keep the native-weight budget rule, and
+// let the live allocators enforce the window, slots and pressure per mapping.
 #[cfg(any(feature = "npu-device", test))]
-fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
-    let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 4);
+pub(super) fn session_attempts(
+    budget: Option<usize>,
+    max_sessions: usize,
+    w4a8_mirror_bytes: Option<usize>,
+) -> impl Iterator<Item = usize> {
+    let budget = budget.unwrap_or_default();
+    let full = w4a8_mirror_bytes.map_or(0, |bytes| {
+        budget.saturating_sub(bytes) / super::MOE_PER_PD_STAGING_OVERHEAD_BYTES
+    });
+    let sessions = (budget / HOT_TIER_PD_CAP).max(full).clamp(1, max_sessions);
     (1..=sessions).rev()
 }
 
 #[cfg(any(feature = "npu-device", test))]
 pub(super) fn prepare<T, R>(
-    budget: Option<usize>,
+    attempts: impl Iterator<Item = usize>,
     initial: T,
     session_count: impl Fn(&T) -> usize,
     open: impl Fn(usize) -> Result<T, String>,
     build: impl Fn(T) -> Result<R, String>,
 ) -> Result<R, String> {
     let mut initial = Some(initial);
-    for sessions in session_attempts(budget) {
+    for sessions in attempts {
         let backend = match initial.take() {
             Some(backend) if session_count(&backend) == sessions => Ok(backend),
             previous => {
@@ -254,6 +264,11 @@ pub(super) fn prepare<T, R>(
         }
     }
     unreachable!("at least one PD is attempted");
+}
+
+pub(super) fn calibrated_x_plus() -> bool {
+    std::fs::read("/proc/device-tree/compatible")
+        .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100"))
 }
 
 // On X Plus the primary PD starts failing mappings around 2320 MiB.
@@ -377,23 +392,29 @@ mod tests {
             )
         };
         assert_eq!(
-            session_attempts(budget(16, 0, 0)).collect::<Vec<_>>(),
+            session_attempts(budget(16, 0, 0), 4, None).collect::<Vec<_>>(),
             [3, 2, 1]
         );
         assert_eq!(
-            session_attempts(budget(12, 0, 0)).collect::<Vec<_>>(),
+            session_attempts(budget(12, 0, 0), 4, None).collect::<Vec<_>>(),
             [2, 1]
         );
         assert_eq!(
-            session_attempts(budget(32, 7, 0)).collect::<Vec<_>>(),
+            session_attempts(budget(32, 7, 0), 4, None).collect::<Vec<_>>(),
             [2, 1]
         );
-        assert_eq!(session_attempts(budget(32, 1, 0)).collect::<Vec<_>>(), [1]);
-        assert_eq!(session_attempts(budget(3, 12, 12)).collect::<Vec<_>>(), [1]);
-        assert_eq!(session_attempts(None).collect::<Vec<_>>(), [1]);
+        assert_eq!(
+            session_attempts(budget(32, 1, 0), 4, None).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(
+            session_attempts(budget(3, 12, 12), 4, None).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(session_attempts(None, 4, None).collect::<Vec<_>>(), [1]);
         // System DMA heap ignores low CmaFree (movable page cache in CMA) and budgets by MemAvailable.
         assert_eq!(
-            session_attempts(sys_heap_budget(21, 2, 0)).collect::<Vec<_>>(),
+            session_attempts(sys_heap_budget(21, 2, 0), 4, None).collect::<Vec<_>>(),
             [4, 3, 2, 1]
         );
         assert_eq!(sys_heap_budget(21, 2, 0), Some(17 << 30));
@@ -420,7 +441,7 @@ mod tests {
         };
         let attempts = std::cell::RefCell::new(Vec::new());
         let backend = prepare(
-            Some(3 * HOT_TIER_PD_CAP),
+            session_attempts(Some(3 * HOT_TIER_PD_CAP), 4, None),
             open(1).unwrap(),
             |b| b.count,
             open,
@@ -441,12 +462,29 @@ mod tests {
     }
 
     #[test]
+    fn w4a8_uses_packed_bytes_and_staging_for_session_admission() {
+        let mirror = (7 << 30) + (128 << 20);
+        let stage = super::super::MOE_PER_PD_STAGING_OVERHEAD_BYTES;
+        let full = mirror + 4 * stage;
+        assert!(full < 4 * HOT_TIER_PD_CAP);
+        let attempts =
+            |free, max| session_attempts(Some(free), max, Some(mirror)).collect::<Vec<_>>();
+        assert_eq!(attempts(full, 4), [4, 3, 2, 1]);
+        assert_eq!(attempts(full - 1, 4), [3, 2, 1]);
+        assert_eq!(attempts(full, 3), [3, 2, 1]);
+        assert_eq!(attempts(mirror - 1, 4), [2, 1]);
+    }
+
+    #[test]
     fn fourth_session_requires_a_full_tier_and_leaves_command_headroom() {
         assert_eq!(
-            session_attempts(Some(4 * HOT_TIER_PD_CAP - 1)).next(),
+            session_attempts(Some(4 * HOT_TIER_PD_CAP - 1), 4, None).next(),
             Some(3)
         );
-        assert_eq!(session_attempts(Some(4 * HOT_TIER_PD_CAP)).next(), Some(4));
+        assert_eq!(
+            session_attempts(Some(4 * HOT_TIER_PD_CAP), 4, None).next(),
+            Some(4)
+        );
         let mut layers = [0; 4];
         for layer in 1..28 {
             layers[contiguous_session_for_block(layer, 28, 4)] += 1;

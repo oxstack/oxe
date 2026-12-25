@@ -1048,8 +1048,11 @@ impl OxeEngine {
                 let has_moe = self.eng.plan.desc.has_moe_ffn();
                 let est_dense_bytes =
                     model::npu_prefill::estimate_dense_weight_bytes(self.eng.plan, &g, weights);
-                let probe =
-                    model::npu_prefill::default_device_session_probe(has_moe, est_dense_bytes);
+                let probe = model::npu_prefill::device_session_probe(
+                    has_moe,
+                    est_dense_bytes,
+                    model::npu_prefill::estimate_moe_w4a8_weight_bytes(self.eng.plan),
+                );
                 let start_ns = probe[0];
                 if start_ns > 1 {
                     let reason = if has_moe {

@@ -38,17 +38,24 @@ OXE_FUNC_END(\name)
 
 // The x8 packing places 8 bytes per row in each stripe. Compare
 // two-row D pairs (join before SDOT) with four-row Q pairs.
-// Only use non-temporal hints on single-use code planes.
+// Linux production kernels keep expert panels temporal for reuse across tokens.
+#if defined(WAVE13_TEST) || !defined(__linux__)
+#define OXE_W13_PAIR ldnp
+#define OXE_W13_PREFETCH pldl1strm
+#else
+#define OXE_W13_PAIR ldp
+#define OXE_W13_PREFETCH pldl1keep
+#endif
 .macro cold a,b,base,off,tmp=23
 .if rows == 2
-    ldnp d\a,d\tmp,[\base,#\off]
+    OXE_W13_PAIR d\a,d\tmp,[\base,#\off]
     ins v\a\().d[1],v\tmp\().d[0]
-    ldnp d\b,d\tmp,[\base,#(\off+16)]
+    OXE_W13_PAIR d\b,d\tmp,[\base,#(\off+16)]
     ins v\b\().d[1],v\tmp\().d[0]
 .elseif rows == 0
     ldp q\a,q\b,[\base,#\off]
 .else
-    ldnp q\a,q\b,[\base,#\off]
+    OXE_W13_PAIR q\a,q\b,[\base,#\off]
 .endif
 .endm
 
@@ -138,7 +145,7 @@ start \name,\fixed
     add x6,x5,#4
     add x7,x6,#32
 .if \fixed
-    prfm pldl1strm,[x2,#2304]
+    prfm OXE_W13_PREFETCH,[x2,#2304]
     .if block13
     mov v0.16b,v13.16b
     .else
@@ -186,15 +193,15 @@ start \name,\fixed
     stripe5 192
 .else
 .if rows == 0
-    prfm pldl1strm,[x8,#1152]
+    prfm OXE_W13_PREFETCH,[x8,#1152]
 .endif
 .if \fixed
-    prfm pldl1strm,[x8,#2304]
+    prfm OXE_W13_PREFETCH,[x8,#2304]
 .endif
     stripe 0
     stripe 64
 .if \fixed
-    prfm pldl1strm,[x8,#2432]
+    prfm OXE_W13_PREFETCH,[x8,#2432]
 .endif
     stripe 128
     stripe 192
@@ -396,8 +403,8 @@ start \name,\fixed
 .rept (1+\fixed)
 2:
 .if \fixed
-    prfm pldl1strm,[x2,#3360]
-    prfm pldl1strm,[x2,#3488]
+    prfm OXE_W13_PREFETCH,[x2,#3360]
+    prfm OXE_W13_PREFETCH,[x2,#3488]
 .endif
     add x6,x2,#144
     add x7,x2,#1168
@@ -424,21 +431,21 @@ start \name,\fixed
     // displacements in the paired loads and advance only between halves.
     .irp half,0,1
 .if \fixed
-    prfm pldl1strm,[x2,#(3616+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(3616+768*\half)]
 .endif
     sixgroup 0,0,0
 .if \fixed
-    prfm pldl1strm,[x2,#(3744+768*\half)]
-    prfm pldl1strm,[x2,#(3872+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(3744+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(3872+768*\half)]
 .endif
     sixgroup 0,128,128
 .if \fixed
-    prfm pldl1strm,[x2,#(4000+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(4000+768*\half)]
 .endif
     sixgroup 2,256,0
 .if \fixed
-    prfm pldl1strm,[x2,#(4128+768*\half)]
-    prfm pldl1strm,[x2,#(4256+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(4128+768*\half)]
+    prfm OXE_W13_PREFETCH,[x2,#(4256+768*\half)]
 .endif
     sixgroup 2,384,128
     .if \half == 0
@@ -500,3 +507,6 @@ finish13 \name,\fixed
 
 OXE_STACK_NOTE
 #endif
+
+#undef OXE_W13_PAIR
+#undef OXE_W13_PREFETCH

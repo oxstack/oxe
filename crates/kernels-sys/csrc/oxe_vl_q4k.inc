@@ -158,10 +158,10 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_body(int n, float * s0, const void * vx, con
     const block_q4_Kx8 * w_base = (const block_q4_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     if (total_blocks > 1) {
-        oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + 1);
+        oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + 1);
     }
     if (nb <= 2 && total_blocks > 2) {
-        oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + 2);
+        oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + 2);
     }
     for (int x = 0; x < ng; x++) {
         const block_q4_Kx8 * w = w_base + (size_t) x * nb;
@@ -171,10 +171,10 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_body(int n, float * s0, const void * vx, con
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 2 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + idx + 2);
+                oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + idx + 2);
             }
             if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
+                oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             const float32x4_t q8_d       = vdupq_n_f32(y0[b].d);
             const float32x4_t sb_scale_0 = vmulq_f32(vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d)),     q8_d);
@@ -294,10 +294,10 @@ OXE_VL_INLINE void oxe_vl_q4k_run_body(int n, float * const * s, const void * vx
     const block_q4_Kx8 * w_base = (const block_q4_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     if (total_blocks > 1) {
-        oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + 1);
+        oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + 1);
     }
     if (nb <= 2 && total_blocks > 2) {
-        oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + 2);
+        oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + 2);
     }
     for (int x = 0; x < ng; x++) {
         const block_q4_Kx8 * w = w_base + (size_t) x * nb;
@@ -319,10 +319,10 @@ OXE_VL_INLINE void oxe_vl_q4k_run_body(int n, float * const * s, const void * vx
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (idx + 2 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + idx + 2);
+                oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + idx + 2);
             }
             if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
+                oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             if constexpr (NP == 4) {
                 // Keep accf_mem in L1 stack across the per-q sub-block loops (loaded/stored once per block b).
@@ -592,10 +592,10 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
     const block_q4_Kx8 * w_base = (const block_q4_Kx8 *) vx;
     const size_t total_blocks = (size_t) ng * nb;
     if (!Fused && total_blocks > 1) {
-        oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + 1);
+        oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + 1);
     }
     if (nb <= 2 && total_blocks > 2) {
-        oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + 2);
+        oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + 2);
     }
     const int groups = Fused ? gu->blocks * 64 : ng;
     for (int group = 0; group < groups; ++group) {
@@ -610,10 +610,10 @@ OXE_VL_INLINE void oxe_vl_q4k_run_wide_body(int n, float * const * s, const void
         for (int b = 0; b < nb; b++) {
             const size_t idx = (size_t) x * nb + b;
             if (!Fused && idx + 2 < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + idx + 2);
+                oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + idx + 2);
             }
             if (nb <= 2 && b == 0 && (size_t) (x + 2) * nb < total_blocks) {
-                oxe_vl_prfm_block_strm<sizeof(block_q4_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
+                oxe_vl_prfm_weight_block<sizeof(block_q4_Kx8), 256>(w_base + (size_t) (x + 2) * nb);
             }
             asm volatile("" : "+m"(accf_mem));
             const float32x4_t wd0 = vcvt_f32_f16(vld1_f16((const __fp16 *) w[b].d));

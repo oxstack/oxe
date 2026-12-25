@@ -3606,7 +3606,7 @@ impl Qwen4Engine {
                 } else {
                     0
                 };
-                ctx.set_npu_verify_min_tokens(verify_min);
+                ctx.set_npu_verify(verify_min, npu.moe_w4a8_active());
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -4621,7 +4621,10 @@ impl Qwen4Engine {
                 self.fast_npu_verify
                     .resolve(npu.verify_hmx_min_tokens(), fast_active)
             });
-            self.ctx.set_npu_verify_min_tokens(verify_min);
+            self.ctx.set_npu_verify(verify_min, self.fast_w4a8);
+            if let Some(experts) = &self._experts {
+                experts.set_allow_routed_w4a8(self.fast_w4a8);
+            }
         }
     }
 

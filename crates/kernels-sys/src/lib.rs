@@ -1153,8 +1153,8 @@ pub unsafe fn try_k4_v6(
     false
 }
 
-/// Decode one routed expert. Multi-expert tensors approximate the cold streams
-/// measured in Wave 13. Dense projections and shared experts use the usual path.
+/// Decode one routed expert using the narrow packed-panel kernel when supported.
+/// Dense projections and shared experts use the general projection path.
 ///
 /// # Safety
 /// Same packed matrix, activation and output requirements as [`gemv_1lane_raw`].
