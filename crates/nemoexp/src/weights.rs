@@ -1149,7 +1149,7 @@ impl Matrix {
             return true;
         }
         if !matches!(self.kind, Kind::Bfloat | Kind::Half)
-            || !matches!(x.len(), 1 | 4 | 8)
+            || x.is_empty()
             || y.len() < x.len()
             || k == 0
             || !k.is_multiple_of(16)
@@ -1160,15 +1160,19 @@ impl Matrix {
         let stride = self.cols.checked_mul(2).expect("16-bit row size");
         let row = &self.data[i.checked_mul(stride).expect("16-bit row offset")..][..stride];
         let out = &mut y[..x.len()];
-        if x.len() == 1 {
+        let tail = x.len() / 4 * 4;
+        if tail < x.len() {
             let dot = if self.kind == Kind::Half {
                 nemo_native_f16
             } else {
                 nemo_native_bf16
             };
             // SAFETY: each group reads 16 weights and 16 activation floats.
-            out[0] = unsafe { dot(row.as_ptr(), x[0].as_ptr(), k / 16) };
-        } else {
+            for (dst, lane) in out[tail..].iter_mut().zip(&x[tail..]) {
+                *dst = unsafe { dot(row.as_ptr(), lane.as_ptr(), k / 16) };
+            }
+        }
+        if tail > 0 {
             let dot = if self.kind == Kind::Half {
                 nemo_native_f16_four
             } else {
@@ -1189,6 +1193,7 @@ impl Matrix {
         if w.len() == self.cols && self.native_projection(i, self.cols, x, y) {
             return;
         }
+        sched::forbid_fallback("Nano scalar native projection");
         self.row(i, w);
         for (dst, v) in y.iter_mut().zip(x) {
             *dst = Self::native_dot(w, v);

@@ -1653,11 +1653,7 @@ impl Cache {
         let submit = |id, slot| self.stage_route(b, id, experts, slot, tx.clone());
         let zipped = resident.iter().any(|&id| !self.resident(b, id));
         let active = cold.len().min(budget - usize::from(zipped));
-        let parallel = active > 1
-            && rayon::current_num_threads() > 1
-            && cold
-                .iter()
-                .all(|&id| usize::from(ends[id + 1] - ends[id]) <= mxfp4::GROUP);
+        let parallel = active > 1 && rayon::current_num_threads() > 1;
         let mut staging = self.staging.lock().map_err(|_| "Nano staging poisoned")?;
         let total = cold.len();
         let issued = queue.pending();

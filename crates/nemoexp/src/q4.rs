@@ -87,7 +87,7 @@ fn apply(input: &Shared<'_>, w: &[u8], rows: usize) -> Batch {
 // crossover for other shapes.
 #[cfg(target_arch = "aarch64")]
 fn split_sdot(rows: usize, blocks: usize) -> bool {
-    cfg!(nemo_q4_asm) && matches!((rows, blocks), (768 | 3072 | 12288, 96) | (3072, 24))
+    cfg!(nemo_q4_asm) && rows >= 4 && blocks > 0
 }
 
 pub fn project<const Q5: bool>(
@@ -106,7 +106,7 @@ pub fn project<const Q5: bool>(
             2 => return i8mm::run::<Q5, 1>(input.rotated(), k, w, rows, buffers),
             3 | 4 => return i8mm::run::<Q5, 2>(input.rotated(), k, w, rows, buffers),
             5 | 6 => return i8mm::run::<Q5, 3>(input.rotated(), k, w, rows, buffers),
-            7..=16 => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
+            7.. => return i8mm::run::<Q5, 4>(input.rotated(), k, w, rows, buffers),
             _ => {}
         }
     }
@@ -248,11 +248,7 @@ impl<const B: usize> Inputs<'_, B> {
         // Check all activation lengths once, outside the K loop.
         let inputs = self.0.map(|x| &x[..tiles.len()]);
         #[cfg(nemo_q4_asm)]
-        if matches!(B, 1 | 2)
-            && bias.len() >= k
-            && matches!(k, 24 | 96)
-            && split_sdot(w.len() / (k * BYTES), k)
-        {
+        if matches!(B, 1 | 2) && bias.len() >= k && k > 0 && split_sdot(w.len() / (k * BYTES), k) {
             const { assert!(size_of::<Block>() == 36 && std::mem::offset_of!(Block, scale) == 32) };
             unsafe extern "C" {
                 fn nemo_q4_b1(

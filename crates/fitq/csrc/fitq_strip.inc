@@ -135,6 +135,10 @@ Lphase:
  add x1,x20,x25
 #endif
 Ltile:
+#ifdef __linux__
+ prfm pldl1strm,[x28,#1152]
+ prfm pldl1strm,[x28,#1408]
+#endif
  mov x0,x28
  mov x2,x16
  blr x27

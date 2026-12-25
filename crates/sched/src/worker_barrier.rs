@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 /// the size only after every participant has left the previous round.
 #[derive(Default)]
 pub struct WorkerBarrier {
-    arrived: AtomicUsize,
-    generation: AtomicU32,
+    arrived: super::Padded<AtomicUsize>,
+    generation: super::Padded<AtomicU32>,
 }
 
 impl WorkerBarrier {

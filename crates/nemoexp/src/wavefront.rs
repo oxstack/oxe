@@ -274,6 +274,10 @@ impl ReturnPath {
         rpc(std::thread::Builder::new()
             .name("nano-ring-return".into())
             .spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Ok(Some(mask)) = crate::affinity::Mask::io() {
+                    let _ = mask.pin();
+                }
                 while commands.recv().is_ok() {
                     let frame = link.recv();
                     let done = matches!(frame, Err(_) | Ok(Close));

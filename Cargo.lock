@@ -1001,6 +1001,7 @@ dependencies = [
  "half",
  "libc",
  "memmap2",
+ "sched",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
@@ -2013,6 +2014,7 @@ dependencies = [
  "gguf",
  "int8-gemm",
  "oxe-forge",
+ "sched",
 ]
 
 [[package]]
@@ -2833,6 +2835,7 @@ dependencies = [
  "libc",
  "oxe-core",
  "oxn",
+ "sched",
  "sha2 0.10.9",
  "tempfile",
 ]

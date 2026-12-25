@@ -39,7 +39,7 @@ use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd};
 use std::os::raw::c_int;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2500,29 +2500,85 @@ impl<T> std::ops::Deref for Line<T> {
 
 #[derive(Default)]
 struct SpinBarrier {
-    count: Line<AtomicU64>,
-    gen: Line<AtomicU64>,
+    count: Line<AtomicU32>,
+    gen: Line<AtomicU32>,
+    waiters: Line<AtomicU32>,
 }
 impl SpinBarrier {
-    fn wait(&self, nth: usize) {
+    #[inline]
+    fn finish_arrive(&self, g: u32) {
+        self.count.store(0, Relaxed);
+        self.gen.store(g.wrapping_add(1), SeqCst);
+        #[cfg(target_os = "linux")]
+        if self.waiters.load(SeqCst) > 0 {
+            // SAFETY: `self.gen.0` is a valid, aligned `u32` owned by `&self`.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_futex,
+                    &self.gen.0 as *const AtomicU32,
+                    libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+                    i32::MAX,
+                    std::ptr::null::<libc::timespec>(),
+                    std::ptr::null::<u32>(),
+                    0i32,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn wait_park(&self, nth: usize, spin_cap: u32) {
         if nth <= 1 {
             return;
         }
         let g = self.gen.load(Acquire);
         if self.count.fetch_add(1, AcqRel) as usize + 1 == nth {
-            self.count.store(0, Relaxed);
-            self.gen.fetch_add(1, Release);
+            self.finish_arrive(g);
         } else {
             let mut spins = 0u32;
             while self.gen.load(Acquire) == g {
-                spins += 1;
-                if spins < 4096 {
+                if spins < spin_cap {
+                    spins += 1;
                     std::hint::spin_loop();
                 } else {
-                    std::thread::yield_now();
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.waiters.fetch_add(1, SeqCst);
+                        if self.gen.load(SeqCst) == g {
+                            // SAFETY: `self.gen.0` is a valid, aligned `u32`; wakes on `FUTEX_WAKE_PRIVATE`.
+                            unsafe {
+                                libc::syscall(
+                                    libc::SYS_futex,
+                                    &self.gen.0 as *const AtomicU32,
+                                    libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                                    g,
+                                    std::ptr::null::<libc::timespec>(),
+                                    std::ptr::null::<u32>(),
+                                    0i32,
+                                );
+                            }
+                        }
+                        self.waiters.fetch_sub(1, Relaxed);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        if spins < spin_cap.saturating_add(2048) {
+                            spins += 1;
+                            std::thread::yield_now();
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(20));
+                        }
+                    }
                 }
             }
         }
+    }
+
+    #[inline]
+    fn wait(&self, nth: usize) {
+        // Give short CPU projection phases the original spin budget.
+        // HMX waits call wait_park directly with a much shorter budget.
+        self.wait_park(nth, 4096);
     }
 }
 
@@ -2663,6 +2719,8 @@ pub enum WarmStepStatus {
 pub(crate) struct PrewarmCtl {
     #[cfg(target_os = "linux")]
     collapse: Mutex<Option<sched::thp::Worker>>,
+    #[cfg(target_os = "linux")]
+    streamed_x_plus: bool,
     pauses: AtomicUsize,
     stop: AtomicBool,
     in_step: AtomicBool,
@@ -2681,6 +2739,8 @@ impl PrewarmCtl {
         Self {
             #[cfg(target_os = "linux")]
             collapse: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            streamed_x_plus: false,
             pauses: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
@@ -3415,7 +3475,7 @@ fn place_io_override(t: &mut io::IoTuning, allowed: &[usize], compute: &[usize])
         t.cpus = expert_io_cpus(allowed, compute);
         t.cpus.truncate(workers);
     }
-    if t.cpus.is_empty() {
+    if expert_io_cpus(allowed, compute).len() <= 1 {
         t.idle_spins = 0;
         t.sqpoll = false;
     }
@@ -3426,8 +3486,9 @@ fn place_io_override(t: &mut io::IoTuning, allowed: &[usize], compute: &[usize])
 
 fn place_expert_io(t: &mut io::IoTuning, spare: Vec<usize>, resident: bool) {
     // Full capacity still needs demand reads during warmup and after eviction.
-    // Park immediately on the queue condition variable between bursts.
-    if resident || spare.is_empty() {
+    // Also park immediately when <= 1 spare core exists (typically CPU 0, shared
+    // with Linux IRQs, FastRPC, and PLE I/O) so oxf-io never spins on a shared core.
+    if resident || spare.len() <= 1 {
         t.idle_spins = 0;
         t.sqpoll = false;
     }
@@ -3451,7 +3512,7 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
     ) -> Result<Box<Self>, String> {
-        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[])
+        Self::open_for_executor(weights, model_path, kv_budget_bytes, &[], None)
     }
 
     /// Open with the persistent graph team's CPU reservation.
@@ -3460,12 +3521,14 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
     ) -> Result<Box<Self>, String> {
         Self::open_inner(
             weights,
             model_path,
             kv_budget_bytes,
             compute,
+            streamed_width,
             #[cfg(feature = "npu-prefill")]
             None,
         )
@@ -3483,7 +3546,7 @@ impl Qwen4Experts {
         kv_budget_bytes: u64,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, &[], npu)
+        Self::open_inner(weights, model_path, kv_budget_bytes, &[], None, npu)
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -3492,9 +3555,17 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
         npu: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
-        Self::open_inner(weights, model_path, kv_budget_bytes, compute, npu)
+        Self::open_inner(
+            weights,
+            model_path,
+            kv_budget_bytes,
+            compute,
+            streamed_width,
+            npu,
+        )
     }
 
     #[cfg_attr(feature = "npu-prefill", expect(clippy::manual_checked_ops))]
@@ -3503,6 +3574,7 @@ impl Qwen4Experts {
         model_path: &Path,
         kv_budget_bytes: u64,
         compute: &[usize],
+        streamed_width: Option<usize>,
         #[cfg(feature = "npu-prefill")] npu_opt: Option<&crate::npu_prefill::Qwen4NpuPrefill>,
     ) -> Result<Box<Self>, String> {
         let mut by_name = std::collections::HashMap::with_capacity(weights.tensors.len());
@@ -3975,6 +4047,11 @@ impl Qwen4Experts {
         debug_assert_eq!(aoff, arena_bytes);
 
         let io = Arc::new(IoQueue::new());
+        // Reserve I/O cores only after the actual expert quota is known.
+        let compute = match streamed_width {
+            Some(n) if quota < EXPERTS => &compute[..n.min(compute.len())],
+            _ => compute,
+        };
         let io_tuning = match std::env::var("OXF_IO") {
             Ok(_) => {
                 let mut t = io::IoTuning::flash_from_env()
@@ -3999,8 +4076,14 @@ impl Qwen4Experts {
                     ..Default::default()
                 };
                 if cfg!(target_os = "linux") {
-                    let spare = expert_io_cpus(&sched::online_allowed_cpus(), compute);
+                    let allowed = sched::online_allowed_cpus();
+                    let spare = expert_io_cpus(&allowed, compute);
                     place_expert_io(&mut t, spare, quota >= EXPERTS);
+                    if t.cpus.is_empty() {
+                        if let Some(&svc_cpu) = allowed.first() {
+                            t.cpus.push(svc_cpu);
+                        }
+                    }
                 } else {
                     let workers = std::thread::available_parallelism()
                         .map_or(1, |n| (n.get() / 2).clamp(1, io::MAX_WORKERS));
@@ -4126,7 +4209,11 @@ impl Qwen4Experts {
             sidecar_fd: sidecar.into_raw_fd(),
             io,
             io_thread: Some(io_thread),
-            prewarm: Arc::new(PrewarmCtl::new()),
+            prewarm: Arc::new(PrewarmCtl {
+                #[cfg(target_os = "linux")]
+                streamed_x_plus: streamed_width.is_some() && quota < EXPERTS,
+                ..PrewarmCtl::new()
+            }),
             prewarm_thread: None,
             sh: UnsafeCell::new(Shared {
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -4460,6 +4547,12 @@ impl Qwen4Experts {
     #[cfg(target_os = "linux")]
     fn collapse_preloaded(&self, pools: &[LayerPool]) {
         let Some(arena) = &self._arena else { return };
+        // Avoid competing with both NVMe readers for a rotating partial cache.
+        if self.prewarm.streamed_x_plus
+            && !std::env::var("OXE_THP_COLLAPSE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("on"))
+        {
+            return;
+        }
         let mut worker = self.prewarm.collapse.lock().unwrap();
         let bytes = pools.iter().map(|p| (p.main_n - p.hot_n) * p.slot).sum();
         if worker.is_some() || !sched::thp::enabled(bytes) {
@@ -5387,7 +5480,8 @@ impl Qwen4Experts {
             if spins < 64 {
                 std::hint::spin_loop();
             } else {
-                // Yield the core immediately so the io_uring worker thread is never starved on 8-core CPUs.
+                // A timer sleep adds wakeup latency to every cold expert. Yield
+                // to the I/O worker and recheck as soon as it releases the CPU.
                 std::thread::yield_now();
                 if spins.is_multiple_of(256) && t0.elapsed() > WAIT_TIMEOUT {
                     panic!("qwen4_experts: timed out waiting for expert read");
@@ -7152,7 +7246,9 @@ impl Qwen4Experts {
                 }
             }
         }
-        self.barrier.wait(nth);
+        // Thread 0 blocks in wait_moe_ffn() for Hexagon HMX completion; park peers
+        // quickly on futex instead of burning 100% CPU in spin/yield during HMX wait.
+        self.barrier.wait_park(nth, 64);
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
@@ -7178,6 +7274,7 @@ impl Qwen4Experts {
         self.barrier.wait(nth);
         if w.failed.load(Acquire) {
             if ith == 0 {
+                sched::forbid_fallback("Qwen4 HMX MoE wave");
                 eprintln!("qwen4-npu: recomputing MoE wave {idx} on CPU");
             }
             let entries = &sh.b_wave_entries[group % 2];
@@ -9747,16 +9844,9 @@ pub fn moe_split_identity(setting: Option<&str>, nth: usize) -> String {
 
 #[cfg(feature = "npu-prefill")]
 #[inline]
-fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, nth: usize) -> usize {
-    // HMX and CPU experts use different arithmetic. Preserve the original
-    // targets unless the caller explicitly requests the eight-worker policy.
-    let fixed = env_val.map(str::trim) == Some("stable");
-    let default_pct = match (overlap, fixed || nth <= 8) {
-        (true, true) => 86,
-        (true, false) => 80,
-        (false, true) => 72,
-        (false, false) => 60,
-    };
+fn resolve_moe_pct(env_val: Option<&str>, overlap: bool, _nth: usize) -> usize {
+    // Keep the same CPU/HMX arithmetic split as the worker count changes.
+    let default_pct = if overlap { 86 } else { 72 };
     env_val
         .and_then(|s| s.trim().parse::<usize>().ok())
         .map(|p| p.clamp(1, 100))
@@ -11911,7 +12001,7 @@ mod placement_tests {
                 place_expert_io(&mut t, spare.clone(), resident);
                 assert_eq!(t.workers(), spare.len().max(1));
                 assert_eq!(t.cpus, spare);
-                if resident || spare.is_empty() {
+                if resident || spare.len() <= 1 {
                     assert_eq!(t.idle_spins, 0);
                     assert!(!t.sqpoll);
                 } else {
@@ -14825,12 +14915,12 @@ mod tests {
         // The compatibility default and fixed policy must have distinct
         // identities exactly when their arithmetic differs.
         assert_eq!(moe_split_identity(None, 8), "86/72");
-        assert_eq!(moe_split_identity(None, 12), "80/60");
+        assert_eq!(moe_split_identity(None, 12), "86/72");
         assert_eq!(moe_split_identity(Some("75"), 12), "75/75");
         assert_eq!(resolve_moe_pct(None, true, 8), 86);
-        assert_eq!(resolve_moe_pct(None, true, 12), 80);
+        assert_eq!(resolve_moe_pct(None, true, 12), 86);
         assert_eq!(resolve_moe_pct(None, false, 8), 72);
-        assert_eq!(resolve_moe_pct(None, false, 12), 60);
+        assert_eq!(resolve_moe_pct(None, false, 12), 72);
         assert_eq!(resolve_moe_pct(Some("75"), true, 8), 75);
         assert_eq!(resolve_moe_pct(Some("0"), true, 8), 1);
         assert_eq!(resolve_moe_pct(Some("150"), false, 12), 100);

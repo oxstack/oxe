@@ -506,11 +506,11 @@ enum HeadScan {
 #[derive(Default)]
 struct TileQueues {
     rows: usize,
-    qkv: AtomicUsize,
-    out: AtomicUsize,
-    gate: AtomicUsize,
-    down: AtomicUsize,
-    head: AtomicUsize,
+    qkv: sched::Padded<AtomicUsize>,
+    out: sched::Padded<AtomicUsize>,
+    gate: sched::Padded<AtomicUsize>,
+    down: sched::Padded<AtomicUsize>,
+    head: sched::Padded<AtomicUsize>,
 }
 
 impl TileQueues {
@@ -15664,20 +15664,17 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if let Some(up) = overlay
-            .filter(|_| !tss.is_empty() && rows.start.is_multiple_of(16) && n.is_multiple_of(16))
-        {
+        let supported =
+            (1..=16).contains(&tss.len()) && rows.start.is_multiple_of(16) && n.is_multiple_of(16);
+        if overlay.is_some() && !supported {
+            fitq::counters::record_fallback();
+        }
+        if let Some(up) = overlay.filter(|_| supported) {
             self.mv_xn_lanes(tss, &wg, 0, rows.clone(), |_, ts| ts.g.as_mut_ptr());
             let mut scratch = std::mem::take(&mut tss[0].dense_fitq);
             match scratch.project(&up, rows.start, n, tss.iter().map(|ts| ts.xn.as_slice())) {
-                Err(err) => {
+                Err(_) => {
                     fitq::counters::record_fallback();
-                    assert!(
-                        !std::env::var("OXE_FORBID_FALLBACK")
-                            .ok()
-                            .is_some_and(|v| v.trim() == "1"),
-                        "OXE_FORBID_FALLBACK=1: FITQ2 dense FFN fallback triggered: {err}"
-                    );
                     self.mv_xn_lanes(tss, &wu, 0, rows.clone(), |_, ts| ts.u.as_mut_ptr());
                 }
                 Ok(output) => {

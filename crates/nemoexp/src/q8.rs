@@ -377,9 +377,8 @@ impl<const B: usize> QuantizedBatch<'_, B> {
         let tiles = w.codes[row * k..][..4 * k].as_chunks::<4>().0;
         let peaks = w.peaks[row * k..][..4 * k].as_chunks::<4>().0;
         // M1 and M2 approach parity with the original kernel once weights stream from DRAM.
-        // Limit them to the measured 3072 x 3072 code footprint.
         #[cfg(nemo_asm)]
-        if ASM && k > 0 && matches!(B, 1 | 2 | 4..=8) && (B > 2 || w.codes.len() <= 3072 * 96) {
+        if ASM && k > 0 && matches!(B, 1..=8) {
             macro_rules! declare_tiles {
                 ($($name:ident),*) => {
                     unsafe extern "C" {
@@ -388,11 +387,13 @@ impl<const B: usize> QuantizedBatch<'_, B> {
                 };
             }
             declare_tiles!(
-                nemo_q8_1, nemo_q8_2, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7, nemo_q8_8
+                nemo_q8_1, nemo_q8_2, nemo_q8_3, nemo_q8_4, nemo_q8_5, nemo_q8_6, nemo_q8_7,
+                nemo_q8_8
             );
             let kernel = match B {
                 1 => nemo_q8_1,
                 2 => nemo_q8_2,
+                3 => nemo_q8_3,
                 4 => nemo_q8_4,
                 5 => nemo_q8_5,
                 6 => nemo_q8_6,
@@ -652,6 +653,7 @@ fn exact_asm_tiles() {
     for k in [0, 1, 3, 32, 96, 97, 384] {
         check::<1>(k);
         check::<2>(k);
+        check::<3>(k);
         check::<4>(k);
         check::<5>(k);
         check::<6>(k);

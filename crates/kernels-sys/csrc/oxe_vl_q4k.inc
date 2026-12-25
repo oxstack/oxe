@@ -843,9 +843,9 @@ static void oxe_vl_q4k_run(int n, float * const * s, const void * vx, const void
 
 }  // namespace
 
-#if defined(KERNELS_SYS_WAVE8_DOWN) && !defined(__clang__)
-// GCC's NEON vmlsq emits a separately rounded multiply/subtract. The
-// Clang reference contracts this correction, so retain its normal path.
+#if defined(KERNELS_SYS_WAVE8_DOWN)
+// Both compilers build the quantized reference with contraction off.
+// Only admit the assembly if its separately rounded correction matches.
 struct OxeDownPair {
     float d[2];
     int16_t sums[16];
@@ -876,10 +876,10 @@ static __attribute__((noinline)) void oxe_down_pair_512(float * const *out, cons
 
 static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const void * const * vy, int nl, int nc) {
 #if defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
-    // On M2 the existing single-unpack SMMLA tile beats two narrower
-    // passes for long row scans. Keep small worker slices on the split path.
+    // Keep the whole tile on Oryon. M2 benefits from two narrower
+    // passes on short worker slices.
 #if defined(__linux__) && defined(KERNELS_SYS_Q4K_ASM)
-    const bool single = nl > 8 && n >= 512 && n <= 4096 && nc >= 256 && oxe_m2_linux();
+    const bool single = nl > 8 && (oxe_snapdragon() || (n >= 512 && n <= 4096 && nc >= 256 && oxe_m2_linux()));
 #else
     constexpr bool single = false;
 #endif
@@ -901,8 +901,8 @@ static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const vo
         return;
     }
 #endif
-#if defined(KERNELS_SYS_WAVE8_DOWN) && !defined(__clang__)
-    if (n == 512 && nl == 2 && nc == 2048) {
+#if defined(KERNELS_SYS_WAVE8_DOWN)
+    if (n == 512 && nl == 2 && nc == 2048 && oxe_w6_split_quant()) {
         oxe_down_pair_512(s, vx, vy);
         return;
     }

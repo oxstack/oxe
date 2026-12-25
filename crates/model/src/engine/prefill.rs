@@ -685,11 +685,11 @@ pub(super) struct Pf {
     #[cfg(feature = "npu-prefill")]
     npu_moe_plans: [UnsafeCell<Option<crate::npu_prefill::MoeMultiWavePlan>>; 2],
     #[cfg(feature = "npu-prefill")]
-    npu_moe_pack_err: [std::sync::atomic::AtomicBool; 2],
+    npu_moe_pack_err: [sched::Padded<std::sync::atomic::AtomicBool>; 2],
     #[cfg(feature = "npu-prefill")]
-    npu_moe_unpack_err: [std::sync::atomic::AtomicBool; 2],
+    npu_moe_unpack_err: [sched::Padded<std::sync::atomic::AtomicBool>; 2],
     #[cfg(feature = "npu-prefill")]
-    npu_moe_ok: [std::sync::atomic::AtomicBool; 2],
+    npu_moe_ok: [sched::Padded<std::sync::atomic::AtomicBool>; 2],
     /// Local row index `m` inside each expert's output buffer for routed row `tl * ku + j`
     /// (`order_pos` for slot 0 / `uA`, `order_pos_b` for slot 1 / `uB`).
     #[cfg(feature = "npu-prefill")]
@@ -704,13 +704,13 @@ pub(super) struct Pf {
     npu_moe_hmx_exp: [Sb<u8>; 2],
     /// True once at least one HMX MoE wave has initialized `pf.x[t_off..t_off+n_sub]`.
     #[cfg(feature = "npu-prefill")]
-    npu_moe_x_inited: [std::sync::atomic::AtomicBool; 2],
+    npu_moe_x_inited: [sched::Padded<std::sync::atomic::AtomicBool>; 2],
     /// True once Wave 0's HMX shared expert has been accumulated directly into `pf.x`.
     #[cfg(feature = "npu-prefill")]
-    npu_moe_shexp_acc: [std::sync::atomic::AtomicBool; 2],
+    npu_moe_shexp_acc: [sched::Padded<std::sync::atomic::AtomicBool>; 2],
     /// True once the final wave fused residual (`+ CPU experts + shexp + x1`) into `pf.x`.
     #[cfg(feature = "npu-prefill")]
-    npu_moe_finalized: [std::sync::atomic::AtomicBool; 2],
+    npu_moe_finalized: [sched::Padded<std::sync::atomic::AtomicBool>; 2],
     argmax: Sb<(f32, u32)>,
     /// output-normed hidden rows of the ubatch (prefill_nextn)
     hid: Sb<f32>,
@@ -1217,20 +1217,11 @@ impl Pf {
             #[cfg(feature = "npu-prefill")]
             npu_moe_plans: [UnsafeCell::new(None), UnsafeCell::new(None)],
             #[cfg(feature = "npu-prefill")]
-            npu_moe_pack_err: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            npu_moe_pack_err: [sched::Padded::default(), sched::Padded::default()],
             #[cfg(feature = "npu-prefill")]
-            npu_moe_unpack_err: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            npu_moe_unpack_err: [sched::Padded::default(), sched::Padded::default()],
             #[cfg(feature = "npu-prefill")]
-            npu_moe_ok: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            npu_moe_ok: [sched::Padded::default(), sched::Padded::default()],
             #[cfg(feature = "npu-prefill")]
             order_pos: Sb::new(ub * ku),
             #[cfg(feature = "npu-prefill")]
@@ -1240,20 +1231,11 @@ impl Pf {
             #[cfg(feature = "npu-prefill")]
             npu_moe_hmx_exp: [Sb::new(d.n_expert), Sb::new(d.n_expert)],
             #[cfg(feature = "npu-prefill")]
-            npu_moe_x_inited: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            npu_moe_x_inited: [sched::Padded::default(), sched::Padded::default()],
             #[cfg(feature = "npu-prefill")]
-            npu_moe_shexp_acc: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            npu_moe_shexp_acc: [sched::Padded::default(), sched::Padded::default()],
             #[cfg(feature = "npu-prefill")]
-            npu_moe_finalized: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            npu_moe_finalized: [sched::Padded::default(), sched::Padded::default()],
             argmax: Sb::new(nth * 16),
             hid: Sb::new(ub * d.n_embd),
             ctrs: (0..(d.n_layer * 512).max(16384))
@@ -5106,6 +5088,7 @@ impl<'a> Engine<'a> {
                             },
                         );
                         if !ok {
+                            sched::forbid_fallback("HMX prefill retry");
                             // Sticky fault fallback: quantize [0..t_npu) and overwrite on CPU.
                             let buf = self.act_buf(pf, at);
                             self.pf_quant_mat_range(
@@ -6471,6 +6454,7 @@ impl<'a> Engine<'a> {
                         None,
                     );
                 } else if is_token_split {
+                    sched::forbid_fallback("Vulkan prefill retry");
                     // GPU submit/wait failed mid-flight: CPU rows `[q_gpu..n)` are already in
                     // `pf.o`, so compute only the missing `[0..q_gpu)` rows on CPU.
                     let lub = pf.lub.load(Relaxed).max(1);
@@ -6496,6 +6480,7 @@ impl<'a> Engine<'a> {
                         None,
                     );
                 } else if is_head_split {
+                    sched::forbid_fallback("Vulkan prefill retry");
                     // GPU submit/wait failed mid-flight: CPU heads `gpu_kvh..nkv` are already in
                     // `pf.o`, so compute only the missing `0..gpu_kvh` heads on CPU.
                     let lub = pf.lub.load(Relaxed).max(1);
@@ -7349,6 +7334,7 @@ impl<'a> Engine<'a> {
                             row0 += cn;
                         }
                         if !all_ok {
+                            sched::forbid_fallback("HMX prefill retry");
                             // Sticky fault fallback: compute [0..t_npu) exactly on CPU.
                             for &at in &ats {
                                 let buf = self.act_buf(pf, at);
@@ -10271,6 +10257,7 @@ impl<'a> Engine<'a> {
             }
             ctx.barrier();
         } else {
+            sched::forbid_fallback("HMX expert wave retry");
             // Count once per failed wave, including non-finite output that
             // passes RPC status checks. Planned CPU experts are independent.
             if tid == 0 {
