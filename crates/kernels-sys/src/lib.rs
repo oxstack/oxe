@@ -243,6 +243,8 @@ pub mod ffi {
         pub fn oxe_pf_gemm_q4_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q5_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q6_K(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
+        #[cfg(all(target_os = "linux", draft_asm))]
+        pub fn oxe_pf_gemm_q6_K_m2(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_gemm_q8_0(n: c_int, s: *mut f32, bs: usize, vx: *const u8, vy: *const u8, nr: c_int, nc: c_int);
         pub fn oxe_pf_tiles_available() -> c_int;
         pub fn oxe_pf_xblk_bytes() -> usize;
@@ -503,6 +505,8 @@ pub mod ffi {
             oy: i64,
         );
         pub fn oxe_attn_softmax_row_f16(kq: *const f32, pos: c_int, n_kv: c_int, scale: f32, wp: *mut f32, dp: *mut f32, p16: *mut u16, n_out: c_int);
+        #[cfg(target_os = "linux")]
+        pub fn oxe_m2_softmax_row_f16(kq: *const f32, pos: c_int, n_kv: c_int, scale: f32, wp: *mut f32, dp: *mut f32, p16: *mut u16, n_out: c_int);
         pub fn oxe_attn_softmax_row_f16_peaks(kq: *const f32, pos: c_int, n_kv: c_int, scale: f32, wp: *mut f32, dp: *mut f32, p16: *mut u16, n_out: c_int, peaks: *mut c_int);
         /// O-70 fused attention, one (KV head, chunk) item: chunk-local softmax of the unscaled scores
         /// `s` ([col][ss], overwritten; column c valid on [0, nvalid[c])), f16 weights exp(x - m_c)
@@ -1404,6 +1408,10 @@ pub unsafe fn gemm_tile_raw(
     match ty {
         QType::Q4K => ffi::oxe_pf_gemm_q4_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         QType::Q5K => ffi::oxe_pf_gemm_q5_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
+        #[cfg(all(target_os = "linux", draft_asm))]
+        QType::Q6K if nr >= 256 && sched::is_linux_m2() => {
+            ffi::oxe_pf_gemm_q6_K_m2(k as c_int, s, bs, w, a, nr as c_int, nc as c_int)
+        }
         QType::Q6K => ffi::oxe_pf_gemm_q6_K(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         QType::Q8_0 => ffi::oxe_pf_gemm_q8_0(k as c_int, s, bs, w, a, nr as c_int, nc as c_int),
         _ => gemm_raw(ty, k, s, bs, w, a, nr, nc),
@@ -1678,6 +1686,20 @@ pub unsafe fn gemv_q6k_lanes_raw(
     let nl = outs.len();
     if !(1..=VL_Q6K_MAX_LANES).contains(&nl) || nc == 0 {
         return false;
+    }
+    // On the M2 dense down projection, keep a 16-lane activation
+    // panel live across all row slabs before advancing to the next one.
+    if (17..=32).contains(&nl) && k == 10752 && (64..=768).contains(&nc) && sched::is_linux_m2() {
+        return outs.chunks(16).zip(acts.chunks(16)).all(|(out, act)| {
+            ffi::oxe_vl_q6k_nlanes(
+                k as c_int,
+                out.as_ptr(),
+                w,
+                act.as_ptr(),
+                out.len() as c_int,
+                nc as c_int,
+            ) != 0
+        });
     }
     ffi::oxe_vl_q6k_nlanes(
         k as c_int,

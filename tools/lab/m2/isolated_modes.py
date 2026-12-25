@@ -20,6 +20,33 @@ def temperature():
     return max(int(p.read_text()) for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"))
 
 
+def sensor_paths():
+    paths = {}
+    for label in Path("/sys/class/hwmon").glob("hwmon*/power*_label"):
+        name = label.read_text().strip()
+        for key, prefix in (("system_uW", "Total System Power"),
+                            ("p_uW", "P-cluster "), ("e_uW", "E-cluster ")):
+            if name.startswith(prefix):
+                paths[key] = label.with_name(label.name.replace("_label", "_input"))
+    for cpu, key in ((4, "p_kHz"), (0, "e_kHz")):
+        paths[key] = Path(f"/sys/devices/system/cpu/cpufreq/policy{cpu}/scaling_cur_freq")
+    return paths
+
+
+def cache_snapshot(pid, caches):
+    # fincore measures the page cache for the entire repacked file, including
+    # pages the current mapping has not touched. Report storage reads separately.
+    resident = size = 0
+    for path in caches:
+        fields = subprocess.check_output(
+            ["fincore", "--noheadings", "--bytes", "--output", "RES,SIZE", path])
+        r, s = map(int, fields.split())
+        resident += r
+        size += s
+    io = dict(line.split() for line in Path(f"/proc/{pid}/io").read_text().splitlines())
+    return dict(resident=resident, size=size, read_bytes=int(io["read_bytes:"]))
+
+
 def swap_snapshot():
     data = {}
     for path, fields in (("/proc/meminfo", ("SwapTotal", "SwapFree", "MemAvailable")),
@@ -43,6 +70,7 @@ def warm_file(path):
 
 def run(args, arm, resident_arms=None):
     launch = swap_snapshot()
+    sensors = sensor_paths() if args.sensors else {}
     session = "wave7"
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -88,11 +116,6 @@ def run(args, arm, resident_arms=None):
 
     def request(case, prompt, *, cool=True, completion=False):
         long_prompt = case == "4K" or case.startswith("screen-")
-        deadline = time.monotonic() + 180
-        while cool and temperature() > (args.launch_mc if long_prompt else args.decode_mc):
-            if time.monotonic() > deadline:
-                raise TimeoutError("cooldown")
-            time.sleep(0.1)
         alias = "lab" if case == "prime" or arm in ("plain", "strict") else "lab:" + arm
         body = dict(messages=[dict(role="user", content=prompt)], model=alias,
                     cache_prompt=case == "warm", max_tokens=96, temperature=0.,
@@ -104,18 +127,33 @@ def run(args, arm, resident_arms=None):
                                      {"Content-Type": "application/json", "X-Oxe-Session": session})
         before = metrics()
         start_vm = swap_snapshot()
+        # Use the same sample for the launch gate and the recorded
+        # temperature. Preparing the request can cross a sensor update.
+        deadline = time.monotonic() + 180
         peak = start_mc = temperature()
+        while cool and start_mc > (args.launch_mc if long_prompt else args.decode_mc):
+            if time.monotonic() > deadline:
+                raise TimeoutError("cooldown")
+            time.sleep(0.1)
+            peak = start_mc = temperature()
         done = threading.Event()
 
         # Record busy efficiency CPUs from per-thread execution time. Ignore
         # tiny scheduling bursts and threads which exit during the sample.
         efficiency_samples = [0] * 5
+        samples = {key: [0, 0] for key in sensors}
 
         def sample():
             nonlocal peak
             previous = {}
             while not done.wait(0.25):
                 peak = max(peak, temperature())
+                for key, path in sensors.items():
+                    try:
+                        samples[key][0] += int(path.read_text())
+                        samples[key][1] += 1
+                    except (ValueError, OSError):
+                        continue
                 if args.prefill_e:
                     active = set()
                     for stat in Path(f"/proc/{server.pid}/task").glob("*/stat"):
@@ -135,6 +173,8 @@ def run(args, arm, resident_arms=None):
             stat = Path(f"/proc/{server.pid}/stat").read_text()
             return int(stat.rsplit(")", 1)[1].split()[9])
 
+        if args.residency:
+            cache_before = cache_snapshot(server.pid, caches)
         initial_faults = major_faults()
         monitor = threading.Thread(target=sample)
         monitor.start()
@@ -147,6 +187,8 @@ def run(args, arm, resident_arms=None):
             done.set()
             monitor.join()
         faults = major_faults() - initial_faults
+        if args.residency:
+            cache_after = cache_snapshot(server.pid, caches)
         end_vm = swap_snapshot()
         if any(end_vm[key] != launch[key] for key in ("pswpin", "pswpout", "oom_kill")):
             raise RuntimeError("swap traffic or OOM during run")
@@ -191,6 +233,11 @@ def run(args, arm, resident_arms=None):
                       finish=choice.get("finish_reason", choice.get("stop_type")), sha256=digest)
         if completion:
             record["tokens"] = result["tokens"]
+        if args.residency:
+            record.update(cache_before=cache_before, cache_after=cache_after)
+        if sensors:
+            record["sensors"] = {k: dict(mean=total / count, samples=count)
+                                 for k, (total, count) in samples.items() if count}
         for key in ("prefill_pause_ns", "prefill_chunks", "prefill_team_width",
                     "wall_prefill_tps", "compute_prefill_tps", "prompt_ms", "predicted_ms", "prompt_n", "cache_n", "predicted_n", "prompt_per_second",
                     "predicted_per_second", "draft_n", "draft_n_accepted"):
@@ -235,7 +282,7 @@ def run(args, arm, resident_arms=None):
         if expected not in startup or "OXE_FORBID_FALLBACK=1" not in startup:
             raise RuntimeError("unexpected draft driver or missing guard")
         check_fallbacks()
-        if not args.no_warm:
+        if args.residency or not args.no_warm:
             # Warm only the repacked weight caches actually mapped by this
             # process. The source GGUF can be larger than the remaining RAM.
             caches = set()
@@ -245,6 +292,7 @@ def run(args, arm, resident_arms=None):
                     caches.add(fields[5])
             if not caches:
                 raise RuntimeError("no mapped weight cache")
+        if not args.no_warm:
             if arm != "plain" and not sam:
                 warm_file(args.draft)
             for cache in sorted(caches):
@@ -258,8 +306,7 @@ def run(args, arm, resident_arms=None):
         # Distinct relaxed routes can touch different experts. Warm each
         # short arm once and retain the labelled responses in the receipt.
         warm = list(dict.fromkeys(arms)) if args.short else arms[:1]
-        if not args.condition:
-            warm = []
+        warm *= args.condition if args.short or args.archive else 0
         for index, arm in enumerate([*warm, *arms]):
             conditioning = index < len(warm)
             # Independent workspace SAM history per arm on one resident engine.
@@ -316,6 +363,12 @@ def run(args, arm, resident_arms=None):
                     for length in lengths:
                         request(f"sweep-{cycle}-{length}", inventory(lo * length // 4096), cool=False)
             else:
+                for i in range(args.condition):
+                    conditioning = True
+                    request("4K", inventory(lo))
+                    session = f"inventory-{i}"
+                    request("prime", "Return only the word Ready.")
+                conditioning = False
                 request("4K", inventory(lo))
     finally:
         if server.poll() is None:
@@ -346,9 +399,13 @@ if __name__ == "__main__":
                        help="require memory-pressure SAM-15 with a discoverable companion")
     draft.add_argument("--dspark", action="store_true",
                        help="force DSpark-7 even for long MiniCPM5 prompts")
-    parser.add_argument("--condition", action="store_true",
-                        help="label one warmup per short alias or one archived prompt before measurement")
+    parser.add_argument("--condition", action="count", default=0,
+                        help="label a warmup per short alias or one long prompt per occurrence")
+    parser.add_argument("--residency", action="store_true",
+                        help="record full weight file residency via fincore and server storage reads")
     parser.add_argument("--no-warm", action="store_true", help="skip file-cache warmup")
+    parser.add_argument("--sensors", action="store_true",
+                        help="sample system and cluster power and frequencies across each HTTP request")
     parser.add_argument("--archive", action="store_true", help="replay v0.9.9 completion bodies")
     parser.add_argument("--rows", type=int, choices=(512, 1024, 2048, 4096), default=4096,
                         help="truncate the archived prefill for screening")
@@ -387,8 +444,8 @@ if __name__ == "__main__":
                         "plain strict fast turbo turbo fast strict").split()
     if options.shadow and any(arm in ("plain", "strict") for arm in options.arms):
         parser.error("--shadow requires relaxed arms")
-    if options.condition and not (options.short or options.archive):
-        parser.error("--condition requires --short or --archive")
+    if options.condition and not (options.short or options.archive or options.long):
+        parser.error("--condition requires --short, --archive or --long")
     if options.resident:
         if not (options.short or options.archive) or "plain" in options.arms[1:]:
             parser.error("--resident requires --short or --archive and allows plain first only")

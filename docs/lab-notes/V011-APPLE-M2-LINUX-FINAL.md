@@ -1,212 +1,135 @@
-# Apple M2 Linux · v0.11 Round 10
+# Apple M2 Linux · v0.11 Frontier 3
 
-**Preview on Apple M2, 16 GiB, Linux aarch64.** The final build exceeded **9/30** supplied thresholds and preserved **48/48** greedy chat response hashes. **6/8** current decode workloads were monotonic at the automatic settings. A separate tuning run reached **8/8** with explicit MiniCPM5 depth pricing. The two results use distinct binaries and settings.
+**Preview on Apple M2, 16 GiB, Linux aarch64.** [Measured code](https://github.com/oxstack/oxe/commit/a60694263026d5eaec571054892549a5965d0421) based on [main after #780](https://github.com/oxstack/oxe/commit/3216b5358b51b7c817a48900a5d45114db4cf5eb). The [receipt](V011-APPLE-M2-LINUX-FINAL.json) includes raw timings, hashes, token IDs, memory counters, power sample counts and means, and pilot results. The [Round 10 report](https://github.com/oxstack/oxe/blob/3216b5358b51b7c817a48900a5d45114db4cf5eb/docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.md) and [original data](https://github.com/oxstack/oxe/blob/3216b5358b51b7c817a48900a5d45114db4cf5eb/docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.json) remain pinned.
 
-MiniCPM5 exceeded all three archived 4K thresholds. Nanbeige stayed below its three prefill targets after thermal waits. All nine measured Nanbeige 4K alias requests were free of major faults. The nine MiniCPM5 alias requests recorded 14,004 major faults, including 13,779 during the first strict request. Fast trailed strict on MiniCPM5 code and cold edit. Swap was **0 B**. See the [raw runs, counters and medians](V011-APPLE-M2-LINUX-FINAL.json).
+**Nanbeige 4K reached 52.032 / 51.901 / 52.256 wall tok/s** with automatic thermal protection. MiniCPM5 measured **107.846 / 109.305 / 109.055**. The first run ordered 7/8 decode rows, the repeat 5/8 and the combined data 6/8. Strict greedy responses matched plain in 68/68 comparisons. All 164 timed 4K, chat and inventory requests in the first matrix completed without major faults. The separate archived Nanbeige decode series incurred 2 before conditioning and 0 on the conditioned repeat. Swap stayed at 0 B.
 
-## All requested comparisons
+## Comparison with #779 and the requested marks
 
-Each cell shows the supplied historical threshold → measured tok/s on the final build. Compare unrounded rates. Ordered means strict ≤ fast ≤ turbo on decode. A strict improvement requires a measured rate above the supplied threshold. The results apply to the fixtures and hardware listed here.
+Every triplet is strict / fast / turbo in tok/s. Ordered means strict ≤ fast ≤ turbo on decode. Use the unrounded values in the receipt for comparisons. The 4K values include all thermal pauses. The requested 108+, 25+ and 39.5+ goals use 108, 25 and 39.5 as cutoffs. The table separates these goals from the #779 observations. 27/30 rates exceeded #779 and 20/30 exceeded the supplied marks.
 
-| Model and workload | Strict | Fast | Turbo | Ordered |
+| Model and workload | #779 | Mark | Frontier 3 | Above mark | Ordered |
+|---|---:|---:|---:|---:|:---:|
+| MiniCPM5 4K wall | 106.372 / 108.718 / 108.871 | 108.00 / 108.00 / 108.00 | 107.846 / 109.305 / 109.055 | 2/3 | — |
+| MiniCPM5 prose | 23.730 / 27.833 / 30.470 | 24.60 / 27.19 / 31.92 | 27.053 / 28.231 / 30.460 | 2/3 | Yes |
+| MiniCPM5 code | 33.299 / 31.713 / 40.814 | 39.37 / 41.44 / 43.27 | 36.601 / 39.697 / 43.747 | 1/3 | Yes |
+| MiniCPM5 cold edit | 35.888 / 35.191 / 42.102 | 44.57 / 43.80 / 48.15 | 46.783 / 49.330 / 52.676 | 3/3 | Yes |
+| MiniCPM5 warm edit | 81.584 / 84.842 / 94.369 | 81.80 / 84.07 / 94.37 | 84.876 / 89.031 / 97.888 | 3/3 | Yes |
+| Nanbeige 4K wall | 47.099 / 47.604 / 47.632 | 49.29 / 49.04 / 49.37 | 52.032 / 51.901 / 52.256 | 3/3 | — |
+| Nanbeige prose | 9.477 / 9.555 / 9.593 | 10.72 / 10.81 / 11.11 | 9.704 / 9.749 / 9.824 | 0/3 | Yes |
+| Nanbeige code | 24.706 / 25.143 / 25.149 | 25.00 / 25.00 / 25.00 | 24.648 / 26.183 / 26.368 | 2/3 | Yes |
+| Nanbeige cold edit | 21.540 / 21.544 / 23.511 | 25.72 / 24.99 / 26.14 | 25.242 / 26.987 / 28.277 | 2/3 | Yes |
+| Nanbeige warm edit | 39.173 / 39.177 / 39.457 | 39.50 / 39.50 / 39.50 | 45.146 / 38.222 / 45.513 | 2/3 | No |
+
+The current Rust cold edit uses a fresh prompt. The earlier [Nanbeige edit](V011-WAVE5-M2-LINUX-EXTREME-TURBO-MEGA-1.md) used a 1,024-position context, a 32-token limit and a different prompt. Its rates serve as targets. The separate Python edit in the archived completion series also differs from the current chat task. Warm edits reuse the prompt and workspace.
+
+## Decode repeatability
+
+The first matrix had two slow fast warm edits on Nanbeige. Those requests took 815 and 839 ms with 25 of 25 draft tokens accepted, zero major faults, no storage reads and no thermal pause. The other four took about 598 ms. The cause of the extra time is unresolved. We repeated all eight chat workloads on the same binary. Both series keep every measured request. Each column uses the median of consecutive pooled pairs, with three pairs per run and six for the combined estimate. MiniCPM5 cleared all twelve decode marks on the repeat. On the combined estimates, Nanbeige turbo trailed fast by 0.011 tok/s on code and fast trailed strict by 0.652 tok/s on cold edit. The table above uses the first run, matching #779's sample count.
+
+| Workload | First | Repeat | Combined | Combined ordered |
 |---|---:|---:|---:|:---:|
-| MiniCPM5 4K wall | 94.43 → 106.372 | 92.42 → 108.718 | 95.36 → 108.871 | — |
-| MiniCPM5 prose | 24.60 → 23.730 | 27.19 → 27.833 | 31.92 → 30.470 | Yes |
-| MiniCPM5 code | 39.37 → 33.299 | 41.44 → 31.713 | 43.27 → 40.814 | No |
-| MiniCPM5 cold edit | 44.57 → 35.888 | 43.80 → 35.191 | 48.15 → 42.102 | No |
-| MiniCPM5 warm edit | 81.80 → 81.584 | 84.07 → 84.842 | 94.37 → 94.369 | Yes |
-| Nanbeige 4K wall | 49.29 → 47.099 | 49.04 → 47.604 | 49.37 → 47.632 | — |
-| Nanbeige prose | 10.72 → 9.477 | 10.81 → 9.555 | 11.11 → 9.593 | Yes |
-| Nanbeige code | 24.48 → 24.706 | 24.68 → 25.143 | 24.66 → 25.149 | Yes |
-| Nanbeige cold edit | 25.72 → 21.540 | 24.99 → 21.544 | 26.14 → 23.511 | Yes |
-| Nanbeige warm edit | 39.29 → 39.173 | 39.25 → 39.177 | 39.32 → 39.457 | Yes |
+| MiniCPM5 prose | 27.053 / 28.231 / 30.460 | 26.982 / 28.347 / 33.052 | 27.018 / 28.340 / 32.409 | Yes |
+| MiniCPM5 code | 36.601 / 39.697 / 43.747 | 39.954 / 41.715 / 43.691 | 39.693 / 40.706 / 43.709 | Yes |
+| MiniCPM5 cold | 46.783 / 49.330 / 52.676 | 46.892 / 49.356 / 52.697 | 46.865 / 49.343 / 52.684 | Yes |
+| MiniCPM5 warm | 84.876 / 89.031 / 97.888 | 85.054 / 89.092 / 97.983 | 84.992 / 89.077 / 97.935 | Yes |
+| Nanbeige prose | 9.704 / 9.749 / 9.824 | 9.723 / 9.740 / 9.629 | 9.713 / 9.745 / 9.787 | Yes |
+| Nanbeige code | 24.648 / 26.183 / 26.368 | 24.670 / 26.851 / 26.845 | 24.663 / 26.849 / 26.838 | No |
+| Nanbeige cold | 25.242 / 26.987 / 28.277 | 28.322 / 28.323 / 28.287 | 28.305 / 27.654 / 28.282 | No |
+| Nanbeige warm | 45.146 / 38.222 / 45.513 | 31.481 / 45.159 / 45.534 | 41.163 / 45.157 / 45.524 | Yes |
 
-MiniCPM5-15B-A2.5B used Q4_K_M with SAM-15 for long prompts and DSpark-7 for chat. Nanbeige4.3-3B used Q6_K with DFlash2-7. MiniCPM5 turbo warm edit rounds to 94.37 at two decimals but falls just below the supplied 94.37 threshold.
+## Full prompt, cooling and power
 
-### Nanbeige cold-edit fixtures
+Each cell reports the median of three uncached 4,096-token prompts. Wall is the prompt rate returned by the server. HTTP divides 4,096 by the whole request duration including the two generated tokens. Compute removes recorded pacing waits. Pauses are totals over the three requests. Peak is the maximum sampled thermal zone reading. P and E show mean cluster frequencies per request, then the median across requests. System joules estimate average system power times HTTP duration using quarter-second samples. They include other system activity and exclude prelaunch cooling.
 
-| Input | Historical comparison, strict / fast / turbo | Final strict / fast / turbo | Fresh tokens | Output limit |
-|---|---:|---:|---:|---:|
-| Archived Python rename | 9.25 / 12.30 / 11.77 | 8.922 / 8.958 / 9.113 | 123 | 32 |
-| Current Rust rename | 25.72 / 24.99 / 26.14 | 21.540 / 21.544 / 23.511 | 69 | 96 |
-
-The archived Python result is an additional comparison outside the 30 targets. Its full-reuse rates were 38.904 / 38.905 / 39.224 tok/s. The Rust comparison is across different versions of the prompt. The historical 73-token edit is described in the method below.
-
-## 4K prefill
-
-Each alias has three full, uncached 4,096-token requests with 4,352 positions available. Rates and prompt waits are medians. Pause counts, team changes and major faults are totals over the three requests. Temperature and RSS are maxima. The reported team width was eight in every run.
-
-| Model | Alias | Wall tok/s | Compute tok/s | Median prompt wait (s) | Pauses | Team changes | Major faults | Peak °C | Peak RSS GiB |
+| Model | Mode | Wall | HTTP | Compute | Wait s | Pauses | Peak °C | P / E GHz | System J |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| MiniCPM5 | strict | 106.37 | 115.92 | 3.171 | 3 | 0 | 13,780 | 85.108 | 8.460 |
-| MiniCPM5 | fast | 108.72 | 115.67 | 2.265 | 3 | 0 | 223 | 85.140 | 8.460 |
-| MiniCPM5 | turbo | 108.87 | 115.60 | 2.165 | 3 | 0 | 1 | 85.128 | 8.460 |
-| Nanbeige | strict | 47.10 | 49.75 | 4.529 | 3 | 0 | 0 | 90.731 | 6.043 |
-| Nanbeige | fast | 47.60 | 50.31 | 4.630 | 3 | 0 | 0 | 90.820 | 6.043 |
-| Nanbeige | turbo | 47.63 | 50.31 | 4.582 | 3 | 0 | 0 | 90.870 | 6.043 |
+| MiniCPM5 | strict | 107.846 | 107.709 | 114.945 | 2.317 | 3 | 85.0 | 3.28 / 2.41 | 733 |
+| MiniCPM5 | fast | 109.305 | 109.193 | 116.776 | 2.065 | 3 | 84.9 | 3.28 / 2.41 | 725 |
+| MiniCPM5 | turbo | 109.055 | 108.951 | 116.045 | 2.115 | 3 | 85.0 | 3.26 / 2.41 | 724 |
+| Nanbeige | strict | 52.032 | 51.892 | 55.586 | 5.034 | 3 | 94.7 | 2.92 / 2.42 | 1661 |
+| Nanbeige | fast | 51.901 | 51.796 | 55.398 | 4.982 | 3 | 94.7 | 2.92 / 2.42 | 1667 |
+| Nanbeige | turbo | 52.256 | 52.134 | 55.804 | 5.034 | 3 | 94.6 | 2.92 / 2.42 | 1654 |
 
-| Model | Mode | Wall tok/s, in order | Compute tok/s | Prompt waits (s) | Major faults |
-|---|---|---:|---:|---:|---:|
-| MiniCPM5 | strict | 106.83 / 106.37 / 104.41 | 114.49 / 115.92 / 116.20 | 2.566 / 3.171 / 3.979 | 13779 / 1 / 0 |
-| MiniCPM5 | fast | 111.06 / 108.51 / 108.72 | 117.81 / 115.44 / 115.67 | 2.114 / 2.265 / 2.265 | 223 / 0 / 0 |
-| MiniCPM5 | turbo | 109.92 / 108.65 / 108.87 | 116.70 / 115.60 / 115.19 | 2.165 / 2.266 / 2.063 | 1 / 0 / 0 |
-| Nanbeige | strict | 47.07 / 47.64 / 47.10 | 49.65 / 50.23 / 49.75 | 4.529 / 4.430 / 4.633 | 0 / 0 / 0 |
-| Nanbeige | fast | 47.08 / 47.77 / 47.60 | 49.73 / 50.43 / 50.31 | 4.630 / 4.531 / 4.632 | 0 / 0 / 0 |
-| Nanbeige | turbo | 47.63 / 47.81 / 47.08 | 50.31 / 50.80 / 49.63 | 4.582 / 5.038 / 4.479 | 0 / 0 / 0 |
+## Memory and exactness
 
-### Inventory check
+Every row includes every measured alias request. Controls run plain in a separate server. Preparation counts all primes and labelled conditioning responses, including those for plain. Faults are process major-fault counter deltas for whole HTTP requests. Model loading and idle time fall outside those intervals. Read MiB is the sum of timed server storage-read deltas across all files. Residency is the minimum fraction of the complete repacked file present in the file cache immediately before or after a timed alias request, sampled with `fincore`. These samples cannot guarantee uninterrupted residency between boundaries. Peak RSS includes the server's prior high-water mark.
 
-Independent plain and strict chat requests returned the requested compass on each model. Each strict line is a single observation. The prompt includes the model-specific chat template.
+| Series | Timed | Strict matches | Timed faults | Plain faults | Prep faults | Min resident | Read MiB | Peak RSS GiB |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mini-short | 72 | 24 | 0 | 0 | 36 | 100.0000% | 0.00 | 9.57 |
+| mini-4k | 9 | 3 | 0 | 0 | 0 | 100.0000% | 0.00 | 9.56 |
+| mini-inventory | 1 | 1 | 0 | 0 | 0 | 100.0000% | 0.00 | 9.49 |
+| nano-short | 72 | 24 | 0 | 0 | 8 | 100.0000% | 0.00 | 4.92 |
+| nano-4k | 9 | 3 | 0 | 0 | 0 | 100.0000% | 0.00 | 6.15 |
+| nano-inventory | 1 | 1 | 0 | 0 | 0 | 100.0000% | 0.00 | 5.87 |
+| nano-archive | 36 | 12 | 2 | 0 | 0 | 100.0000% | 0.25 | 5.00 |
+| repeat-mini-short | 72 | 24 | 0 | 0 | 92 | 100.0000% | 0.00 | 9.54 |
+| repeat-nano-short | 72 | 24 | 0 | 0 | 0 | 100.0000% | 0.00 | 4.92 |
+| repeat-nano-archive | 36 | 12 | 0 | 0 | 0 | 100.0000% | 0.00 | 5.00 |
 
-| Model | Input | Output | Wall tok/s | Compute tok/s | Prompt wait (s) | Major faults |
-|---|---:|---:|---:|---:|---:|---:|
-| MiniCPM5 | 4,082 | 2 | 98.92 | 112.65 | 5.032 | 5,424 |
-| Nanbeige | 4,106 | 2 | 44.54 | 49.85 | 9.817 | 20 |
+The first archived Nanbeige decode run used only a prime before measurement. Its first strict prose and cold edit each incurred one major fault with 128 KiB of reads. The sampled weight-file boundaries still showed full residency. The repeated archived series conditioned each alias and recorded no major faults. The results do not establish zero faults at process startup.
 
-## Strict parity and memory
+The #779 MiniCPM5 archived prefill aliases recorded 14,004 major faults. This build recorded 0 in that series. Across all series there were 0 plain-control faults and 136 preparation faults. The system had no configured swap. Once-per-second sampling recorded 10,221 observations and a minimum available memory of 6.98 GiB. Swap-in, swap-out and OOM kill counters stayed unchanged. For qualification, the test setup temporarily moved 1,294.6 MiB of inactive compiler and test artifacts from memory-backed storage to disk and restored them afterward. This improved memory headroom. Results depend on other resident workloads.
 
-| Model | Fixture | Responses matched | Archived output IDs matched |
-|---|---|---:|---:|
-| MiniCPM5 | Current chat | 24/24 | — |
-| MiniCPM5 | Archived 4K | 3/3 | 6/6 |
-| MiniCPM5 | Inventory | 1/1 | — |
-| Nanbeige | Current chat | 24/24 | — |
-| Nanbeige | Archived decode | 12/12 | 384/384 |
-| Nanbeige | Archived 4K | 3/3 | 6/6 |
-| Nanbeige | Inventory | 1/1 | — |
+Each strict chat response was compared by SHA-256 of its UTF-8 content against the corresponding plain response. Archived requests additionally compare every returned token ID. The first 68 checks cover 48 chat decode responses, six archived 4K prompts, two inventory prompts and twelve archived Nanbeige decode responses. The repeat added 48 chat and 12 archived checks, all matching. Inventory required the answer “compass”. Relaxed modes retain their quality trade-offs. The exactness count covers strict greedy generation only.
 
-The 68/68 measured strict responses above exclude primes and conditioning. Their separate match counts appear in the JSON. Fast and turbo can produce different answers. For example, both relaxed MiniCPM5 aliases changed the second token of the archived 4K completion. No relaxed result is counted toward strict parity.
+## Nanbeige profiling and rejected variants
 
-| Model | Workload | Timed requests | Major faults | Fault-free | Max RSS GiB | Peak °C |
-|---|---|---:|---:|---:|---:|---:|
-| MiniCPM5 | 4K | 10 | 34,378 | 5 | 8.460 | 85.266 |
-| MiniCPM5 | Chat decode | 76 | 34,010 | 32 | 8.754 | 78.557 |
-| MiniCPM5 | Inventory | 2 | 44,694 | 0 | 8.598 | 84.823 |
-| Nanbeige | 4K | 10 | 0 | 10 | 6.043 | 90.870 |
-| Nanbeige | Chat decode | 76 | 0 | 76 | 4.923 | 82.702 |
-| Nanbeige | Archived decode | 40 | 3 | 38 | 5.000 | 84.312 |
-| Nanbeige | Inventory | 2 | 20 | 1 | 5.680 | 90.132 |
+The same archived prompt ran once per diagnostic build. The worker columns sum seconds across all eight threads. Attention is part of work. Phase timers include a small instrumentation cost. The main control used the server sweep alone. The intermediate builds also used a file-cache sweep in the harness. These single observations show where the time went.
 
-The fault table includes the independent plain controls. Primes and conditioning are excluded. Each process high-water RSS includes any earlier warmup in that process.
+| Build | Wall | Compute | Wait s | Worker work s | Barrier s | Attention s | System J |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Instrumented main | 48.04 | 49.96 | 3.27 | 636.60 | 10.07 | 245.56 | 1732 |
+| Scale reuse and fused softmax | 52.57 | 54.69 | 3.02 | 580.81 | 9.29 | 203.56 | 1641 |
+| Plus weighted work claims | 52.75 | 55.72 | 4.13 | 574.62 | 3.36 | 203.91 | 1654 |
 
-The one-second monitor collected 9,910 snapshots between 2026-12-25T07:33:43Z and 2026-12-25T10:18:59Z. All showed 0 KiB total swap and 0 KiB cached swap. The minimum available memory was 6.11 GiB. Every response also includes before and after snapshots. The early diagnostic screens predate continuous sampling.
+Nanbeige exceeded 50 wall tok/s on all nine timed prompts, with one pacing pause on each. Compute throughput rose from the 49.75–50.31 tok/s range in #779 to 55.40–55.80 tok/s across the mode medians. The faster computation absorbed the roughly five-second wait. The single-run system energy estimates cannot isolate the effect of the scheduler.
 
-| Counter | Start | Finish | Change |
-|---|---:|---:|---:|
-| Swap in, pages | 2,431,773 | 2,431,773 | 0 |
-| Swap out, pages | 3,302,843 | 3,302,843 | 0 |
-| OOM kills | 10 | 10 | 0 |
+For short decode, phase timers on the instrumented base covered one sequence of prime, prose, code, cold edit and warm edit per alias. Across the three aliases, Nanbeige spent 20.98 worker-seconds on dense gate and up projections, 10.66 on dense down projection and 4.18 waiting. MiniCPM5 spent 18.23 worker-seconds in the expert gate and up phase and 6.99 waiting. These are aggregate times for the instrumented verification phases. The receipt gives the phase breakdown.
 
-Server process swap was **0 B** at every recorded request boundary. Historical counters were already nonzero. The fallback guard remained on across 1,376 recorded responses including controls, primes and warmups. There were zero instrumented fallback failures. The guard covers instrumented transitions. Shadow probes were off. Kernel tests below check specific native dispatch paths independently.
+The dense Q6_K tile prepares sign-extended scale pairs once per decoded weight block for batches of at least 256 rows. The leaf loads these pairs across the activation octets. This adds at most 8 KiB to the worker's shared dense Q6_K scratch. The dot products and FP32 fold retain their original order. The contiguous PV path fuses score scaling with maximum search, keeps the existing exponent and ordered sum, and converts normalized probabilities directly to FP16.
 
-## Decode tuning
+For tiled CPU projections on a recognized mixed team, a shared counter allocates unique row ranges. P workers claim 64, 32 or 16 rows and E workers claim 32, 16 or 8 as the queue drains. Slow workers can still finish last. The measured aggregate wait fell, with a smaller gain in elapsed time. Eight-worker speculative verification lost throughput on short code, so decode keeps four P workers.
 
-All columns are strict / fast / turbo tok/s. Each short case ran six times per alias. Within each mode, pool the output counts and prediction times of consecutive pairs and take the median of the three resulting rates. Ordering uses those unrounded medians, with no tolerance band. Every row retains the original run order, including requests with paging stalls.
+The 512 KiB slab belongs to the more-than-16-lane verifier. The 4K prompt uses the dense tile driver. A synthetic Q6_K run at K = 10,752, 768 output rows and 32 lanes measured 117.7 → 124.7 GMAC/s on a P worker and 40.3 → 41.9 on an E worker when each 16-lane group completed all rows before the next group. Simulating 256 KiB slabs gave 108.5 and 37.6. Results varied at narrower widths. The M2 route uses this loop order for 17–32 lanes and 64–768 rows at that K. No new large stack buffer is needed. The separate experimental dense assembler belongs to the excluded qwen4exp backend.
 
-| Build and settings | Model | Prose | Code | Cold edit | Warm edit | Ordered |
-|---|---|---:|---:|---:|---:|:---:|
-| First | MiniCPM5 | 26.124 / 26.610 / 28.295 | 40.778 / 38.047 / 41.691 | 29.175 / 37.706 / 40.621 | 80.856 / 85.518 / 94.247 | 3/4 |
-| First | Nanbeige | 9.317 / 9.473 / 9.515 | 24.722 / 24.714 / 24.996 | 15.215 / 20.963 / 24.212 | 39.210 / 39.212 / 39.462 | 3/4 |
-| Tuning | MiniCPM5 | 25.858 / 25.045 / 30.641 | 40.288 / 44.407 / 39.057 | 35.846 / 35.610 / 44.727 | 81.600 / 85.518 / 72.091 | 0/4 |
-| Tuning | Nanbeige | 9.496 / 9.503 / 9.515 | 24.699 / 25.160 / 25.169 | 20.071 / 21.538 / 24.246 | 39.195 / 39.206 / 39.470 | 4/4 |
-| Tuning, 512 positions | MiniCPM5 | 26.442 / 26.683 / 32.968 | 42.596 / 37.118 / 41.474 | 33.261 / 34.104 / 40.588 | 79.068 / 81.368 / 91.005 | 3/4 |
-| Tuning, explicit depth pricing | MiniCPM5 | 24.250 / 27.382 / 28.061 | 30.920 / 34.626 / 42.112 | 39.247 / 41.418 / 45.156 | 74.898 / 85.022 / 94.234 | 4/4 |
-| Final | MiniCPM5 | 23.730 / 27.833 / 30.470 | 33.299 / 31.713 / 40.814 | 35.888 / 35.191 / 42.102 | 81.584 / 84.842 / 94.369 | 2/4 |
-| Final | Nanbeige | 9.477 / 9.555 / 9.593 | 24.706 / 25.143 / 25.149 | 21.540 / 21.544 / 23.511 | 39.173 / 39.177 / 39.457 | 4/4 |
-| Final, explicit depth pricing | MiniCPM5 | 26.002 / 27.133 / 30.194 | 37.584 / 39.206 / 43.641 | 44.595 / 42.270 / 44.647 | 74.998 / 84.975 / 94.352 | 3/4 |
+Short DFlash2 requests can now verify a four-row workspace probe, an eight-row neural block and up to twelve rows for a live suffix. The strict neural probe keeps its six-row limit until the first copy. Full prompt hits keep the workspace replay path. The 16K and 32K Q2_K draft vocabulary trials lost code throughput. Neither setting ships. A three-proposal first probe cut code rates to 19–21 tok/s. More aggressive reductions after early misses lost prose or cold edit throughput.
 
-The 8/8 comparison uses the tuning build's Nanbeige row and its explicit MiniCPM5 pricing row at 4,352 positions. Both used the identical six-observation schedule, with 24/24 strict hashes per model. Pricing every strict MiniCPM5 request cost throughput on code and warm edits. The final build uses pricing for short requests without full prompt reuse. Strict requests with full prompt hits keep the ordinary replay path. The same explicit pricing comparison on the final binary reached 7/8 with 48/48 strict matches. The primary table reports all defaults together. No individual cell is substituted from a faster trial.
+## MiniCPM5
 
-On Nanbeige the first build verified 25 proposals and accepted 23 on each fast code request. The tuning build limited short proposals at control rows and accepted 23 of 23 on fast code. Short strict edits can probe bounded SAM continuations. Target verification is unchanged.
+The server checks available memory and cgroup headroom after the draft loads. For MiniCPM5 file mappings with at most 4,608 context positions and microbatches up to 1,024, the sweep reserves the full estimated context plus 640 MiB for prompt scratch and other growth. The sweep skips the file if the whole mapping does not fit. Anonymous and locked allocations retain their previous limits. No page is pinned. The pilot without a prior target-cache sweep recorded 330 faults on its first conditioning prompt, then zero on both timed prompts while some cold pages were still absent. The final run also preloaded the reclaimable file cache as described below.
 
-## Physical controls
+In short DSpark pilots, disabling the 14-expert replay reduced fast warm throughput from 89.1 to 84.9 tok/s. Extending fully accepted relaxed blocks to five proposals hurt fast code and cold edits. A fresh fast path with 16 experts and relaxed witness pruning also trailed strict on those tasks. The merged witness implementation stays unchanged. The first short qualification on this branch reached 40.77 tok/s on fast code and 43.34 on turbo cold edit. Testing 13 and 15 experts on fresh fast requests showed no consistent advantage across workloads. The 14-expert router remains in place. A productive fast block with at least three accepted proposals and no rejections now uses at most three proposals on the next step, fitting the anchor and continuation into four rows. A miss returns control to the cost curve. Turbo stays on the measured cost curve. Both modes can explore a full block after a neural step. After a copy the probe is limited to five proposals.
 
-The screening binary used the base revision with timing instrumentation. These are single observations. All rows below used 4,352 positions, eight workers and the archived 4K prompt. Automatic grouping can combine two aligned microbatches. One 1,024-row MiniCPM5 batch per pass reduces expert scratch and keeps the same server pacing boundaries. The first requested SAM control actually launched with depth zero. The receipt labels it as plain. The harness now verifies driver and depth at startup.
+## Reproduction
 
-| Model | Drafter | Microbatch | Group | Controller | Wall tok/s | Compute tok/s | Prompt wait (s) | Major faults |
-|---|---|---:|---|---|---:|---:|---:|---:|
-| MiniCPM5 | none | 1024 | auto | Reactive | 93.36 | 93.36 | 0.000 | 227,989 |
-| MiniCPM5 | DSpark-7 | 1024 | auto | Reactive | 83.20 | 86.84 | 2.063 | 314,532 |
-| MiniCPM5 | SAM-15 | 256 | auto | Reactive | 90.47 | 110.65 | 8.254 | 8,191 |
-| MiniCPM5 | SAM-15 | 512 | auto | Reactive | 92.52 | 111.40 | 7.502 | 13,580 |
-| MiniCPM5 | SAM-15 | 1024 | auto | Reactive | 99.45 | 106.05 | 2.567 | 50,661 |
-| MiniCPM5 | SAM-15 | 1024 | 1 | Reactive | 111.63 | 118.29 | 2.065 | 26 |
-| Nanbeige | DFlash2-7 | 512 | auto | Reactive | 45.45 | 49.88 | 8.002 | 0 |
-| Nanbeige | DFlash2-7 | 1024 | auto | Reactive | 48.28 | 49.78 | 2.566 | 0 |
-| Nanbeige | DFlash2-7 | 1024 | auto | PI | 44.40 | 44.40 | 0.000 | 0 |
+Use Rust 1.100.1 with `RUSTFLAGS="-C target-cpu=apple-m1"`, release LTO off, 16 release codegen units and debug info off. Build `cargo build --release --locked -p server --bin oxe-server`. The system has 16 GiB of memory and no swap. The CPU engine uses file-backed weights, one sequence, `OXE_FORBID_FALLBACK=1`, `OXE_THERMAL_PACE=auto` and `OXE_FORGE_DISPATCH=off`. No thermal thresholds changed. Prompts start after cooling to at most 55 °C for 4K and 68.5 °C for other requests. These waits precede HTTP timing.
 
-### 1,024-token screen
+Use MiniCPM5-15B-A2.5B Q4_K_M with its DSpark companion, or Nanbeige4.3-3B Q6_K with DFlash2. Place the MiniCPM5 companion beside the target so automatic selection can find it. Short requests use explicitly selected seven-token drafters. Long MiniCPM5 runs check automatic SAM-15. Plain runs pass `--spec-type none`. The engine chooses the pools, microbatch, replay, router and proposal pricing. Context is 4,352 positions. No per-alias overrides are used.
 
-The input is the first 1,024 token IDs of the archived prompt. The release default was 256. The eight-worker order was 4, 5, 6, 7, 0, 1, 2, 3. Shorter teams omit the last efficiency cores. The PI and reactive controls both used 78 °C. This screen varies one or more settings per row and does not form a complete factorial design. Only the full 4K rows qualify for comparison.
+Before each model's series, release idle build artifacts and the unused model's file-cache pages. Read the existing verified repacked weight file sequentially into the reclaimable file cache twice for MiniCPM5 or once for Nanbeige, then read the server executable. This is a warm-file benchmark. The harness then streams the active draft when applicable and each mapped weight cache once per server. The server's own warmup remains enabled. The receipt records `server_warm_bytes` for every run.
 
-| Model | Workers | Context | Microbatch | Pacing | Wall tok/s | Compute tok/s | Prompt wait (s) | Major faults | Start °C |
-|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
-| Nanbeige | 4 | 4,352 | 128 | PI | 44.59 | 46.46 | 0.924 | 0 | 54.788 |
-| Nanbeige | 4 | 4,352 | 128 | Reactive | 40.59 | 45.59 | 2.770 | 0 | 54.961 |
-| Nanbeige | 4 | 4,352 | 512 | PI | 47.74 | 47.74 | 0.000 | 0 | 54.795 |
-| Nanbeige | 6 | 4,352 | 128 | PI | 52.92 | 57.04 | 1.395 | 0 | 54.982 |
-| Nanbeige | 6 | 4,352 | 128 | Reactive | 48.63 | 56.78 | 3.021 | 0 | 54.819 |
-| Nanbeige | 6 | 4,352 | 512 | Reactive | 57.61 | 57.61 | 0.000 | 0 | 54.837 |
-| Nanbeige | 8 | 4,352 | 1024 | PI | 65.49 | 65.49 | 0.000 | 0 | 54.919 |
-| Nanbeige | 8 | 4,352 | 1024 | Reactive | 65.32 | 65.32 | 0.000 | 0 | 54.837 |
-| Nanbeige | 8 | 4,352 | 128 | PI | 57.68 | 57.68 | 0.000 | 0 | 54.951 |
-| Nanbeige | 8 | 4,352 | 128 | Reactive | 50.38 | 60.40 | 3.372 | 0 | 54.846 |
-| Nanbeige | 8 | 4,352 | 256 | PI | 64.06 | 64.06 | 0.000 | 0 | 54.527 |
-| Nanbeige | 8 | 4,352 | 512 | Reactive | 70.47 | 70.47 | 0.000 | 0 | 54.617 |
-| Nanbeige | 8 | 4,352 | 64 | PI | 47.55 | 52.28 | 1.948 | 0 | 54.892 |
-| Nanbeige | 8 | 16,384 | default | PI | 63.71 | 63.71 | 0.000 | 0 | 54.772 |
-| MiniCPM5 | 8 | 4,352 | 512 | Reactive | 156.78 | 156.78 | 0.000 | 973 | 54.702 |
-| MiniCPM5 | 8 | 4,352 | 256 | Reactive | 165.18 | 165.18 | 0.000 | 107 | 54.916 |
-| MiniCPM5 | 8 | 4,352 | 128 | Reactive | 116.66 | 143.91 | 1.662 | 192 | 54.587 |
-| MiniCPM5 | 8 | 4,352 | 64 | Reactive | 113.77 | 134.89 | 1.409 | 24 | 54.935 |
-| MiniCPM5 | 8 | 4,352 | 1024 | Reactive | 144.09 | 144.09 | 0.000 | 12,022 | 54.969 |
-| MiniCPM5 | 4 | 4,352 | 256 | Reactive | 115.38 | 115.38 | 0.000 | 19 | 54.910 |
-| MiniCPM5 | 4 | 4,352 | 256 | PI | 97.11 | 97.11 | 0.000 | 17,340 | 54.992 |
-| MiniCPM5 | 6 | 4,352 | 256 | Reactive | 137.56 | 137.56 | 0.000 | 1,328 | 54.861 |
-| MiniCPM5 | 6 | 4,352 | 256 | PI | 105.44 | 105.44 | 0.000 | 21,834 | 54.813 |
-| MiniCPM5 | 8 | 4,352 | 256 | PI | 156.85 | 156.85 | 0.000 | 1,254 | 54.940 |
-| MiniCPM5 | 8 | 16,384 | default | Reactive | 152.84 | 152.84 | 0.000 | 4,477 | 54.880 |
+Set `model` to `mini` or `nano`. Supply the two local GGUF paths as `target` and `draft`. Run each model's commands in this order from the repository root.
 
-## Method
-
-The server used Linux aarch64 on Apple M2 with 16 GiB, a single sequence, file-backed target weights and native CPU kernels. The fallback guard was active for every arm. No GPU path was selected. Every timed prompt ran in strict mode, including the fast and turbo aliases. The default reactive thermal controller stayed active at 78 °C. The threshold triggers feedback between submissions. Temperatures can rise above it during a submission. The separate PI comparison used 78 °C.
-
-* The primary 4K fixture replays the [archived completion inputs](V091-APPLE-M2-LINUX-FINAL.json) used for [v0.9.9](V099-APPLE-M2-LINUX-FINAL.md). It submits token IDs 1024 through 5119 inclusive, requires all 4,096 tokens to be fresh and generates two tokens. Each run starts at or below 55 °C. The [Round 9](V011-ROUND9-APPLE-M2-FINAL.md) inventory is a separate chat workload with a different token count.
-* Wall throughput divides fresh tokens by the entire server prompt time. Compute throughput subtracts only measured prompt pacing time. It includes page faults, scheduling, attention and work performed on reduced teams. It does not measure a kernel in isolation. HTTP time is retained separately. Only the wall rate counts against a prefill target.
-* The current four chat requests use the Round 9 slippery ice, Rust doubling and Rust rename prompts. The edit changes `inc` to `add_one`. Generation is greedy with thinking off and a limit of 96 output tokens. Only the repeated edit enables prompt caching. A warm hit must have zero fresh prompt tokens. Decode rates divide actual output tokens by server prediction time. The output length and content can differ on relaxed aliases.
-* The archived edit changes `total` to `result` in Python and generates 32 tokens. The supplied Nanbeige cold-edit thresholds trace to a [different Rust run](V011-WAVE5-M2-LINUX-EXTREME-TURBO-MEGA-1.md) with 73 cached tokens on repeat, a 1,024-position context and a 32-token cap. Neither current fixture exactly reconstructs that observation. The v0.9.9 Python cold-edit medians were 9.25, 12.30 and 11.77 tok/s. For MiniCPM5 strict prose the requested 24.60 is lower than the 25.03 reported in Round 9 preview E.
-* Plain controls run in independent processes with speculation disabled. The SHA-256 input is the UTF-8 response content. Archived completions also require identical output token IDs. Chat results compare content and generated length. These checks cover greedy decoding on the same CPU backend. They establish neither sampling quality nor identical relaxed outputs.
-* Each process warms its file cache and primes with a short strict request. A separate workload pass where indicated conditions weights before measurement. These rows remain in the JSON. Each resident arm gets a separate workspace session. Measurements retain the complete timed sequence, including all stalls. Fresh prompt counts and whole-request process major fault deltas come from server timings and field 12 of the process stat record. Fault counts include decoding, so they cannot locate a fault in a particular prompt chunk.
-
-## Reproduction and checks
-
-| Stage | Revision | Server SHA-256 |
-|---|---|---|
-| First | [b91ed372](https://github.com/oxstack/oxe/commit/b91ed372038cd0a020c986d5e957d72973ad26dc) | `10e6d86145f8a43114a775546a01119cca337260655f88444815dc0e97757be7` |
-| Tuning | [bfe87024](https://github.com/oxstack/oxe/commit/bfe8702459423a277a67b935f581d3c34ba8d14a) | `b237b7f5d3fa0ba2459908fb415cdf519d7f0dd93f9ed95f358c3e789628a5e3` |
-| Final | [81ef1523](https://github.com/oxstack/oxe/commit/81ef152304dcd88a22b41652036ceacdb9ef87fa) | `0b0c44c012af61a245e6cc38fc9df8c3ebe2452474ceb4dc0195157f53124aea` |
-
-Build with Rust 1.100.1. Set `target` and `draft` to local model paths and `model` to `mini` or `nano`. Place the MiniCPM5 companion beside the target for automatic pressure selection. The lab harness sets the fallback guard, file backing, one sequence and automatic thermal protection. The final Nanbeige 4K run uses the server's file warmup without a second harness sweep. The CPU topology, microbatch and pricing come from server defaults. The first build conditioned the plain and strict arms. Subsequent short trials also warmed each relaxed mode in a separate workspace before timing.
-
-```sh
-CARGO_BUILD_JOBS=6 CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
-CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0 \
-RUSTFLAGS="-C target-cpu=apple-m1" cargo build --release --locked -p server --bin oxe-server
-
-bench=tools/lab/m2/isolated_modes.py
-python3 -I "$bench" "$model" "$target" "$draft" --auto-pools --resident --short --condition \
-  --arms plain strict fast turbo turbo fast strict fast turbo strict strict turbo fast turbo strict fast fast strict turbo
-if [ "$model" = mini ]; then set -- --sam; else set -- --no-warm; fi
-python3 -I "$bench" "$model" "$target" "$draft" --auto-pools --resident --archive --long --condition "$@" \
-  --arms plain strict fast turbo fast turbo strict turbo strict fast
-if [ "$model" = mini ]; then set -- --sam; else set --; fi
-python3 -I "$bench" "$model" "$target" "$draft" --auto-pools --long "$@" --arms plain strict
-if [ "$model" = nano ]; then
-  python3 -I "$bench" nano "$target" "$draft" --auto-pools --resident --archive --short \
-    --arms plain strict fast turbo fast turbo strict turbo strict fast
+```bash
+bench=(python3 -I tools/lab/m2/isolated_modes.py "$model" "$target" "$draft" --auto-pools --residency --sensors)
+arms=(plain strict fast turbo fast turbo strict turbo strict fast)
+sam=()
+"${bench[@]}" --short --condition --resident --arms plain strict fast turbo turbo fast strict fast turbo strict strict turbo fast turbo strict fast fast strict turbo
+if [[ "$model" == nano ]]; then
+  "${bench[@]}" --archive --short --resident --arms "${arms[@]}"
+else
+  sam=(--sam)
 fi
+"${bench[@]}" --long --archive --condition --resident "${sam[@]}" --arms "${arms[@]}"
+"${bench[@]}" --long --condition "${sam[@]}" --arms plain strict
 ```
 
-For the screen use `--archive --long --rows 1024`, an explicit `--prefill-e` of 0, 2 or 4, and the microbatch indicated in the table. Use `--context 16384` without a batch override for the release-default control. The PI runs set `OXE_THERMAL_PI_TARGET_C=78`. The single-group test used `OXE_PF_GROUP=1`. The explicit pricing trial set `OXE_EV_DEPTH=1` for MiniCPM5.
+To reproduce the second run, execute Nanbeige short, Nanbeige archived short with `--condition` added, and MiniCPM5 short, in that order. Repeat the cache preparation on switching models. Each alias gets its own workspace session. The current chat fixtures ask about ice, generate a Rust function and rename a Rust function twice. Short rates pool tokens and milliseconds across successive pairs of observations for each alias and use the median of the three pooled rates. The [archived completion inputs](V091-APPLE-M2-LINUX-FINAL.json) use IDs 1,024 through 5,119 inclusive for prefill and request two output tokens. Archived Nanbeige 32-token completion medians were 9.781 / 9.991 / 9.472 on prose, 18.946 / 19.094 / 21.143 on code, 9.084 / 9.233 / 9.266 on cold edit and 44.881 / 44.946 / 45.364 on warm edit.
 
-Formatting, workspace Clippy with warnings denied and the CLI environment scrubbing test passed. The environment documentation tests, server startup and targeted tests, scheduler tests, and weight fault-in tests passed. With `OXE_FORBID_FALLBACK=1`, the generated one-layer Q6_K test matched all 192 finite logit values bit for bit with four, six and eight workers. Eight Q4_K, Q6_K and native MiniCPM5 checks passed on CPU 0 and again on CPU 4. These checks exercise specific paths on both core types. They do not prove that every instruction in a live workload used assembly. The tracked-tree scan found no secrets or SDK material.
+## Verification
+
+Rust formatting, workspace Clippy with warnings denied and qwen4exp excluded, CLI environment scrubbing, environment documentation, server startup, thermal, scheduler and model tests passed. The generated single-layer model compared all finite logits on four, six and eight workers. The guarded CPU checks covered the masked softmax, Q6_K tiles and lane panels, Q4_K and MiniCPM5 on CPUs 0 and 4. The harness checked the speculative and scalar fallback counters and the shadow fallback count after requests. These checks cover instrumented paths. Shadow probes were disabled.
+
+GCC 16.1.1 and Clang 23.1.5 produced identical Linux instruction bytes for `oxe_wave11_prefill.S`, SHA-256 `49c078381a00cd3152fdc09d56d69aca9a2447d9e3788d7f603f07eb5fd4d837`. Clang also assembled Darwin arm64 Mach-O, byte-identical to the base object. The tracked-tree scanner reported zero findings.

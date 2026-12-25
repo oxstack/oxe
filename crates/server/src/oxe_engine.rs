@@ -836,9 +836,8 @@ impl OxeEngine {
                 }
             }
         };
-        // Reclaimable file cache only. Sample after the draft has loaded,
-        // reserving the full context and normal weight headroom. A missing
-        // budget or constrained host keeps demand paging.
+        // Sample after loading the draft. The verified file pages remain
+        // reclaimable, with no change to anonymous or locked allocations.
         if is_linux_m2()
             && matches!(plan.desc.arch.as_str(), "nanbeige" | "minicpm5_moe")
             && ws.info.backing == "file"
@@ -847,10 +846,11 @@ impl OxeEngine {
             let context = eng
                 .ctx_mem()
                 .total(cpus.len(), prefill_cpus.unwrap_or(cpus).len());
-            let budget = crate::cow_pool::headroom()
-                .unwrap_or_default()
-                .saturating_sub(context)
-                .saturating_sub(model::weights::AUTO_THP_HEADROOM_BYTES as usize);
+            let budget = m2_file_budget(
+                crate::cow_pool::headroom(),
+                context,
+                plan.desc.arch == "minicpm5_moe" && n_ctx <= 4608 && ubatch <= 1024,
+            );
             if let Some(report) = ws.warm_file_cache(budget)? {
                 eprintln!(
                     "oxe-server: warmed {} bytes of mapped weights",
@@ -1639,6 +1639,21 @@ fn dflash2_prefill_batched(
     d.stats.prefill_tokens += tokens.len() as u64;
 }
 
+// Small-context MiniCPM5 uses about 0.5 GiB of additional prompt scratch
+// at 1024 rows. Reserve 640 MiB in addition to the context allocations.
+// The file sweep is all-or-nothing and never pins the pages.
+fn m2_file_budget(available: Option<usize>, context: usize, small_mini: bool) -> usize {
+    let reserve = if small_mini {
+        640 << 20
+    } else {
+        model::weights::AUTO_THP_HEADROOM_BYTES as usize
+    };
+    available
+        .unwrap_or_default()
+        .saturating_sub(context)
+        .saturating_sub(reserve)
+}
+
 // The mixed Apple team is for wide prompt batches only. Do not price
 // drafts for eight workers or enable an eight-worker verify schedule.
 fn verify_pool(prefill: &Option<DetachedPool>) -> Option<&DetachedPool> {
@@ -1834,11 +1849,11 @@ fn short_draft_budget(offered: u64, accepted: u64, turbo: bool) -> usize {
     }
 }
 
-// A rejected dense copy costs a full target pass. Probe short edits with
-// eight rows, retaining the ordinary ramp after a complete first match.
+// Apply the same short suffix limit to both the turbo shortcut and
+// the driver. A complete hit still unlocks the ordinary ramp.
 fn dense_copy_width(width: usize, pos: usize, locked: bool, m2: impl FnOnce() -> bool) -> usize {
     if !locked && pos < 256 && m2() {
-        width.min(8)
+        width.min(model::dflash::M2_COPY_ROWS)
     } else {
         width
     }
@@ -2275,6 +2290,8 @@ impl OxeEngine {
                     &mut self.ws_sam_draft_buf,
                 )
                 && self.ws_sam_draft_buf.len() >= if wide { 16 } else { 4 };
+            let first_probe =
+                ramp && !locked && p < 256 && self.short_draft_start.is_some() && is_linux_m2();
             let live = if !burst && ramp && live_turbo && d.sam.len() == p {
                 // An adjacent live match can point at a different occurrence.
                 // Require evidence for the wider continuation on short edits.
@@ -2347,6 +2364,11 @@ impl OxeEngine {
                 if self.ws_sam_draft_buf.is_empty() {
                     return false;
                 }
+            }
+            // Limit the first cross-turn probe when a short edit
+            // has no verified continuation. A full hit reopens the ramp.
+            if first_probe && copy_src == model::dflash::LinearCopySource::WorkspaceSam {
+                self.ws_sam_draft_buf.truncate(3);
             }
             let mut k = self.ws_sam_draft_buf.len();
             let mut n = k + 1;
@@ -5319,11 +5341,16 @@ impl Engine for OxeEngine {
             return usize::MAX;
         }
         let (n, a) = self.spec_counters();
-        short_draft_budget(
-            n.saturating_sub(offered),
-            a.saturating_sub(accepted),
-            self.turbo_copy.is_some() && !sched::is_snapdragon(),
-        )
+        // Before a copy, keep the six-row strict neural probe. Relaxed
+        // requests can use the full block with the control-row cutoff.
+        let turbo = self.turbo_copy.is_some() && !sched::is_snapdragon();
+        let budget =
+            short_draft_budget(n.saturating_sub(offered), a.saturating_sub(accepted), turbo);
+        if self.copy_rows > 0 {
+            budget
+        } else {
+            budget.min(5)
+        }
     }
     fn spec_max_depth(&self) -> usize {
         if self.metal_chain {
@@ -5995,6 +6022,15 @@ HugePages_Total:       0
     }
 
     #[test]
+    fn m2_warmup_preserves_context_and_reserve() {
+        assert_eq!(m2_file_budget(None, 0, true), 0);
+        assert_eq!(m2_file_budget(Some(1 << 30), 2 << 30, true), 0);
+        assert_eq!(m2_file_budget(Some(1 << 30), 384 << 20, true), 0);
+        assert_eq!(m2_file_budget(Some(2 << 30), 384 << 20, true), 1 << 30);
+        assert_eq!(m2_file_budget(Some(2 << 30), 384 << 20, false), 0);
+    }
+
+    #[test]
     fn short_dense_replay_only_on_m2() {
         assert!(prefer_workspace_replay(true, true, 69, || true));
         assert!(!prefer_workspace_replay(false, true, 69, || true));
@@ -6017,7 +6053,7 @@ HugePages_Total:       0
 
     #[test]
     fn short_m2_copy_probes_respect_budget_and_recovery() {
-        assert_eq!(dense_copy_width(16, 69, false, || true), 8);
+        assert_eq!(dense_copy_width(16, 69, false, || true), 12);
         assert_eq!(dense_copy_width(4, 69, false, || true), 4);
         assert_eq!(dense_copy_width(16, 69, true, || true), 16);
         assert_eq!(dense_copy_width(16, 256, false, || true), 16);
