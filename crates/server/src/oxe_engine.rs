@@ -6175,8 +6175,7 @@ impl OxeEngine {
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let fixed = !cfg.turbo
                     && self.fixed_dspark_target()
-                    && (cfg!(all(target_os = "macos", target_arch = "aarch64"))
-                        || crate::cpu_pools::x1_elite());
+                    && !(sched::is_snapdragon() && !crate::cpu_pools::x1_elite());
                 if self.fixed_dspark_target()
                     && sched::is_snapdragon()
                     && !crate::cpu_pools::x1_elite()

@@ -8600,8 +8600,9 @@ impl<'a> Engine<'a> {
             let p = self.moe_placement[slot]
                 .get_or_init(|| cluster::Placement::probe(pool.pinned_cpus()));
             // Static cluster partitioning helps 3+ cluster topologies, whereas
-            // 2-cluster 7-core hosts run faster with flat dynamic stealing.
-            (p.matches(pool.pinned_cpus()) && p.n_l2_clusters > 2).then_some(p)
+            // 2-cluster 7-core Snapdragon hosts run faster with flat dynamic stealing.
+            (p.matches(pool.pinned_cpus()) && (!sched::is_snapdragon() || p.n_l2_clusters > 2))
+                .then_some(p)
         } else {
             None
         };
@@ -8711,10 +8712,17 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")] copy_pf: Option<&prefill::Pf>,
     ) {
         #[cfg(all(any(target_os = "linux", target_os = "macos"), target_arch = "aarch64"))]
-        if (1..=64).contains(&run.toks.len()) && !run.mtp && !self.streams_experts() {
-            // The phase and in-phase barriers share the same wait policy across
-            // both dense looped models (e.g. Nanbeige) and MoE decode/verify
-            // (including 32-row edit replay), avoiding 32-spin futex parking.
+        if !run.mtp
+            && !self.streams_experts()
+            && (if sched::is_snapdragon() {
+                (1..=64).contains(&run.toks.len())
+            } else {
+                (1..=16).contains(&run.toks.len()) && self.plan.desc.arch == "minicpm5_moe"
+            })
+        {
+            // On Snapdragon Oryon, share the short-phase wait policy across dense
+            // looped models (e.g. Nanbeige) and 1..=64 MoE decode/verify rows;
+            // keep the pre-existing minicpm5_moe 1..=16 scope on other platforms.
             ctx.use_short_phase_barriers();
         }
         let tid = ctx.tid;

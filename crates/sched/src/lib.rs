@@ -78,8 +78,13 @@ const ACTIVE_SPINS: u32 = 32;
 const SHORT_PHASE_SPINS: u32 = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
     2048
 } else {
-    262_144
+    16_384
 };
+// On homogeneous Qualcomm Oryon Linux CPUs, short decode phases have 50-200 us
+// inter-thread skew; spinning ~250 us before monitored waits avoids premature
+// futex sleeps across hundreds of barriers per token without affecting
+// heterogeneous Linux AArch64 hosts (such as Apple Silicon Linux).
+const ORYON_SHORT_PHASE_SPINS: u32 = 262_144;
 
 #[inline]
 fn has_events() -> bool {
@@ -323,7 +328,13 @@ fn short_phase_spins() -> u32 {
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&v| v <= 1_000_000)
-            .unwrap_or(SHORT_PHASE_SPINS)
+            .unwrap_or_else(|| {
+                if is_snapdragon() {
+                    ORYON_SHORT_PHASE_SPINS
+                } else {
+                    SHORT_PHASE_SPINS
+                }
+            })
     })
 }
 
@@ -826,7 +837,7 @@ fn run_job(sh: &Shared, tid: usize, sense: &mut u32) {
     };
     // SAFETY: the job pointer is valid until the join barrier completes (see Pool::run).
     unsafe { (*job)(&mut ctx) };
-    if ctx.short_phases {
+    if ctx.short_phases && is_snapdragon() {
         let spins = short_phase_spins();
         sh.barrier
             .wait_with_spins(ctx.sense, spins, spins, false, None);
