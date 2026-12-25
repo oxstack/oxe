@@ -6134,6 +6134,7 @@ pub const ECOSPEC_MAX_CHAIN_NOVEL_RATIO: f64 = 0.90;
 #[derive(Clone, Debug)]
 pub struct SpecCostModel {
     hydra: crate::hydra_policy::HydraController,
+    hydra_fast: crate::hydra_policy::HydraController,
     /// EWMA neural draft time (ms).
     pub draft_ms: f64,
     draft_obs: u32,
@@ -6560,6 +6561,7 @@ impl SpecCostModel {
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
             hydra: Default::default(),
+            hydra_fast: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6613,6 +6615,7 @@ impl SpecCostModel {
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
             hydra: Default::default(),
+            hydra_fast: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6682,6 +6685,7 @@ impl SpecCostModel {
             cal_acc_sum_fast: 24.0,
             slot_succ_fast: [0.75; SPEC_TREE_MAX_VERIFY],
             hydra: Default::default(),
+            hydra_fast: Default::default(),
             slot_tries_fast: [1.0; SPEC_TREE_MAX_VERIFY],
         }
     }
@@ -6696,6 +6700,7 @@ impl SpecCostModel {
     /// and `sibling_alpha` remain preserved.
     pub fn reset_session(&mut self, reset_verify_for_ctx_drop: bool) {
         self.hydra = Default::default();
+        self.hydra_fast = Default::default();
         self.cal_pred_sum = 24.0;
         self.cal_acc_sum = 24.0;
         self.slot_succ = [0.75; SPEC_TREE_MAX_VERIFY];
@@ -6737,7 +6742,7 @@ impl SpecCostModel {
         b1_nodes: usize,
         is_fast: bool,
     ) -> bool {
-        let s7_min = if is_fast {
+        let s7_min = if is_fast && !self.is_moe() {
             0.35
         } else {
             DEFAULT_SPEC_2BLOCK_MIN_S7
@@ -10788,7 +10793,13 @@ impl DsparkGuard {
         self.probing = false;
     }
 
-    fn hydra_width(eng: &Engine, cost: &mut SpecCostModel, budget: usize, bypass: bool) -> usize {
+    fn hydra_width(
+        eng: &Engine,
+        cost: &mut SpecCostModel,
+        budget: usize,
+        bypass: bool,
+        fast: bool,
+    ) -> usize {
         if bypass || budget <= 1 {
             return budget;
         }
@@ -10799,10 +10810,15 @@ impl DsparkGuard {
         if mode == Some("off") {
             return budget;
         }
-        let k = cost
-            .hydra
-            .calibrated_depth(cost, budget - 1, eng.hydra_slope_us());
-        let width = 1 + cost.hydra.probe(k, budget - 1);
+        let slope = eng.hydra_slope_us();
+        let (k, width) = if fast {
+            let k = cost.hydra_fast.calibrated_depth(cost, budget - 1, slope);
+            (k, 1 + cost.hydra_fast.probe(k, budget - 1))
+        } else {
+            let k = cost.hydra.calibrated_depth(cost, budget - 1, slope);
+            (k, 1 + cost.hydra.probe(k, budget - 1))
+        };
+        let _ = k;
         if mode == Some("trace") {
             eprintln!("dspark-hydra: budget={budget} width={width}");
         }
@@ -11831,11 +11847,34 @@ impl DsparkDriver {
         self.copy_survivals
             .fill_survivals(source, match_len, k, &mut surv[..n]);
         let vpool = eng.select_verify_team_for(pool, verify_pool, n);
-        let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
+        let relaxed_copy = eng.relax_delta() > 0.0 && eng.greedy_head_only();
+        let (g, active) = if relaxed_copy {
+            eng.verify_copy_relaxed(vpool, &vt[..n], &surv[..n])
+        } else if eng.is_fast_mode() && eng.relax_delta() == 0.0 {
+            eng.verify_fast_replay(vpool, &vt[..n], &surv[..n])
+        } else {
+            eng.verify_copy(vpool, &vt[..n], &surv[..n])
+        };
         self.recycler.observe_verify(&vt[..active], &g[..active]);
         self.ouroboros
             .harvest_verify_linear(&vt[..active], &g[..active]);
-        let a = exact_copy_prefix(&vt[..n], &g[..active]);
+        let a = if relaxed_copy {
+            let mut acc = 0usize;
+            while acc + 1 < active {
+                let (_, pred_val) = eng.gather_argmax_val(acc);
+                if eng
+                    .accepts_child(acc, acc + 1, vt[acc + 1], g[acc], pred_val)
+                    .is_some()
+                {
+                    acc += 1;
+                } else {
+                    break;
+                }
+            }
+            acc
+        } else {
+            exact_copy_prefix(&vt[..n], &g[..active])
+        };
         eng.commit(a + 1);
         let t2 = Instant::now();
         let verify_ms = (t2 - t1).as_secs_f64() * 1e3;
@@ -12155,7 +12194,8 @@ impl DsparkDriver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || fusion || eng.relax_delta() > 0.,
+            adaptive || fusion,
+            eng.relax_delta() > 0.,
         );
         if budget == 1 {
             self.guard.clear_probing();
@@ -12203,8 +12243,7 @@ impl DsparkDriver {
         let history = self.sam.tokens();
         let recent = &history[history.len().saturating_sub(16)..];
         // Horizon and fusion use timing-independent proposal schedules.
-        let use_route_price =
-            !adaptive && !fusion && self.cost_model.expert_bytes() != 0 && eng.relax_delta() == 0.0;
+        let use_route_price = !adaptive && !fusion && self.cost_model.expert_bytes() != 0;
         let route_price = use_route_price.then_some(RoutePrice {
             cost: &self.cost_model,
             recent,
@@ -12442,10 +12481,16 @@ impl DsparkDriver {
             eng.plan.desc.n_layer,
             verify_ms,
         );
-        if !adaptive && !fusion && !fast && active <= tree.parents.len() {
-            self.cost_model
-                .hydra
-                .tree(&tree.parents[..active], &path[..commit_m]);
+        if !adaptive && !fusion && active <= tree.parents.len() {
+            if fast {
+                self.cost_model
+                    .hydra_fast
+                    .tree(&tree.parents[..active], &path[..commit_m]);
+            } else {
+                self.cost_model
+                    .hydra
+                    .tree(&tree.parents[..active], &path[..commit_m]);
+            }
         }
         self.cost_model.observe_tree_acceptance_for(
             &tree,
@@ -12692,7 +12737,8 @@ impl DsparkDriver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || eng.relax_delta() > 0.,
+            adaptive,
+            eng.relax_delta() > 0.,
         );
         if budget == 1 {
             self.guard.clear_probing();
@@ -21736,7 +21782,8 @@ impl DFlash2Driver {
             eng,
             &mut self.cost_model,
             budget,
-            adaptive || fusion || npu_ready || eng.relax_delta() > 0.,
+            adaptive || fusion || npu_ready,
+            eng.relax_delta() > 0.,
         );
         if budget == 1 {
             self.guard.clear_probing();

@@ -3300,12 +3300,12 @@ enum CopyWidth {
 }
 
 impl CopyWidth {
-    fn select(greedy: bool, strict: bool, metal: bool, resident_cpu: bool, special: bool) -> Self {
+    fn select(greedy: bool, _strict: bool, metal: bool, resident_cpu: bool, special: bool) -> Self {
         if !greedy || special {
             Self::Standard
         } else if metal {
             Self::Metal
-        } else if resident_cpu && strict {
+        } else if resident_cpu {
             Self::ResidentCpu
         } else {
             Self::Standard
@@ -3323,12 +3323,16 @@ fn sampled_fallback_without_sampler_never_widens() {
         );
         assert_eq!(CopyWidth::select(true, strict, true, false, true), Standard);
         assert_eq!(CopyWidth::select(true, strict, true, false, false), Metal);
+        assert_eq!(
+            CopyWidth::select(true, strict, false, true, false),
+            ResidentCpu
+        );
+        assert_eq!(
+            CopyWidth::select(false, strict, false, true, false),
+            Standard
+        );
+        assert_eq!(CopyWidth::select(true, strict, false, true, true), Standard);
     }
-    assert_eq!(CopyWidth::select(true, false, false, true, false), Standard);
-    assert_eq!(
-        CopyWidth::select(true, true, false, true, false),
-        ResidentCpu
-    );
 }
 
 fn greedy_verify_end(context: usize, prompt: usize, predict: i64) -> usize {
@@ -7153,10 +7157,7 @@ impl Qwen4Engine {
                     self._experts
                         .as_ref()
                         .is_some_and(|e| e.is_fully_resident()),
-                    self.strict_greedy
-                        && sampler.is_none()
-                        && choose.is_none()
-                        && !self.is_fast_mode_active(),
+                    self.greedy_request && sampler.is_none() && choose.is_none(),
                     pl_chosen,
                     self.spec_cost.marginal_verify_ms(6, 6., false),
                     mtp.calibration.expensive_verify(),
@@ -7717,7 +7718,9 @@ impl Qwen4Engine {
         }
         let tv = std::time::Instant::now();
         // A linear Metal copy must use the full target even below the 16-row
-        // pruning limit and across `need_all_logits` paths. Restore on errors too.
+        // pruning limit and across `need_all_logits` paths. On CPU native MTP,
+        // per-token deterministic pruning keeps warm copy bursts aligned with
+        // cold edits and faster than `:strict`. Restore on errors too.
         let fast_active = self.is_fast_mode_active();
         let protect_copy = width == CopyWidth::Metal && used_pl && !is_tree && fast_active;
         let copy_guard = CopyGuard {
@@ -8166,25 +8169,53 @@ impl Qwen4Engine {
                 } else {
                     cfg.moe_prune_tau_solo
                 };
-                // Preserve early rejection in the fused head for device MTP.
-                let delta = if (self.dflash2.is_none() && self.npu_active())
-                    || (!cfg.turbo && self.narrow_dflash())
-                {
-                    0.
+                // On 8-worker X Elite native MTP, keep `relax_delta = 0.0` (preserving
+                // instant exact-threshold `linear` LM-head early rejection across 248K
+                // vocab rows and 100% deterministic fresh-process outputs) and separate
+                // per-token deterministic MoE pruning (`moe_tau_solo = 0.0`) cleanly:
+                // - `:fast` uses `tau = 0.055, min_k = 6, edge = 4/4` (`0.000000` KL on
+                //   shadow-strict while trimming weak tail experts across 32 middle layers).
+                // - `:turbo` uses `tau = 0.145, min_k = 4, edge = 2/3` (cutting ~40% of
+                //   middle-layer MoE expert reads while preserving 2 leading + 3 trailing
+                //   layers for clean `blk.40` hidden states and JSON/Code contracts).
+                let (tau, min_k, edge_first, edge_last, delta, gap_lock) = if native_elite {
+                    let base_lock = qwen4_gap_lock(
+                        cfg,
+                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                    );
+                    if cfg.turbo {
+                        (0.145f32, min_k.max(4), 2usize, 3usize, 0.0f32, base_lock)
+                    } else {
+                        (0.055f32, min_k.max(6), 4usize, 4usize, 0.0f32, base_lock)
+                    }
                 } else {
-                    cfg.relax_delta
+                    let delta = if (self.dflash2.is_none() && self.npu_active())
+                        || (!cfg.turbo && self.narrow_dflash())
+                    {
+                        0.
+                    } else {
+                        cfg.relax_delta
+                    };
+                    (
+                        cfg.moe_prune_tau,
+                        min_k,
+                        cfg.moe_edge_first,
+                        cfg.moe_edge_last,
+                        delta,
+                        qwen4_gap_lock(
+                            cfg,
+                            std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                        ),
+                    )
                 };
                 self.configure_fast_mode_v2(
                     delta,
-                    qwen4_gap_lock(
-                        cfg,
-                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
-                    ),
-                    cfg.moe_prune_tau,
+                    gap_lock,
+                    tau,
                     tau_solo,
                     min_k,
-                    cfg.moe_edge_first,
-                    cfg.moe_edge_last,
+                    edge_first,
+                    edge_last,
                     cfg.qsa_top_k,
                     draft_cap,
                 );

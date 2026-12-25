@@ -1753,11 +1753,10 @@ impl LayerPool {
             if let Some(s_hot) = empty_hot {
                 // SAFETY: both slots belong to this pool and no other thread touches `self` here.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        self.slot_ptr(s_cpu),
-                        self.slot_ptr(s_hot),
-                        self.slot,
-                    );
+                    let p_hot = self.slot_ptr(s_hot);
+                    std::ptr::copy_nonoverlapping(self.slot_ptr(s_cpu), p_hot, self.slot);
+                    #[cfg(feature = "npu-prefill")]
+                    Qwen4Experts::clean_moe_bank(p_hot, self.slot);
                 }
                 self.owner[s_hot] = e as i32;
                 self.map[eu] = s_hot as i32;
@@ -1812,6 +1811,8 @@ impl LayerPool {
                 let p_cpu = self.slot_ptr(s_cpu);
                 std::ptr::copy_nonoverlapping(p_hot, tmp.as_mut_ptr(), self.slot);
                 std::ptr::copy_nonoverlapping(p_cpu, p_hot, self.slot);
+                #[cfg(feature = "npu-prefill")]
+                Qwen4Experts::clean_moe_bank(p_hot, self.slot);
                 std::ptr::copy_nonoverlapping(tmp.as_ptr(), p_cpu, self.slot);
             }
             self.owner[s_hot] = e as i32;
@@ -2134,6 +2135,11 @@ impl LayerPool {
             // SAFETY: same exclusive victim ownership as the IO submission
             // below. Publish only a complete slab, otherwise re-read it.
             if v.restore(e, unsafe { std::slice::from_raw_parts_mut(buf, self.slot) }) {
+                #[cfg(feature = "npu-prefill")]
+                if victim < self.hot_n {
+                    // SAFETY: `buf` is an exclusively owned `hot_rpcmem` slot.
+                    unsafe { Qwen4Experts::clean_moe_bank(buf, self.slot) };
+                }
                 self.state[victim].store(READY, Release);
                 return self.make_entry(victim);
             }
@@ -7067,20 +7073,147 @@ impl Qwen4Experts {
         assigned
     }
 
-    /// Cached rpcmem on Linux Oryon. The caller owns a mapped, 64-byte
-    /// aligned range until the device submission or worker barrier.
+    #[cfg(all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"))]
+    #[inline]
+    fn sync_banks_enabled() -> bool {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() != Ok("0"))
+    }
+
+    #[cfg(all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"))]
+    #[inline]
+    fn dcache_line_bytes() -> usize {
+        static LINE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *LINE.get_or_init(|| {
+            let ctr: u64;
+            // SAFETY: reading `CTR_EL0` is unprivileged and side-effect free on AArch64 Linux.
+            unsafe {
+                std::arch::asm!(
+                    "mrs {}, ctr_el0",
+                    out(reg) ctr,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+            dcache_line_stride_from_ctr(ctr)
+        })
+    }
+
+    /// Clean CPU-written cached rpcmem to Point of Coherency (`dc cvac`, CPU -> DMA)
+    /// without invalidating clean lines. Covers `[ptr, ptr + bytes)` using runtime
+    /// `CTR_EL0.DminLine` including non-aligned head/tail bytes.
     #[cfg(feature = "npu-prefill")]
-    unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
+    pub(crate) unsafe fn clean_moe_bank(ptr: *mut u8, bytes: usize) {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *ENABLED.get_or_init(|| std::env::var("OXE_QWEN4_SYNC_BANKS").as_deref() != Ok("0"))
-            {
-                debug_assert_eq!(ptr.addr() % 64, 0);
-                for offset in (0..bytes).step_by(64) {
-                    std::arch::asm!("dc civac, {}", in(reg) ptr.add(offset), options(nostack));
+            if Self::sync_banks_enabled() {
+                let line = Self::dcache_line_bytes();
+                if let Some((lead, total)) = dcache_sync_offsets(ptr.addr(), bytes, line) {
+                    let base = ptr.sub(lead);
+                    let mut off = 0usize;
+                    while off < total {
+                        std::arch::asm!("dc cvac, {}", in(reg) base.add(off), options(nostack));
+                        off = match off.checked_add(line) {
+                            Some(next) => next,
+                            None => break,
+                        };
+                    }
+                    std::arch::asm!("dsb sy", options(nostack));
                 }
-                std::arch::asm!("dsb sy", options(nostack));
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = (ptr, bytes);
+    }
+
+    /// Copy `bytes` from `src` into cached rpcmem `dst` and clean to PoC (`dc cvac`)
+    /// in L1D-hot 16 KiB sub-chunks without issuing a per-chunk `dsb sy`; callers
+    /// execute one `dcache_dsb()` before publishing to the device.
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    unsafe fn copy_clean_moe_bank_nodsb(src: *const u8, dst: *mut u8, bytes: usize) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if Self::sync_banks_enabled() && bytes > 0 {
+                const L1_CHUNK: usize = 16 << 10;
+                let line = Self::dcache_line_bytes();
+                let mut pos = 0usize;
+                while pos < bytes {
+                    let chunk = (bytes - pos).min(L1_CHUNK);
+                    let d = dst.add(pos);
+                    std::ptr::copy_nonoverlapping(src.add(pos), d, chunk);
+                    if let Some((lead, total)) = dcache_sync_offsets(d.addr(), chunk, line) {
+                        let base = d.sub(lead);
+                        let mut off = 0usize;
+                        while off < total {
+                            std::arch::asm!("dc cvac, {}", in(reg) base.add(off), options(nostack));
+                            off = match off.checked_add(line) {
+                                Some(next) => next,
+                                None => break,
+                            };
+                        }
+                    }
+                    pos += chunk;
+                }
+                return;
+            }
+        }
+        std::ptr::copy_nonoverlapping(src, dst, bytes);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    unsafe fn clean_moe_bank_nodsb(ptr: *mut u8, bytes: usize) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if Self::sync_banks_enabled() {
+                let line = Self::dcache_line_bytes();
+                if let Some((lead, total)) = dcache_sync_offsets(ptr.addr(), bytes, line) {
+                    let base = ptr.sub(lead);
+                    let mut off = 0usize;
+                    while off < total {
+                        std::arch::asm!("dc cvac, {}", in(reg) base.add(off), options(nostack));
+                        off = match off.checked_add(line) {
+                            Some(next) => next,
+                            None => break,
+                        };
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let _ = (ptr, bytes);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[inline]
+    unsafe fn dcache_dsb() {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if Self::sync_banks_enabled() {
+            std::arch::asm!("dsb sy", options(nostack));
+        }
+    }
+
+    /// Clean+invalidate cached rpcmem (`dc civac`, DMA -> CPU) before reading device
+    /// outputs. Covers `[ptr, ptr + bytes)` using runtime `CTR_EL0.DminLine` including
+    /// non-aligned head/tail bytes.
+    #[cfg(feature = "npu-prefill")]
+    pub(crate) unsafe fn sync_moe_bank(ptr: *mut u8, bytes: usize) {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            if Self::sync_banks_enabled() {
+                let line = Self::dcache_line_bytes();
+                if let Some((lead, total)) = dcache_sync_offsets(ptr.addr(), bytes, line) {
+                    let base = ptr.sub(lead);
+                    let mut off = 0usize;
+                    while off < total {
+                        std::arch::asm!("dc civac, {}", in(reg) base.add(off), options(nostack));
+                        off = match off.checked_add(line) {
+                            Some(next) => next,
+                            None => break,
+                        };
+                    }
+                    std::arch::asm!("dsb sy", options(nostack));
+                }
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -7099,6 +7232,7 @@ impl Qwen4Experts {
             }
             self.barrier.wait(nth);
         }
+        let mut cleaned = false;
         if w.is_w4a8 {
             const W_CHUNKS: usize = 4;
             let copy_parts = w.w4a8_copies.len() * W_CHUNKS;
@@ -7112,17 +7246,29 @@ impl Qwen4Experts {
                 if part < copy_parts {
                     let (src_addr, dst_addr, _) = w.w4a8_copies[part / W_CHUNKS];
                     let ch = part % W_CHUNKS;
-                    let lo = W4A8_EXP_BYTES * ch / W_CHUNKS;
-                    let hi = W4A8_EXP_BYTES * (ch + 1) / W_CHUNKS;
-                    std::ptr::copy_nonoverlapping(
-                        (src_addr as *const u8).add(lo),
-                        (dst_addr as *mut u8).add(lo),
-                        hi - lo,
-                    );
+                    let lo = if ch == 0 {
+                        0
+                    } else {
+                        (W4A8_EXP_BYTES * ch / W_CHUNKS) & !127
+                    };
+                    let hi = if ch + 1 == W_CHUNKS {
+                        W4A8_EXP_BYTES
+                    } else {
+                        (W4A8_EXP_BYTES * (ch + 1) / W_CHUNKS) & !127
+                    };
+                    if hi > lo {
+                        Self::copy_clean_moe_bank_nodsb(
+                            (src_addr as *const u8).add(lo),
+                            (dst_addr as *mut u8).add(lo),
+                            hi - lo,
+                        );
+                        cleaned = true;
+                    }
                 } else {
                     let p = part - copy_parts;
                     let task = w.w4a8_packs[p / 3];
                     let mat = p % 3;
+                    let (moff, mlen) = w4a8_mat_range(mat);
                     if let Some((_, bank_addr, _)) = task.bank_cache {
                         let bank_ptr = bank_addr as *mut u8;
                         pack_expert_mat_to_w4a8(
@@ -7131,12 +7277,12 @@ impl Qwen4Experts {
                             bank_ptr,
                             mat,
                         );
-                        let (moff, mlen) = w4a8_mat_range(mat);
-                        std::ptr::copy_nonoverlapping(
+                        Self::copy_clean_moe_bank_nodsb(
                             bank_ptr.add(moff),
                             (task.dst_addr as *mut u8).add(moff),
                             mlen,
                         );
+                        cleaned = true;
                     } else {
                         pack_expert_mat_to_w4a8(
                             g,
@@ -7144,6 +7290,8 @@ impl Qwen4Experts {
                             task.dst_addr as *mut u8,
                             mat,
                         );
+                        Self::clean_moe_bank_nodsb((task.dst_addr as *mut u8).add(moff), mlen);
+                        cleaned = true;
                     }
                 }
             }
@@ -7158,13 +7306,24 @@ impl Qwen4Experts {
                 }
                 let (local, off) = w.copies[part / W_CHUNKS];
                 let ch = part % W_CHUNKS;
-                let lo = bytes * ch / W_CHUNKS;
-                let hi = bytes * (ch + 1) / W_CHUNKS;
-                std::ptr::copy_nonoverlapping(
-                    sh.b_wave_entries[group % 2][local].ptr.add(lo),
-                    st.w.ptr.add(off + lo),
-                    hi - lo,
-                );
+                let lo = if ch == 0 {
+                    0
+                } else {
+                    (bytes * ch / W_CHUNKS) & !127
+                };
+                let hi = if ch + 1 == W_CHUNKS {
+                    bytes
+                } else {
+                    (bytes * (ch + 1) / W_CHUNKS) & !127
+                };
+                if hi > lo {
+                    Self::copy_clean_moe_bank_nodsb(
+                        sh.b_wave_entries[group % 2][local].ptr.add(lo),
+                        st.w.ptr.add(off + lo),
+                        hi - lo,
+                    );
+                    cleaned = true;
+                }
             }
         }
         if !w.gather_rows {
@@ -7186,8 +7345,18 @@ impl Qwen4Experts {
                     st.x.ptr.add(w.x_offs[wi]).cast(),
                 ) {
                     w.failed.store(true, Release);
+                } else {
+                    const TILE_BYTES: usize = 32 * N_EMBD * 2;
+                    Self::clean_moe_bank_nodsb(
+                        st.x.ptr.add(w.x_offs[wi] + rt * TILE_BYTES),
+                        TILE_BYTES,
+                    );
+                    cleaned = true;
                 }
             }
+        }
+        if cleaned {
+            Self::dcache_dsb();
         }
         self.barrier.wait(nth);
         if ith == 0 {
@@ -7245,7 +7414,7 @@ impl Qwen4Experts {
                 } else {
                     descriptors
                 };
-                Self::sync_moe_bank(st.d.ptr.add(d_rel), bytes);
+                Self::clean_moe_bank(st.d.ptr.add(d_rel), bytes);
             }
             // The planner alternates disjoint X/Y/D and cold-weight banks.
             // Defer the even bank only when its partner will be staged before
@@ -7301,10 +7470,6 @@ impl Qwen4Experts {
             let npu = &*self.npu.unwrap();
             match npu.wait_moe_ffn() {
                 Ok(_) => {
-                    // Wave tiles are consecutive, including after a paired split.
-                    if let Some(&base) = w.y_offs.first() {
-                        Self::sync_moe_bank(st.y.ptr.add(base), w.tiles.len() * N_EMBD * 32 * 2);
-                    }
                     npu.record_moe_experts(w.locals.len() as u64);
                     let staged = if w.is_w4a8 {
                         w.w4a8_packs.len() + w.w4a8_copies.len()
@@ -7330,6 +7495,7 @@ impl Qwen4Experts {
         let start = sh.b_wave_bounds[group].0;
         if !w.failed.load(Acquire) {
             let total_tiles = w.tiles.len();
+            const TILE_BYTES: usize = 32 * N_EMBD * 2;
             loop {
                 let ti = w.next_unpack.fetch_add(1, Relaxed);
                 if ti >= total_tiles {
@@ -7337,6 +7503,9 @@ impl Qwen4Experts {
                 }
                 let (wi, rt) = w.tiles[ti];
                 let local = w.locals[wi];
+                // Clean+invalidate each disjoint 128 KiB output tile in parallel across
+                // all compute workers right before unpacking into `c.dst`.
+                Self::sync_moe_bank(st.y.ptr.add(w.y_offs[wi] + rt * TILE_BYTES), TILE_BYTES);
                 if !Self::unpack_expert_y_tile(
                     st.y.ptr.add(w.y_offs[wi]).cast(),
                     &sh.b_pairs[start + local],
@@ -9250,6 +9419,12 @@ impl Qwen4Experts {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
                                     }
                                 }
+                                if t1 > t0 {
+                                    Self::clean_moe_bank(
+                                        st_x.add(t0 * N_EMBD).cast(),
+                                        (t1 - t0) * N_EMBD * 2,
+                                    );
+                                }
                             }
                             if !(*self.sh.get()).moe_waves.is_empty() {
                                 self.launch_moe_wave(c, &g, 0, 0);
@@ -9285,6 +9460,17 @@ impl Qwen4Experts {
                                     ) {
                                         (*self.sh.get()).moe_x_failed.store(true, Release);
                                     }
+                                }
+                            }
+                        }
+                        #[cfg(feature = "npu-prefill")]
+                        if is_prep_steal {
+                            if let Some(st_x) = gather_st_x {
+                                if t1 > t0 {
+                                    Self::clean_moe_bank(
+                                        st_x.add(t0 * N_EMBD).cast(),
+                                        (t1 - t0) * N_EMBD * 2,
+                                    );
                                 }
                             }
                         }
@@ -17991,6 +18177,47 @@ mod tests {
         }
         assert_eq!(TURBO_SKIP_KEEP_PCT.load(Acquire), 0);
     }
+}
+
+#[cfg(any(
+    all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"),
+    test
+))]
+#[inline]
+fn dcache_line_stride_from_ctr(ctr_el0: u64) -> usize {
+    let dmin_line = ((ctr_el0 >> 16) & 0xf) as u32;
+    4usize << dmin_line
+}
+
+#[cfg(any(
+    all(feature = "npu-prefill", target_os = "linux", target_arch = "aarch64"),
+    test
+))]
+#[inline]
+fn dcache_sync_offsets(addr: usize, bytes: usize, line: usize) -> Option<(usize, usize)> {
+    debug_assert!(line.is_power_of_two());
+    if bytes == 0 {
+        return None;
+    }
+    let lead = addr & (line - 1);
+    let total = lead.checked_add(bytes)?;
+    Some((lead, total))
+}
+
+#[test]
+fn dcache_sync_covers_ctr_stride_and_unaligned_tails() {
+    assert_eq!(dcache_line_stride_from_ctr(3 << 16), 32);
+    assert_eq!(dcache_line_stride_from_ctr(4 << 16), 64);
+    assert_eq!(dcache_line_stride_from_ctr(5 << 16), 128);
+    assert_eq!(dcache_sync_offsets(0x1000, 0, 64), None);
+    // Aligned start, non-aligned tail: 65 bytes covers 2x 64-byte lines (0, 64).
+    let (lead, total) = dcache_sync_offsets(0x1000, 65, 64).unwrap();
+    assert_eq!((lead, total), (0, 65));
+    assert_eq!((0..total).step_by(64).collect::<Vec<_>>(), vec![0, 64]);
+    // 64B-aligned descriptor on a 128B DminLine CPU with a 10-byte tail.
+    let (lead, total) = dcache_sync_offsets(0x1040, 100, 128).unwrap();
+    assert_eq!((lead, total), (64, 164));
+    assert_eq!((0..total).step_by(128).collect::<Vec<_>>(), vec![0, 128]);
 }
 
 #[test]

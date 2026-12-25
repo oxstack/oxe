@@ -4940,7 +4940,10 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         auto & am = am_ctx->fused_am;
         // Only a chain has a discardable suffix. Keep plane ranking, branching
         // witnesses, sampled verification and full-logit callers unchanged.
-        bool linear = am.witness && !v2 && !am.sample_k && !write_y && am.relax_delta == 0 &&
+        // When `relax_delta > 0`, `(v - cand) > relax_delta` is a sound early
+        // kill condition (since `max_val >= v` and `effective_relax_delta <= relax_delta`),
+        // preserving exact early rejection and populating `cand_val` directly.
+        bool linear = am.witness && !v2 && !am.sample_k && !write_y &&
             T_eff > 1 && T_eff <= 16 && (wty == GGML_TYPE_Q6_K || wty == GGML_TYPE_Q4_K) && R % 8 == 0;
         for (int i = 1; linear && i < T_eff; ++i)
             linear = am.parents[i] == i - 1 && am.toks[i] >= 0 && am.toks[i] < R;
@@ -4952,7 +4955,9 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                 const auto * group = (const uint8_t *) w->data + (id & ~7) * w->nb[1];
                 repack_quant_row(wty, xp + p * K, qbuf.data(), K);
                 repack_gemv(wty, (int) K, strip_buf, group, qbuf.data(), 8);
-                am.threshold[p] = strip_buf[id & 7];
+                const float cand = strip_buf[id & 7];
+                am.cand_val[p + 1] = cand;
+                am.threshold[p] = cand;
             }
             am.bar.wait(ith, nth);
         }
@@ -5049,7 +5054,7 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
             };
             CandWatch cwatch[FG_GRAPH_SLOTS];
             int n_cwatch = 0;
-            if (!am.sample_k && am_ctx->fused_am.relax_delta > 0.0f) {
+            if (!linear && !am.sample_k && am_ctx->fused_am.relax_delta > 0.0f) {
                 const int64_t t_end = t_beg + t_cnt;
                 for (int64_t ln = 1; ln < T_eff; ++ln) {
                     const int32_t par = am_ctx->fused_am.parents[ln];
@@ -5143,7 +5148,9 @@ void repack_mm_op(ggml_tensor * dst, int ith, int nth, void * ud) {
                             b_val[j] = v;
                             b_idx[j] = (int32_t) (r0 + s0) + loc;
                             if (linear && j + 1 < width &&
-                                fg_beats_draft(v, b_idx[j], am.threshold[j], am.toks[j + 1])) {
+                                (am.relax_delta > 0.0f
+                                    ? ((v - am.threshold[j]) > am.relax_delta)
+                                    : fg_beats_draft(v, b_idx[j], am.threshold[j], am.toks[j + 1]))) {
                                 // C++17 equivalent of fetch_min(j + 1, Relaxed).
                                 int old = (int) width;
                                 while (old > j + 1 && !am.live_lanes.compare_exchange_weak(
@@ -19591,8 +19598,36 @@ int fg_test_linear_head(int nth, bool bench, bool q4) {
                     for (bool hints : {false, true}) {
                         fc->lane_drop_enabled = hints;
                         am.has_surv = hints;
+                        am.relax_delta = 0.0f;
                         scan(true, false);
                         if (!check()) return 4;
+                    }
+                    // Verify relaxed linear early rejection: keep within delta, drop above delta,
+                    // and populate exact cand_val for every lane.
+                    if (keep < T) {
+                        const float gap = logits[(keep - 1) * R + winner[keep - 1]] -
+                                          logits[(keep - 1) * R + am.toks[keep]];
+                        if (gap > 1e-4f) {
+                            fc->lane_drop_enabled = true;
+                            am.has_surv = true;
+                            // Inside relaxation budget: must keep all T lanes.
+                            am.relax_delta = gap + 1e-3f;
+                            scan(true, false);
+                            if (!am.done || am.live_lanes.load() != T) return 6;
+                            for (int i = 1; i < T; ++i) {
+                                if (std::memcmp(&am.cand_val[i], &logits[(i - 1) * R + am.toks[i]], sizeof(float)))
+                                    return 7;
+                            }
+                            // Strictly above relaxation budget: must drop lanes >= keep.
+                            am.relax_delta = gap * 0.5f;
+                            scan(true, false);
+                            if (!check()) return 8;
+                            for (int i = 1; i <= keep; ++i) {
+                                if (std::memcmp(&am.cand_val[i], &logits[(i - 1) * R + am.toks[i]], sizeof(float)))
+                                    return 9;
+                            }
+                            am.relax_delta = 0.0f;
+                        }
                     }
                     continue;
                 }

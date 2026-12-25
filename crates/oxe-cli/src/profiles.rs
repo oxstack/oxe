@@ -75,6 +75,7 @@ fn device_caps(cfg: &Config) -> u32 {
             }
         }
         inject_npu_env_if_needed(
+            false,
             &["--oxe-npu-prefill".into(), "auto".into()],
             &mut env,
             model::dflash::probe_npu_device,

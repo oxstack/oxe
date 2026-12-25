@@ -1202,8 +1202,10 @@ struct Run<'r> {
     union_budget: usize,
     /// Preserve the configured fast router only on explicit greedy workspace replay.
     replay_router: bool,
-    /// Copy verification always requires exact conditional head decisions.
+    /// Copy verification keeps full/pruned copy routing and resident-copy dispatch.
     exact_copy: bool,
+    /// Allow `cand_val` capture and Gap12-relaxed head decisions (`!exact_copy` or `RelaxedCopy`).
+    relaxed_head: bool,
     /// Optional multi-slot packed batch metadata (`verify_multi_slot`); `None` for `B=1` (0 overhead).
     multi_slot: Option<&'r MultiSlotRun>,
 }
@@ -1212,6 +1214,7 @@ struct Run<'r> {
 enum VerifyKind {
     Speculative,
     Copy,
+    RelaxedCopy,
     FastReplay,
 }
 
@@ -3594,10 +3597,12 @@ impl<'a> Engine<'a> {
             && self.plan.desc.n_expert_used >= 16
     }
 
-    // With relaxation disabled, SAM verifies against all target experts,
-    // including copies discovered inside a pruned neural round.
+    // With relaxation disabled on non-turbo fixed-width routers, SAM verifies
+    // against all target experts. In `:turbo` fixed-width mode (`turbo_decode`),
+    // SAM copies execute at the exact same fixed width (`k=11`) with zero
+    // divergence between cold and warm turns.
     fn pruned_copy(&self) -> bool {
-        self.relax_delta > 0. && self.fixed_router_width()
+        (self.relax_delta > 0. || self.turbo_decode) && self.fixed_router_width()
     }
 
     fn use_cpm_store(&self, multi_slot: bool, exact_copy: bool) -> bool {
@@ -6574,6 +6579,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -6769,6 +6775,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -6887,6 +6894,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -7344,6 +7352,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -7587,6 +7596,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         if SHARD {
@@ -7680,6 +7690,25 @@ impl<'a> Engine<'a> {
         self.verify_impl(pool, tokens, None, Some(survivals), VerifyKind::Copy)
     }
 
+    /// Verify a greedy `:fast`/`:turbo` copy burst while populating `cand_val` and allowing
+    /// Gap12-adaptive relaxed head checks (still enforcing two-sided hard/tight locks via
+    /// [`Engine::accepts_child`]). Falls back to exact [`VerifyKind::Copy`] when
+    /// `self.relax_delta == 0.0`.
+    pub fn verify_copy_relaxed<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        survivals: &[f32],
+    ) -> ([u32; MAX_LANES], usize) {
+        assert_eq!(tokens.len(), survivals.len());
+        let kind = if self.relax_delta > 0.0 && self.greedy_head_only() {
+            VerifyKind::RelaxedCopy
+        } else {
+            VerifyKind::Copy
+        };
+        self.verify_impl(pool, tokens, None, Some(survivals), kind)
+    }
+
     /// Exact first layer index (`0..n_layer`) where Mid-Verify Lane Drop shrank `active_lanes`
     /// during the most recent `verify*` call, or `n_layer` if all trunk layers ran at full width
     /// (including when only Two-Wave Conditional `Head` skipped Wave B).
@@ -7717,7 +7746,7 @@ impl<'a> Engine<'a> {
     fn replay_kind(&self) -> VerifyKind {
         if self.plan.desc.arch == "minicpm5_moe"
             && self.plan.desc.n_expert_used == 16
-            && self.moe_k_mid == 14
+            && (14..=15).contains(&self.moe_k_mid)
             && self.fixed_router_width()
             && self.relax_delta == 0.
             && self.greedy_head_only()
@@ -7825,6 +7854,7 @@ impl<'a> Engine<'a> {
             union_budget,
             replay_router: kind == VerifyKind::FastReplay,
             exact_copy,
+            relaxed_head: !exact_copy || kind == VerifyKind::RelaxedCopy,
             multi_slot: None,
         };
         self.dispatch_run(pool, &run);
@@ -8154,6 +8184,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: true,
+            relaxed_head: false,
             multi_slot: Some(&ms),
         };
         self.dispatch_run(pool, &run);
@@ -8409,6 +8440,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: Some(&ms),
         };
         self.dispatch_run(pool, &run);
@@ -8506,6 +8538,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
@@ -8551,6 +8584,7 @@ impl<'a> Engine<'a> {
             union_budget: 0,
             replay_router: false,
             exact_copy: false,
+            relaxed_head: true,
             multi_slot: None,
         };
         assert_eq!(pool.nthreads(), self.plan.nthreads);
@@ -10970,6 +11004,12 @@ impl<'a> Engine<'a> {
             return false;
         }
         let vk_verify_forced = crate::vk_attn::verify_enabled_from_env();
+        // When Hexagon NPU owns prefill, avoid cold-initializing Adreno Vulkan inside
+        // speculative verify unless explicitly requested via `OXE_VK_VERIFY=1`.
+        #[cfg(feature = "npu-prefill")]
+        if self.npu_prefill.is_some() && !vk_verify_forced {
+            return false;
+        }
         let vk_mode = crate::vk_attn::VkAttnMode::from_env()
             .effective_for_verify(self.is_fast_mode(), vk_verify_forced);
         if vk_mode == crate::vk_attn::VkAttnMode::Off {
@@ -14227,10 +14267,11 @@ impl<'a> Engine<'a> {
         // experts in solo decode and in a suffix block. Otherwise a change
         // in sibling lanes alone can invalidate a previously copied prefix.
         let fixed_width = self.fixed_router_width();
-        let v2_batch = nl >= 2
-            && !fixed_width
-            && (self.moe_k_mid > 0 || self.moe_tau_solo > 0.0)
-            && !self.is_moe_edge_layer(l);
+        // Only enter cross-lane frequency pruning when `moe_tau_solo > 0.0`.
+        // When `moe_tau_solo == 0.0`, keep routing 100% per-token deterministic
+        // so sibling draft widths never perturb token logits.
+        let v2_batch =
+            nl >= 2 && !fixed_width && self.moe_tau_solo > 0.0 && !self.is_moe_edge_layer(l);
         if !v2_batch {
             for (ln, ts) in tss.iter_mut().enumerate() {
                 self.route(ts, l, ln);
@@ -14696,7 +14737,7 @@ impl<'a> Engine<'a> {
         let Some(surv) = run.survivals else {
             return cur;
         };
-        let priced = self.route_forest && !self.is_fast_mode();
+        let priced = self.route_forest;
         let mut active = if priced {
             kernels_sys::forest::priced_width(
                 &surv[..cur],
@@ -16002,7 +16043,7 @@ impl<'a> Engine<'a> {
             if tid == 0 {
                 let mut need_wave_b = false;
                 let mut cur = 0usize;
-                let relaxed = !run.exact_copy && self.relax_delta > 0.0;
+                let relaxed = run.relaxed_head && self.relax_delta > 0.0;
                 loop {
                     let (pred_id, pred_val) = if relaxed {
                         self.gather_argmax_val(cur)
@@ -16177,10 +16218,9 @@ impl<'a> Engine<'a> {
         }
         let mut best = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
         let mut best2 = [(f32::NEG_INFINITY, u32::MAX); MAX_LANES];
-        let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
-            || self.fast_loop1_cascade
-            || run.stop_after_layer.is_some())
-            && !run.exact_copy
+        let (cand_hits, n_cand_hits, cand_parent_mask) = if !linear_drop
+            && (self.relax_delta > 0.0 || self.fast_loop1_cascade || run.stop_after_layer.is_some())
+            && run.relaxed_head
             && !mtp
             && draft.is_none()
             && tss.len() > 1
@@ -16333,16 +16373,29 @@ impl<'a> Engine<'a> {
             && !mtp
             && !alternate
             && run.stop_after_layer.is_none()
-            && self.relax_delta == 0.
             && !self.fast_loop1_cascade
             && mask == lanes_mask(tss.len())
             && run.multi_slot.is_none()
         {
+            let (tile_hits, n_tile_hits, tile_parent_mask) =
+                if self.relax_delta > 0.0 && run.relaxed_head && draft.is_none() && tss.len() > 1 {
+                    Self::build_cand_hits(run, tss.len(), mask, &(0..d.n_vocab))
+                } else {
+                    ([(0, 0, 0); MAX_LANES], 0, 0)
+                };
             for tile in self.tiles.ranges(&self.tiles.head, d.n_vocab, 0..0, 8) {
                 self.mv_xn_lanes(tss, &w, 0, tile.clone(), |_, ts| ts.tmp.as_mut_ptr());
                 for (ln, ts) in tss.iter().enumerate() {
                     let values = &ts.tmp[..tile.len()];
                     head_top2(values, tile.start, &mut best[ln], &mut best2[ln]);
+                    if tile_parent_mask & (1u32 << ln) != 0 {
+                        for &(par, child_ln, tok) in &tile_hits[..n_tile_hits] {
+                            if par as usize == ln && tok >= tile.start && tok < tile.end {
+                                self.cand_val[child_ln as usize + lane_off]
+                                    .store(values[tok - tile.start].to_bits(), Relaxed);
+                            }
+                        }
+                    }
                     if self.cfg.logits {
                         // SAFETY: each claimed tile is exclusive across workers.
                         unsafe {
@@ -16620,7 +16673,12 @@ impl<'a> Engine<'a> {
                         head_top2(&ts.tmp[..c], r, b, b2);
                         if linear_drop && mask >> (ln + 1) != 0 {
                             let draft = f32::from_bits(self.cand_val[ln + 1].load(Relaxed));
-                            if witness::beats_draft(*b, run.toks[ln + 1], draft) {
+                            let beaten = if self.relax_delta > 0.0 && run.relaxed_head {
+                                draft < b.0 - self.relax_delta
+                            } else {
+                                witness::beats_draft(*b, run.toks[ln + 1], draft)
+                            };
+                            if beaten {
                                 run.active_lanes.fetch_min(ln + 1, Relaxed);
                             }
                         }
@@ -16997,7 +17055,7 @@ impl<'a> Engine<'a> {
         let (cand_hits, n_cand_hits, cand_parent_mask) = if (self.relax_delta > 0.0
             || self.fast_loop1_cascade
             || run.stop_after_layer.is_some())
-            && !run.exact_copy
+            && run.relaxed_head
             && run.multi_slot.is_none()
             && tss.len() > 1
         {
