@@ -737,6 +737,9 @@ pub(super) struct Pf {
 // SAFETY: PfThread cells are used only by their worker; shared buffers follow the step rules.
 unsafe impl Sync for Pf {}
 
+#[cfg(feature = "npu-prefill")]
+type DualOverlapFn<'a> = &'a dyn Fn(&mut Ctx, &mut PfThread);
+
 impl Drop for Pf {
     fn drop(&mut self) {
         // Evict any cached Vulkan `VK_EXT_external_memory_host` scratch imports (`qf`/`o`/`qkv`)
@@ -9837,8 +9840,7 @@ impl<'a> Engine<'a> {
                     // right before mutating `pf.x[t]` so `pf.x[t]` stays L1D-hot for unpack.
                     let mut touched = shexp_y_off.is_some();
                     if !touched && !tok_skipped {
-                        for j in 0..ku {
-                            let e_raw = ids[j];
+                        for &e_raw in &ids[..ku] {
                             if e_raw >= 0
                                 && (e_raw as usize) < ne
                                 && wave_yoff[e_raw as usize].0 != u32::MAX
@@ -10422,11 +10424,10 @@ impl<'a> Engine<'a> {
                     let ids = unsafe { pf.ids.s(t * ku..(t + 1) * ku) };
                     let tok_skipped = ids[0] < 0 || (ids[0] as usize) >= ne;
                     let mut saved = is_last_wave || shexp_y_off.is_some();
-                    if !saved {
+                    if !saved && !tok_skipped {
                         unsafe {
                             let wave_yoff = pf.npu_moe_wave_yoff[slot_idx].s(0..ne);
-                            for j in 0..ku {
-                                let e_raw = ids[j];
+                            for &e_raw in &ids[..ku] {
                                 if e_raw >= 0
                                     && (e_raw as usize) < ne
                                     && wave_yoff[e_raw as usize].0 != u32::MAX
@@ -10437,7 +10438,7 @@ impl<'a> Engine<'a> {
                             }
                         }
                     }
-                    if saved && !tok_skipped {
+                    if saved {
                         unsafe {
                             pf.x.s(t * de..(t + 1) * de)
                                 .copy_from_slice(pf.g.s(t * de..(t + 1) * de));
@@ -16829,7 +16830,7 @@ impl<'a> Engine<'a> {
         wde: WeightRef,
         start_w: usize,
         wave0_rpc: WaveLaunch,
-        mut overlap: Option<&dyn Fn(&mut Ctx, &mut PfThread)>,
+        mut overlap: Option<DualOverlapFn<'_>>,
     ) -> WaveLaunch {
         const MAX_MOE_WAVES: usize = 24;
         let d = &self.plan.desc;
