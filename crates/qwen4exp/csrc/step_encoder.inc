@@ -1325,7 +1325,11 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
 #endif
         if(requireKv && !s.resident) {
             auto forbid=std::getenv("OXE_FORBID_FALLBACK");
-            if(forbid && !strcmp(forbid,"1")) {
+            std::string_view fallback(forbid ? forbid : "");
+            constexpr std::string_view whitespace = " \t\n\r\f\v";
+            const auto first = fallback.find_first_not_of(whitespace);
+            const auto last = fallback.find_last_not_of(whitespace);
+            if(first != std::string_view::npos && fallback.substr(first, last-first+1) == "1") {
                 [prefix waitUntilCompleted];
                 return false;
             }

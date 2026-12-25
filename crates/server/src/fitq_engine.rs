@@ -408,7 +408,8 @@ impl Native {
                         }
                         Err(e)
                             if policy == "auto"
-                                && std::env::var("OXE_FORBID_FALLBACK").as_deref() != Ok("1") =>
+                                && !std::env::var("OXE_FORBID_FALLBACK")
+                                    .is_ok_and(|v| v.trim() == "1") =>
                         {
                             eprintln!("FITQ Metal head unavailable, using CPU ({e})");
                             false
@@ -420,10 +421,18 @@ impl Native {
             };
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let metal = false;
-            let gpu = !metal
-                && mtp
-                && budget - plan.total >= 512 << 20
-                && session.enable_adreno().is_ok();
+            let gpu = if !metal && mtp && budget - plan.total >= 512 << 20 {
+                match session.enable_adreno() {
+                    Ok(()) => true,
+                    Err(e) => {
+                        sched::forbid_fallback("FITQ Adreno head");
+                        eprintln!("FITQ Adreno head unavailable, using CPU ({e})");
+                        false
+                    }
+                }
+            } else {
+                false
+            };
             eprintln!("FITQ Adreno head={gpu}");
             // The largest supported sidecar and loader scratch fit in
             // 176 MiB. Keep the same headroom for subsequent BF16 staging.
@@ -993,10 +1002,11 @@ impl Engine for Native {
     fn prepare_fast_experts(&mut self, mode: crate::engine::FastMode) -> Result<bool> {
         Ok(self.turbo && mode.is_turbo())
     }
-    fn release_accelerators(&mut self) {
+    fn release_accelerators(&mut self) -> Result<()> {
         // SIGTERM exits the process without running Drop. Disconnect first,
         // then wait for staging and the device to be destroyed by their owner.
-        self.stop()
+        self.stop();
+        Ok(())
     }
     fn spec_budget(&self, predict: i64, decoded: usize) -> usize {
         let remaining = usize::try_from(predict)
@@ -1295,7 +1305,7 @@ fn fitq_verified_bonus_and_rewind() {
         [6]
     );
     assert_eq!(engine.tokens, [0, 1, 2, 3, 4]);
-    engine.release_accelerators();
+    engine.release_accelerators().unwrap();
     assert!(engine.owner.is_none());
 }
 

@@ -47,13 +47,27 @@ fn main() {
     let darwin = apple_cpu::darwin();
     // Linux native kernels keep their ISA floor even when Rust targets Apple Silicon.
     // Preserve the Apple load policy for those builds despite the native I8MM macro.
+    println!("cargo:rerun-if-env-changed=OXE_C_TARGET_CPU");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+    let rust_cpu = rustflags
+        .split('\x1f')
+        .rev()
+        .find_map(|flag| flag.trim_start_matches("-C").strip_prefix("target-cpu="));
+    let c_cpu = std::env::var("OXE_C_TARGET_CPU").ok();
     let apple_linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && std::env::var("CARGO_ENCODED_RUSTFLAGS")
-            .unwrap_or_default()
-            .split('\x1f')
-            .rev()
-            .find_map(|flag| flag.trim_start_matches("-C").strip_prefix("target-cpu="))
-            .is_some_and(|cpu| cpu.starts_with("apple-"));
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && (c_cpu
+            .as_deref()
+            .is_some_and(|cpu| cpu.starts_with("apple-"))
+            || rust_cpu.is_some_and(|cpu| cpu.starts_with("apple-"))
+            || (cfg!(target_os = "linux")
+                && c_cpu.as_deref().is_none_or(|cpu| cpu == "native")
+                && rust_cpu.is_none_or(|cpu| cpu == "native")
+                && std::fs::read("/proc/device-tree/compatible").is_ok_and(|dt| {
+                    dt.split(|&b| b == 0)
+                        .any(|id| matches!(id, b"apple,t8112" | b"apple,arm-platform"))
+                })));
 
     let arch = if darwin { apple_cpu::M1 } else { CPU_ARCH };
     let base = |b: &mut cc::Build| {

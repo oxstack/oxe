@@ -67,12 +67,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .filter(|a| a.ip().is_loopback());
     // A direct path is local to this process. Never send it as a model
     // alias to an existing (possibly remote) endpoint.
-    if std::path::Path::new(&model).is_file()
-        || nemoexp::is_directory(model.as_ref())
-        || oxe_control::checkpoint::locate(model.as_ref())
-            .map_err(|e| e.to_string())?
-            .is_some()
-    {
+    if is_direct_model(&model) {
         let cfg = models_cmd::direct_config(&model)?;
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         let url = format!(
@@ -111,6 +106,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return serve_cmd::temporary(cfg, listener, move || chat(&url, &model, prompt));
     }
     chat(&base, &model, prompt)
+}
+
+fn is_direct_model(model: &str) -> bool {
+    std::fs::metadata(model).is_ok_and(|path| path.is_file() || path.is_dir())
+}
+
+#[test]
+fn run_cmd_recognizes_hf_mlx_checkpoint_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in ["config.json", "tokenizer.json", "model.safetensors"] {
+        std::fs::write(dir.path().join(file), []).unwrap();
+    }
+    assert!(is_direct_model(dir.path().to_str().unwrap()));
+    assert!(!is_direct_model(
+        dir.path().join("missing").to_str().unwrap()
+    ));
 }
 
 const LIMIT: u64 = 8 << 20;

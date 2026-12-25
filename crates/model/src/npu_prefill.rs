@@ -763,6 +763,259 @@ impl Backend for BoundedBackend {
         }
         Ok(())
     }
+    fn stream_ready(&self, session: usize) -> bool {
+        self.inner.stream_ready(session)
+    }
+    fn stream_submit_gemm(&mut self, session: usize, g: &oxn::GemmArgs) -> Result<(), String> {
+        self.inner.stream_submit_gemm(session, g)
+    }
+    fn stream_submit_gemm_w8a8(
+        &mut self,
+        session: usize,
+        w: &oxn::GemmW8a8Args,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_gemm_w8a8(session, w)
+    }
+    fn stream_submit_hc_chain(
+        &mut self,
+        session: usize,
+        h: &oxn::HcChainArgs,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_hc_chain(session, h)
+    }
+    fn stream_submit_batch(&mut self, session: usize, b: &oxn::BatchArgs) -> Result<(), String> {
+        self.inner.stream_submit_batch(session, b)
+    }
+    fn stream_submit_vtcm_draft_step(
+        &mut self,
+        session: usize,
+        target_h_slot: u32,
+        target_h_off: u32,
+        target_h_bytes: u32,
+        steps: u32,
+        seed_tok: u32,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_vtcm_draft_step(
+            session,
+            target_h_slot,
+            target_h_off,
+            target_h_bytes,
+            steps,
+            seed_tok,
+        )
+    }
+    fn stream_poll_stats(&mut self, session: usize) -> Result<Option<oxn::GemmStats>, String> {
+        self.inner.stream_poll_stats(session)
+    }
+    fn stream_wait_stats(&mut self, session: usize) -> Result<oxn::GemmStats, String> {
+        self.inner.stream_wait_stats(session)
+    }
+    fn stream_poll_vtcm_draft_step(
+        &mut self,
+        session: usize,
+        steps: u32,
+    ) -> Result<Option<oxn::VtcmDraftStepStats>, String> {
+        self.inner.stream_poll_vtcm_draft_step(session, steps)
+    }
+    fn stream_wait_vtcm_draft_step(
+        &mut self,
+        session: usize,
+        steps: u32,
+    ) -> Result<oxn::VtcmDraftStepStats, String> {
+        self.inner.stream_wait_vtcm_draft_step(session, steps)
+    }
+    fn supports_gemm_w4a8(&mut self) -> bool {
+        self.inner.supports_gemm_w4a8()
+    }
+    fn gemm_w8a8_with_aux(
+        &mut self,
+        session: usize,
+        a: &oxn::GemmW8a8Args,
+        aux_off: u32,
+    ) -> Result<oxn::GemmStats, String> {
+        self.inner.gemm_w8a8_with_aux(session, a, aux_off)
+    }
+    fn dsa(&mut self, session: usize, d: &oxn::DsaParams) -> Result<oxn::GemmStats, String> {
+        self.inner.dsa(session, d)
+    }
+    fn supports_dsa(&mut self) -> bool {
+        self.inner.supports_dsa()
+    }
+    fn supports_dsa_stream(&mut self) -> bool {
+        self.inner.supports_dsa_stream()
+    }
+    fn supports_nemo_mxfp4_moe(&mut self) -> bool {
+        self.inner.supports_nemo_mxfp4_moe()
+    }
+    fn nemo_mxfp4_moe(
+        &mut self,
+        session: usize,
+        args: &oxn::NemoMxfp4Args,
+    ) -> Result<oxn::GemmStats, String> {
+        self.inner.nemo_mxfp4_moe(session, args)
+    }
+    fn cert_int(&mut self, x: u32, y: u32, blocks: u32) -> Result<(), String> {
+        self.inner.cert_int(x, y, blocks)
+    }
+    fn supports_vtcm_draft(&mut self) -> bool {
+        self.inner.supports_vtcm_draft()
+    }
+    fn supports_nemo_gdp(&mut self) -> bool {
+        self.inner.supports_nemo_gdp()
+    }
+    fn nemo_gdp(
+        &mut self,
+        session: usize,
+        p: &oxn::NemoGdpParams,
+    ) -> Result<oxn::NemoGdpStats, String> {
+        self.inner.nemo_gdp(session, p)
+    }
+    fn vtcm_draft_load(
+        &mut self,
+        session: usize,
+        slot: u32,
+        off: u32,
+        bytes: u32,
+        expected_crc: Option<u32>,
+    ) -> Result<oxn::VtcmDraftLoadStats, String> {
+        self.inner
+            .vtcm_draft_load(session, slot, off, bytes, expected_crc)
+    }
+    fn vtcm_draft_reset_kv(&mut self, session: usize) -> Result<oxn::VtcmDraftKvStats, String> {
+        self.inner.vtcm_draft_reset_kv(session)
+    }
+    fn vtcm_draft_rewind_kv(
+        &mut self,
+        session: usize,
+        new_pos: u32,
+    ) -> Result<oxn::VtcmDraftKvStats, String> {
+        self.inner.vtcm_draft_rewind_kv(session, new_pos)
+    }
+    fn vtcm_draft_crc(&mut self, session: usize) -> Result<oxn::VtcmDraftCrcStats, String> {
+        self.inner.vtcm_draft_crc(session)
+    }
+    fn vtcm_draft_step(
+        &mut self,
+        session: usize,
+        target_h_slot: u32,
+        target_h_off: u32,
+        target_h_bytes: u32,
+        steps: u32,
+        seed_tok: u32,
+    ) -> Result<oxn::VtcmDraftStepStats, String> {
+        self.inner.vtcm_draft_step(
+            session,
+            target_h_slot,
+            target_h_off,
+            target_h_bytes,
+            steps,
+            seed_tok,
+        )
+    }
+    fn supports_w8a8_xu8(&mut self) -> bool {
+        self.inner.supports_w8a8_xu8()
+    }
+    fn supports_w8a8_relu2(&mut self) -> bool {
+        self.inner.supports_w8a8_relu2()
+    }
+    fn supports_moe_ycol(&mut self) -> bool {
+        self.inner.supports_moe_ycol()
+    }
+    fn nano_power(&mut self, active: bool) {
+        self.inner.nano_power(active)
+    }
+    fn supports_vae_band(&self) -> bool {
+        self.inner.supports_vae_band()
+    }
+    fn vae_band(&mut self, session: usize, args: [u32; 5]) -> Result<u32, String> {
+        self.inner.vae_band(session, args)
+    }
+    fn vae_roof(&mut self, session: usize) -> Result<[u32; 4], String> {
+        self.inner.vae_roof(session)
+    }
+    fn set_hmxclk(&mut self, session: usize, enable: bool) -> Result<u32, String> {
+        self.inner.set_hmxclk(session, enable)
+    }
+}
+
+#[test]
+fn bounded_backend_forwards_stream_and_capabilities() {
+    struct Probe;
+    impl Backend for Probe {
+        fn name(&self) -> &'static str {
+            "probe"
+        }
+        fn sessions(&self) -> usize {
+            2
+        }
+        fn vtcm_bytes(&self) -> u32 {
+            0
+        }
+        fn alloc(&mut self, _: usize, _: usize) -> Result<oxn::Buf, String> {
+            unreachable!()
+        }
+        fn gemm(&mut self, _: usize, _: &oxn::GemmArgs) -> Result<oxn::GemmStats, String> {
+            unreachable!()
+        }
+        fn supports_stream(&mut self) -> bool {
+            true
+        }
+        fn stream_ready(&self, session: usize) -> bool {
+            session == 1
+        }
+        fn stream_poll_stats(&mut self, session: usize) -> Result<Option<oxn::GemmStats>, String> {
+            Err(format!("poll {session}"))
+        }
+        fn stream_wait_vtcm_draft_step(
+            &mut self,
+            session: usize,
+            steps: u32,
+        ) -> Result<oxn::VtcmDraftStepStats, String> {
+            Err(format!("draft {session} {steps}"))
+        }
+        fn session_failed(&self) -> bool {
+            true
+        }
+        fn supports_moe_ycol(&mut self) -> bool {
+            true
+        }
+        fn supports_multi_ffn(&mut self) -> bool {
+            true
+        }
+        fn supports_gemm_swiglu(&mut self) -> bool {
+            true
+        }
+        fn supports_gemm_w4a8(&mut self) -> bool {
+            true
+        }
+        fn supports_vtcm_draft(&mut self) -> bool {
+            true
+        }
+    }
+
+    let mut backend = BoundedBackend {
+        inner: Box::new(Probe),
+        usage: Arc::new(PdUsage::new(2)),
+        #[cfg(feature = "npu-device")]
+        guarded_dma: false,
+    };
+    assert!(backend.supports_stream());
+    assert!(!backend.stream_ready(0));
+    assert!(backend.stream_ready(1));
+    assert_eq!(
+        backend.stream_poll_stats(1).err().as_deref(),
+        Some("poll 1")
+    );
+    assert_eq!(
+        backend.stream_wait_vtcm_draft_step(1, 3).err().as_deref(),
+        Some("draft 1 3")
+    );
+    assert!(backend.session_failed());
+    assert!(backend.supports_moe_ycol());
+    assert!(backend.supports_multi_ffn());
+    assert!(backend.supports_gemm_swiglu());
+    assert!(backend.supports_gemm_w4a8());
+    assert!(backend.supports_vtcm_draft());
 }
 
 /// Threshold above which pure-dense multi-session device setup skips low session counts (`1.9 GiB`).
@@ -4860,12 +5113,13 @@ impl Prefill {
         // Four sessions eliminated the W4A8 host bank, but slowed native
         // 1K serial prefill. Keep the native layout available for experiments.
         let w4a8 = w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
-        let full_hot = match std::env::var("OXE_NPU_FULL_HOT").as_deref() {
-            Ok("1") => true,
-            Ok("0") => false,
-            Err(std::env::VarError::NotPresent) => w4a8 && !multipd::calibrated_x_plus(),
+        let full_hot_override = match std::env::var("OXE_NPU_FULL_HOT").as_deref() {
+            Ok("1") => Some(true),
+            Ok("0") => Some(false),
+            Err(std::env::VarError::NotPresent) => None,
             _ => return Err("OXE_NPU_FULL_HOT must be 0 or 1".into()),
         };
+        let full_hot = full_hot_override.unwrap_or(w4a8 && !multipd::calibrated_x_plus());
         let working = cfg.kv_reserve;
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
@@ -4890,12 +5144,7 @@ impl Prefill {
             ))
         });
         let attempts = if snap_mini {
-            let (pd_cap, max_sessions) = if w4a8 {
-                (2000 << 20, 4)
-            } else {
-                (3200 << 20, 2)
-            };
-            multipd::session_attempts_with_pd_cap(budget, max_sessions, mirror_bytes, pd_cap)
+            multipd::snap_mini_attempts(budget, w4a8, full_hot_override, mirror_bytes)
         } else if w4a8 && full_hot {
             multipd::session_attempts_with_pd_cap(budget, 4, mirror_bytes, multipd::W4A8_PD_CAP)
         } else {
@@ -6289,6 +6538,7 @@ impl Prefill {
                         }
                     }
                 }
+                sched::forbid_fallback("Q6_K dense FFN to W8");
                 for ((g_id, u_id, d_id), blk) in items {
                     fb_pairs.entry((g_id, u_id)).or_insert((blk, Some(d_id)));
                     fb_singles.entry(d_id).or_insert(blk);

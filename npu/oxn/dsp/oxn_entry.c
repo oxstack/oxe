@@ -1577,6 +1577,15 @@ static int op_resmode(const struct oxn_cmd * c, struct oxn_rsp * r) {
     return 0;
 }
 
+static inline void dcache_cleaninva_range(const void *p, size_t len) {
+    if (!len) return;
+    const uintptr_t end = (uintptr_t)p + len;
+    for (uintptr_t line = (uintptr_t)p & ~(uintptr_t)31u; line < end; line += 32u) {
+        asm volatile("dccleaninva(%0)" :: "r"(line) : "memory");
+    }
+    asm volatile("syncht" ::: "memory");
+}
+
 /* One producer per session. The RPC holds cmd_mu for the entire burst.
  * Snapshot the command before validation and keep all DMA under this T0. */
 static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct oxn_rsp *r) {
@@ -1591,7 +1600,7 @@ static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct o
             if (HAP_perf_get_qtimer_count() - last > 960000) goto park;
             asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->req) : "memory");
         } while (m->req != seq);
-        asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->cmd) : "memory");
+        dcache_cleaninva_range(&m->cmd, sizeof(m->cmd));
         struct oxn_cmd cmd = m->cmd;
         struct oxn_rsp rsp = { .magic = OXN_MAGIC, .op = cmd.op };
         if (cmd.ver != OXN_PROTO_VER) rsp.status = OXN_E_PROTO_VER;
@@ -1614,7 +1623,7 @@ static __attribute__((noinline)) int op_stream(const struct oxn_cmd *c, struct o
         }
         if (g.dq) { dma_queue_flush(g.dq); dmwait(); }
         m->rsp = rsp;
-        asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->rsp) : "memory");
+        dcache_cleaninva_range(&m->rsp, sizeof(m->rsp));
         m->ack = seq;
         asm volatile("dccleaninva(%0)\n syncht" :: "r"(&m->ack) : "memory");
         r->v[0] = seq;
@@ -1653,10 +1662,6 @@ static int op_cap_info(const struct oxn_cmd *c, struct oxn_rsp *r) {
     return 0;
 }
 
-static inline void queue_sync(void *p) {
-    asm volatile("dccleaninva(%0)\n syncht" :: "r"(p) : "memory");
-}
-
 static int op_ring_drain(const struct oxn_cmd *c, struct oxn_rsp *r) {
     const uint32_t slot = c->a[0], epoch = c->a[1], first = c->a[2];
     const uint32_t count = c->a[3], cancel = c->a[4];
@@ -1669,8 +1674,8 @@ static int op_ring_drain(const struct oxn_cmd *c, struct oxn_rsp *r) {
         (epoch == g.queue_epoch ? first != g.queue_next || slot != g.queue_slot : first != 0))
         return fail(r, OXN_E_MODE_ARGS, first);
     struct oxn_queue *q = (void *)(uintptr_t)g.slot[slot].va;
-    queue_sync(&q->producer);
-    queue_sync(&q->consumer);
+    dcache_cleaninva_range(&q->producer, sizeof(q->producer));
+    dcache_cleaninva_range(&q->consumer, sizeof(q->consumer));
     if (q->producer != first + count || q->consumer != first)
         return fail(r, OXN_E_MODE_ARGS, count);
 
@@ -1678,7 +1683,7 @@ static int op_ring_drain(const struct oxn_cmd *c, struct oxn_rsp *r) {
      * ECHO payloads. No descriptor can supply a pointer or a DMA length. */
     for (uint32_t i = 0; i < count; ++i) {
         struct oxn_entry *e = &q->entries[(first+i) % OXN_QUEUE_DEPTH];
-        queue_sync(e);
+        dcache_cleaninva_range(e, sizeof(*e));
         if (e->epoch != epoch || e->seq != first+i || e->op != OXN_OP_ECHO || e->done)
             return fail(r, OXN_E_MODE_ARGS, i);
         g.queue_values[i] = e->value;
@@ -1689,13 +1694,13 @@ static int op_ring_drain(const struct oxn_cmd *c, struct oxn_rsp *r) {
         struct oxn_entry *e = &q->entries[(first+i) % OXN_QUEUE_DEPTH];
         e->result = cancel ? 0 : g.queue_values[i];
         e->done = cancel ? 2 : 1;
-        queue_sync(e);
+        dcache_cleaninva_range(e, sizeof(*e));
     }
     g.queue_slot = slot;
     g.queue_epoch = epoch;
     g.queue_next = first + count;
     q->consumer = g.queue_next;
-    queue_sync(&q->consumer);
+    dcache_cleaninva_range(&q->consumer, sizeof(q->consumer));
     r->v[0] = count;
     return 0;
 }

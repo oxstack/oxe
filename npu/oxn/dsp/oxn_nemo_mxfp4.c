@@ -1061,9 +1061,9 @@ static __attribute__((noinline)) void nemo_mxfp4_dot_block(
  * T0 driver: full multi-expert validation + double-buffered pipeline.
  * ========================================================================= */
 static inline void nemo_dcinva_range(const void *ptr, uint32_t bytes) {
-    const uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)63u;
-    const uintptr_t end   = ((uintptr_t)ptr + bytes + 63u) & ~(uintptr_t)63u;
-    for (uintptr_t a = start; a < end; a += 64u) {
+    const uintptr_t start = (uintptr_t)ptr & ~(uintptr_t)31u;
+    const uintptr_t end   = ((uintptr_t)ptr + bytes + 31u) & ~(uintptr_t)31u;
+    for (uintptr_t a = start; a < end; a += 32u) {
         asm volatile("dcinva(%0)" :: "r"(a) : "memory");
     }
     asm volatile("syncht" ::: "memory");

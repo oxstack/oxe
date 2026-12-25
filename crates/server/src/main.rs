@@ -3120,7 +3120,9 @@ fn serve<E: Engine>(
                     }
                 }
             },
-            |w| w.engine.release_accelerators(),
+            |w| {
+                let _ = w.engine.release_accelerators();
+            },
         );
         if let Some(p) = packer {
             p.shutdown();

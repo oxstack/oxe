@@ -461,8 +461,10 @@ pub trait Engine: Send + 'static {
     /// 256K vocab): `0` = HARD_LOCK, `1` = TIGHT, `2` = NORMAL. Passed once at worker startup.
     fn set_token_lock_tiers(&mut self, _tiers: &[u8]) {}
     /// W2 opt-in backend teardown while the worker owns its engine exclusively.
-    /// Must complete before the process exits; ordinary engines own no devices.
-    fn release_accelerators(&mut self) {}
+    /// Must complete before the process exits, even when returning an error.
+    fn release_accelerators(&mut self) -> Result<()> {
+        Ok(())
+    }
 
     /// Called exclusively between requests. Engines that opt in must wake in admit_request.
     fn hibernate(&mut self) -> bool {
@@ -1186,10 +1188,10 @@ impl Engine for StubEngine {
     }
     #[cfg(test)]
     fn hibernate(&mut self) -> bool {
-        self.release_accelerators();
-        true
+        self.release_accelerators().is_ok()
     }
-    fn release_accelerators(&mut self) {
+    fn release_accelerators(&mut self) -> Result<()> {
         self.released_accelerators += 1;
+        Ok(())
     }
 }

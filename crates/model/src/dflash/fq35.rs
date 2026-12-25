@@ -154,7 +154,7 @@ impl Draft {
         static COUNT: AtomicU64 = AtomicU64::new(0);
         let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         eprintln!("Fq3p5 draft CPU fallback #{count} ({reason})");
-        if std::env::var("OXE_FORBID_FALLBACK").as_deref() == Ok("1") {
+        if std::env::var("OXE_FORBID_FALLBACK").is_ok_and(|v| v.trim() == "1") {
             return Err(std::io::Error::other("Fq3p5 draft fallback forbidden"));
         }
         Ok(())
