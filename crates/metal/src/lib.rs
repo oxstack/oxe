@@ -973,15 +973,24 @@ fn run_resident(
             return moe::prompt(plan, ws, tokens, kv, logits, taps, (ctx, stride), inject);
         }
         let mut graph = Graph::open_parts(plan, ws, false, capacity, Some(kv))
-            .inspect_err(|e| eprintln!("Metal prefill: {e}"))
+            .inspect_err(|e| {
+                eprintln!("Metal prefill: {e}");
+                if e == "Metal graph initialization failed" {
+                    sched::forbid_fallback("Metal resident graph initialization failed");
+                }
+            })
             .ok()?;
         graph.integer_prefill = integer;
         let (anchor, features) = graph
             .prefill(tokens, Some(logits))
-            .inspect_err(|e| eprintln!("Metal prefill: {e}"))
+            .inspect_err(|e| {
+                eprintln!("Metal prefill: {e}");
+                sched::forbid_fallback("Metal resident prefill failed");
+            })
             .ok()?;
         if !taps.is_empty() {
             if taps.len() != features.len() {
+                sched::forbid_fallback("Metal resident prefill tap length mismatch");
                 return None;
             }
             taps.copy_from_slice(features);

@@ -122,14 +122,14 @@ RAYON_NUM_THREADS=12 cargo test --locked -p nemoexp --lib bench_routed_decode --
 
 Run alone for the process-wide allocation assertion. One synthetic token uses ten distinct 768 → 4096 → 768 experts. Each format uses the same seeded input and source weights, biased to yield about 80% squared ReLU zeros. Timings include resident lookups, activation preparation, both projections, squared ReLU and weighted reduction in rank order. They exclude the router, shared FFN, other model layers, packing and storage I/O. The in-tree serial comparison uses the grouped path with a single token. The benchmark checks equal STQ output bits, warm misses, sparsity and allocations.
 
-On n0rpan (Linux x86_64, Intel i9-9880H, 8 physical cores, 12 Rayon workers), the median of 11 warm iterations after three warmups gave the following times in milliseconds. The original column uses the same synthetic workload added to a separate build of `011069fe`. The other columns use `363a83e4`. Speedup divides the original time by the parallel time.
+On Linux x86_64 (Intel i9-9880H, 8 physical cores, 12 Rayon workers), the median of 11 warm iterations after three warmups gave the following times in milliseconds. The original column uses the same synthetic workload added to a separate build of `011069fe`. The other columns use `363a83e4`. Speedup divides the original time by the parallel time.
 
 | Payload | Original STQ | Grouped STQ | Parallel STQ | Speedup | Compact MXFP4 | STQ zeros | MXFP4 zeros |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 2.5 | 372.850 | 359.553 | 58.481 | 6.38× | 12.094 | 78.61% | 79.77% |
 | 3 | 375.191 | 413.587 | 64.518 | 5.82× | 11.883 | 79.38% | 79.77% |
 
-Both STQ weighted sums matched their original BLAKE3 hashes. The parallel path recorded zero warm misses and zero allocations in the process-wide probe. The portable Rust trellis decoder remained slower than compact MXFP4 on this host. These results measure the CPU scheduling change on one routed layer. Confirm full-model throughput, miss counts and capacity on Yoga with the original packs.
+Both STQ weighted sums matched their original BLAKE3 hashes. The parallel path recorded zero warm misses and zero allocations in the process-wide probe. The portable Rust trellis decoder remained slower than compact MXFP4 on this host. These results measure the CPU scheduling change on one routed layer. Confirm full-model throughput, miss counts and capacity on Snapdragon X Elite with the original packs.
 
 ## Reproduce
 
@@ -144,7 +144,7 @@ The full_shape benchmark uses four synthetic MXFP4 experts per shape and eight i
 
 ## Native Apple M2 measurements
 
-Apple MacBook Air M2, Asahi Linux ARM64, one performance core (CPU 7), Rust 1.100.1, native CPU code generation. **Snapdragon X measurements on Yoga are pending.** These are warm, single-core synthetic projection measurements. They do not predict generation speed, model quality or cache hit rates.
+Apple MacBook Air M2, Asahi Linux ARM64, one performance core (CPU 7), Rust 1.100.1, native CPU code generation. **Snapdragon X Elite measurements are pending.** These are warm, single-core synthetic projection measurements. They do not predict generation speed, model quality or cache hit rates.
 
 ### Integer kernel schedule
 

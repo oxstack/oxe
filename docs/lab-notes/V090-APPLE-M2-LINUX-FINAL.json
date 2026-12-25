@@ -5966,7 +5966,7 @@
   "server_sha256": "327eaf3d804bd547253ba14a8828e4d09e46a35c622e075537d7b2355793a2f1",
   "commit": "5ca5967bd63b03dc52715db1190c5e411130f2c3",
   "date": "2026-12-17",
-  "host": "air, Apple MacBook Air M2 16 GiB, Omarchy Linux 7.3.0-11-1-ARCH aarch64",
+  "host": "Apple M2, Apple MacBook Air M2 16 GiB, Omarchy Linux 7.3.0-11-1-ARCH aarch64",
   "build": "cargo build --release --locked -p server --bin oxe-server",
   "rustc": "1.99.1",
   "argv": [

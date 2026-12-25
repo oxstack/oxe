@@ -6139,7 +6139,7 @@ mod imp {
             self.bar.wait(nth);
             let mt_ref = &*self.mt.get();
             if !mt_ref.ok {
-                return 1;
+                return -1;
             }
             let union_start = mt_ref.union_start;
             let union_n_grp = mt_ref.union_n_grp;
@@ -6250,7 +6250,7 @@ mod imp {
             self.bar.wait(nth);
             let mt_ref = &*self.mt.get();
             if !mt_ref.ok {
-                return 1;
+                return -1;
             }
             let kv_slot = mt_ref.kv_slot;
             let kv_stride = mt_ref.kv_stride;
@@ -6362,7 +6362,7 @@ mod imp {
             if (*self.mt.get()).ok {
                 0
             } else {
-                1
+                -1
             }
         }
 
@@ -6399,8 +6399,9 @@ mod imp {
         /// Multi-threaded ggml `FG_VK_QSA_WAIT` handler (called on all `ith in 0..nth`).
         /// Waits for the in-flight Adreno fence on `ith == 0`, then cooperatively scatters
         /// `[T, H, 256]` results into ggml `dst[d, h, t]` (skipped when zero-copy `Out` wrote
-        /// directly into `dst_data`). Returns `0` on success, `1` on error (causing
-        /// `fg_vk_qsa_wait_op` to fall back seamlessly to CPU Union-Pool QSA).
+        /// directly into `dst_data`). Returns `0` on success, `-1` on runtime error (causing
+        /// `fg_vk_qsa_wait_op` to fall back to CPU Union-Pool QSA, or fail fast under
+        /// `OXE_FORBID_FALLBACK=1`).
         #[allow(clippy::too_many_arguments)]
         pub(crate) unsafe fn wait_ggml_async(
             &self,
@@ -6433,7 +6434,7 @@ mod imp {
             self.bar.wait(nth);
             let mt_ref = &*self.mt.get();
             if !mt_ref.ok {
-                return 1;
+                return -1;
             }
 
             if !mt_ref.out_zc {
@@ -7647,7 +7648,7 @@ mod imp {
             }
 
             // 3. WorkerBarrier error-path deadlock test: trigger `failed=true` and verify all 8 threads
-            //    exit cleanly with `rc = 1` (never hanging in `WorkerBarrier`).
+            //    exit cleanly with `rc = -1` (never hanging in `WorkerBarrier`).
             eng.failed.store(true, Ordering::Release);
             let eng_ref: &Qwen4VkQsa = &eng;
             let q_addr = q.as_ptr() as usize;
@@ -7678,7 +7679,7 @@ mod imp {
                             ith,
                             8,
                         );
-                        assert_eq!(rc, 1);
+                        assert_eq!(rc, -1);
                     });
                 }
             });

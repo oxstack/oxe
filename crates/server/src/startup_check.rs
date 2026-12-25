@@ -874,8 +874,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_VDRAFT_ASYNC", Kind::Bool01),
     ("OXE_MINI_METAL_DSPARK", Kind::Word(&["on", "off", "0"])),
     ("OXE_MINI_METAL_FLASH", Kind::Word(&["on", "off", "0"])),
-    // tests, benches and build scripts (never read by a serving process; listed so they are not "unknown")
     ("OXE_ADAPTIVE_MOE_SPEC", Kind::Any),
+    // additional runtime controls (tests, benches and build scripts live in LOCAL below)
     ("OXE_ANE_IMAGE_FFN", Kind::Bool01),
     ("OXE_ANE_PREFILL", Kind::Bool01),
     ("OXE_ATTN_F16_FUSED", Kind::Word(&["auto", "on", "off"])),
@@ -976,6 +976,7 @@ const LOCAL: &[&str] = &[
     "OXE_UPDATE_CHANNEL",
     "OXE_VULKAN_QWEN_STEP",
     "OXE_WITH_MODEL",
+    "OXN_Q4K_HMX",
     "OXN_W13A_CHECK_REF",
     "OXN_W13A_DUMP_REF",
     "OXE_MESH_SECRET",
@@ -1747,5 +1748,21 @@ fn known_environment_keys_are_unique() {
         assert!(check_env(&[("OXE_NPU_MOE_YCOL".into(), value.into())])
             .errors
             .is_empty());
+    }
+    let runtime: std::collections::HashSet<&str> = runtime_keys().collect();
+    for key in ["OXE_QSA_UNION", "OXE_ADAPTIVE_MOE_SPEC"] {
+        assert!(runtime.contains(key), "{key} missing from runtime_keys");
+    }
+    for key in [
+        "OXE_ASM_KERNELS",
+        "OXN_Q4K_HMX",
+        "OXN_W13A_CHECK_REF",
+        "OXN_W13A_DUMP_REF",
+    ] {
+        assert!(LOCAL.contains(&key), "{key} missing from LOCAL");
+        assert!(
+            !runtime.contains(key),
+            "{key} must not overlap KNOWN/runtime_keys"
+        );
     }
 }

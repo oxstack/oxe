@@ -1932,7 +1932,8 @@ fn main() {
                     (cpus, None)
                 }
                 (None, None, Some(threads)) => {
-                    let (mut cpus, pcpus) = server::cpu_pools::default_oxe_cpu_pools();
+                    let (mut cpus, pcpus) =
+                        server::cpu_pools::default_oxe_cpu_pools_for(model_arch);
                     let all = sched::online_allowed_cpus();
                     let limit = std::thread::available_parallelism()
                         .map_or(all.len(), |n| all.len().min(n.get()));

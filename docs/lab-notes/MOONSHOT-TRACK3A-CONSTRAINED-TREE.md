@@ -1,7 +1,7 @@
 # Track 3A · Exact constrained output projection
 
 Base revision `62292f7` (v0.6.0). These are development measurements on
-`n0rpan`, an x86_64 host running QEMU 11.1.2 with `-cpu max` for AArch64.
+a Linux x86_64 host running QEMU 11.1.2 with `-cpu max` for AArch64.
 The results measure emulated CPU kernel latency only. Snapdragon throughput,
 whole-request latency, cache residency and physical DRAM counters remain unmeasured.
 

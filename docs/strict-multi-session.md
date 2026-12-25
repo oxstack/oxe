@@ -26,7 +26,7 @@ On a Linux ARM host with the Qwen4 model available, set `OXE_MODEL_QWEN4` to its
 OXE_EXPERT_RENDEZVOUS=1 OXE_COHORT_KV_HYBRID=1 cargo test --locked -p server --features flash live_chat_step_matches_solo_greedy_trajectories -- --ignored
 ```
 
-## Miniature Nano results on n0rpan
+## Miniature Nano results on Linux x86_64
 
 The cohort test uses a 2,053-token prefix, a divergent token and a decode step. It checks full logits, greedy IDs and serialized state before and after tail and in-prefix rewinds. The table counts active F16 KV payload, excluding reserved capacity, recurrent banks and weights. It includes eight trunk DSA layers and one lagged teacher layer.
 

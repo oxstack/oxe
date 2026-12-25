@@ -6507,6 +6507,8 @@ impl<'a> Engine<'a> {
                         PH_ATT_OUT_DENSE,
                         None,
                     );
+                } else {
+                    sched::forbid_fallback("Vulkan prefill retry");
                 }
             }
         }
@@ -13623,6 +13625,9 @@ impl<'a> Engine<'a> {
                         crate::vk_attn::mt_copy_out(0, q_gpu_a, nh, nkv, pf.o.p(0), tid, nth);
                     }
                 } else if q_gpu_a > 0 {
+                    if ua_vk_ok {
+                        sched::forbid_fallback("DualPipe Vulkan uA prefill retry");
+                    }
                     self.pf_materialize_cpu_q_range(pf, ts, 0, q_gpu_a, tid);
                     ctx.barrier();
                     let fa2_ag = pf.fa2 && padded_n_kv(p0 + q_gpu_a - 1, n_ctx) > pf.cap;
@@ -13700,6 +13705,9 @@ impl<'a> Engine<'a> {
                         crate::vk_attn::mt_copy_out(0, q_gpu_a, nh, nkv, pf.o.p(0), tid, nth);
                     }
                 } else if q_gpu_a > 0 {
+                    if ua_vk_ok {
+                        sched::forbid_fallback("DualPipe Vulkan uA prefill retry");
+                    }
                     if !force_vk_dual_cpu || ua_npu_staged {
                         // `pf_att_prep_range` skipped `q16`/`q8` for GPU-owned `[0..q_gpu_a)` (and
                         // for `[q_gpu_a..n_a)` when staged for HMX); materialize every row CPU will run.
@@ -14043,6 +14051,9 @@ impl<'a> Engine<'a> {
                         );
                     }
                 } else if q_gpu_b > 0 {
+                    if ub_vk_ok {
+                        sched::forbid_fallback("DualPipe Vulkan uB prefill retry");
+                    }
                     // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_b)`; materialize lazily now.
                     self.pf_materialize_cpu_q_range(pf, ts, n_a, q_gpu_b, tid);
                     ctx.barrier();
@@ -14108,6 +14119,9 @@ impl<'a> Engine<'a> {
                     crate::vk_attn::mt_copy_out(1, q_gpu_b, nh, nkv, pf.o.p(n_a * att_w), tid, nth);
                 }
             } else if q_gpu_b > 0 {
+                if ub_vk_ok {
+                    sched::forbid_fallback("DualPipe Vulkan uB prefill retry");
+                }
                 if !force_vk_dual_cpu {
                     // `pf_att_prep_range` skipped `q16`/`q8` for `[0..q_gpu_b)`; materialize lazily now.
                     self.pf_materialize_cpu_q_range(pf, ts, n_a, q_gpu_b, tid);

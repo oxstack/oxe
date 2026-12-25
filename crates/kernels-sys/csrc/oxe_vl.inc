@@ -32,6 +32,26 @@
 #define OXE_VL_TILE 16
 
 namespace {
+[[maybe_unused]] static bool oxe_vl_forbid_fallback_enabled() {
+    static const bool forbid = [] {
+        const char * v = std::getenv("OXE_FORBID_FALLBACK");
+        if (!v) return false;
+        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+        if (*v != '1') return false;
+        ++v;
+        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+        return *v == '\0';
+    }();
+    return forbid;
+}
+
+[[maybe_unused]] static __attribute__((cold, noinline)) void oxe_vl_forbid_fallback(const char * site) {
+    if (oxe_vl_forbid_fallback_enabled()) {
+        std::fprintf(stderr, "OXE_FORBID_FALLBACK=1: %s\n", site);
+        std::abort();
+    }
+}
+
 // Non-temporal streaming prefetch (AArch64 PRFM PLDL1STRM): streams cold weights into L1 without
 // evicting Oryon-1's shared 12 MiB L2 (KV cache, activations, hot experts).
 template <int BYTES, int STEP>
