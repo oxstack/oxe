@@ -993,7 +993,7 @@ async fn try_handle_json_schema_request<E: Engine>(
     let cancel_guard = crate::service::cancel_on_close(&mut gp, &tx);
     let progress = Arc::new(crate::generate::Progress::default());
     gp.progress = Some(progress.clone());
-    crate::service::spawn_keepalive(&tx, progress, st.sse_keepalive);
+    crate::service::spawn_keepalive(&tx, progress.clone(), st.sse_keepalive);
 
     let meta = crate::api::ChatMeta {
         id: format!("chatcmpl-{}", crate::api::random_hex()),
@@ -1029,6 +1029,9 @@ async fn try_handle_json_schema_request<E: Engine>(
         let bytes = sent.clone();
         let res =
             run_structured_blocking(st.clone(), work.clone(), prompt, gp.clone(), move |part| {
+                progress
+                    .decoding
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 if part.text.is_empty() && part.probs.is_empty() {
                     return true;
                 }
@@ -1061,7 +1064,7 @@ async fn try_handle_json_schema_request<E: Engine>(
             .await;
         match res {
             Ok(r) => {
-                if !ephemeral {
+                if !ephemeral && r.timings.resume_src != "memo" {
                     crate::service::spawn_persist(&st, session, req_no);
                 }
                 let sent_n = probs_sent
@@ -1168,6 +1171,7 @@ async fn structured_stream_registers_work_and_sends_prefill_keepalives() {
     use std::time::Duration;
     let st =
         crate::tests_long_append::slow_state(Duration::from_millis(2), Duration::from_millis(1));
+    st.lock_worker().engine.decode_sleep = Duration::from_millis(10);
     let body = serde_json::json!({
         "messages": [{"role":"user","content":"hi"}],
         "stream": true, "max_tokens": 8,
@@ -1191,10 +1195,25 @@ async fn structured_stream_registers_work_and_sends_prefill_keepalives() {
     };
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 1);
     let mut keepalive = false;
+    let mut decoded = false;
     while let Some(frame) = rx.recv().await {
-        keepalive |= frame.starts_with(": ");
+        if frame.starts_with(": ") {
+            assert!(
+                !decoded,
+                "structured stream sent a keepalive after decode: {frame}"
+            );
+            keepalive = true;
+        } else if let Some(json) = frame.strip_prefix("data: ") {
+            decoded |= serde_json::from_str::<serde_json::Value>(json).is_ok_and(|value| {
+                value
+                    .pointer("/choices/0/delta/content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            });
+        }
     }
     assert!(keepalive, "structured stream sent no prefill keepalive");
+    assert!(decoded, "structured stream sent no decoded content");
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
 

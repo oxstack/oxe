@@ -5113,7 +5113,7 @@ impl Prefill {
         // Four sessions eliminated the W4A8 host bank, but slowed native
         // 1K serial prefill. Keep the native layout available for experiments.
         let w4a8 = w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
-        let full_hot_override = match std::env::var("OXE_NPU_FULL_HOT").as_deref() {
+        let full_hot_override = match std::env::var("OXE_NPU_FULL_HOT").as_deref().map(str::trim) {
             Ok("1") => Some(true),
             Ok("0") => Some(false),
             Err(std::env::VarError::NotPresent) => None,

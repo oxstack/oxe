@@ -55,19 +55,20 @@ fn main() {
         .rev()
         .find_map(|flag| flag.trim_start_matches("-C").strip_prefix("target-cpu="));
     let c_cpu = std::env::var("OXE_C_TARGET_CPU").ok();
+    let target_cpu = c_cpu.as_deref().or(rust_cpu);
     let apple_linux = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
-        && (c_cpu
-            .as_deref()
-            .is_some_and(|cpu| cpu.starts_with("apple-"))
-            || rust_cpu.is_some_and(|cpu| cpu.starts_with("apple-"))
-            || (cfg!(target_os = "linux")
-                && c_cpu.as_deref().is_none_or(|cpu| cpu == "native")
-                && rust_cpu.is_none_or(|cpu| cpu == "native")
-                && std::fs::read("/proc/device-tree/compatible").is_ok_and(|dt| {
-                    dt.split(|&b| b == 0)
-                        .any(|id| matches!(id, b"apple,t8112" | b"apple,arm-platform"))
-                })));
+        && match target_cpu {
+            Some(cpu) if cpu != "native" => cpu.starts_with("apple-"),
+            _ => {
+                cfg!(target_os = "linux")
+                    && std::env::var("HOST").ok() == std::env::var("TARGET").ok()
+                    && std::fs::read("/proc/device-tree/compatible").is_ok_and(|dt| {
+                        dt.split(|&b| b == 0)
+                            .any(|id| matches!(id, b"apple,t8112" | b"apple,arm-platform"))
+                    })
+            }
+        };
 
     let arch = if darwin { apple_cpu::M1 } else { CPU_ARCH };
     let base = |b: &mut cc::Build| {
