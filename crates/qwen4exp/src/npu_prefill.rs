@@ -596,6 +596,41 @@ impl Backend for BoundedBackend {
     fn prefill_stream(&mut self, active: bool) {
         self.inner.prefill_stream(active);
     }
+    fn supports_stream(&mut self) -> bool {
+        self.inner.supports_stream()
+    }
+    fn stream_ready(&self, session: usize) -> bool {
+        self.inner.stream_ready(session)
+    }
+    fn stream_submit_gemm(&mut self, session: usize, g: &oxn::GemmArgs) -> Result<(), String> {
+        self.inner.stream_submit_gemm(session, g)
+    }
+    fn stream_submit_gemm_w8a8(
+        &mut self,
+        session: usize,
+        w: &oxn::GemmW8a8Args,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_gemm_w8a8(session, w)
+    }
+    fn stream_submit_hc_chain(
+        &mut self,
+        session: usize,
+        h: &oxn::HcChainArgs,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_hc_chain(session, h)
+    }
+    fn stream_submit_batch(&mut self, session: usize, b: &oxn::BatchArgs) -> Result<(), String> {
+        self.inner.stream_submit_batch(session, b)
+    }
+    fn stream_poll_stats(&mut self, session: usize) -> Result<Option<oxn::GemmStats>, String> {
+        self.inner.stream_poll_stats(session)
+    }
+    fn stream_wait_stats(&mut self, session: usize) -> Result<oxn::GemmStats, String> {
+        self.inner.stream_wait_stats(session)
+    }
+    fn session_failed(&self) -> bool {
+        self.inner.session_failed()
+    }
     fn set_resmode(&mut self, s: usize, hold: bool) -> Result<(), String> {
         self.inner.set_resmode(s, hold)?;
         if hold {
@@ -3290,7 +3325,11 @@ impl Qwen4NpuPrefill {
     pub fn verify_hmx_enabled(&self) -> bool {
         match self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) {
             2 => true,
-            1 => self.hc_chain_supported && self.pd_usage.stream_capable.load(Ordering::Acquire),
+            1 => {
+                self.hc_chain_supported
+                    && self.pd_usage.stream_capable.load(Ordering::Acquire)
+                    && !sched::calibrated_x_plus()
+            }
             _ => false,
         }
     }
@@ -3310,7 +3349,7 @@ impl Qwen4NpuPrefill {
     pub fn begin_prefill_lease(&self, tokens: usize) -> PrefillHmxLeaseGuard<'_> {
         let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
         let min_stream = if self.verify_hmx_enabled() {
-            DEFAULT_VERIFY_MIN_TOKENS
+            self.verify_hmx_min_tokens()
         } else {
             PREFILL_STREAM_MIN
         };

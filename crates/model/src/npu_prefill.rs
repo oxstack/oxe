@@ -502,6 +502,8 @@ struct PdUsage {
     lease_depth: AtomicUsize,
     stream_active: AtomicBool,
     stream_capable: AtomicBool,
+    #[cfg(feature = "npu-device")]
+    dma_host_reserve: AtomicUsize,
 }
 
 impl PdUsage {
@@ -521,6 +523,8 @@ impl PdUsage {
             lease_depth: AtomicUsize::new(0),
             stream_active: AtomicBool::new(false),
             stream_capable: AtomicBool::new(false),
+            #[cfg(feature = "npu-device")]
+            dma_host_reserve: AtomicUsize::new(multipd::HOST_RESERVE),
         }
     }
 
@@ -597,7 +601,13 @@ impl BoundedBackend {
             return Err("npu prefill: local reserved-capacity limit3.5GiB/PD".into());
         }
         #[cfg(feature = "npu-device")]
-        if self.guarded_dma && bytes > multipd::live_dma_budget().unwrap_or_default() {
+        if self.guarded_dma
+            && bytes
+                > multipd::live_dma_budget_with_reserve(
+                    self.usage.dma_host_reserve.load(Ordering::Acquire),
+                )
+                .unwrap_or_default()
+        {
             return Err("npu prefill: rpcmem_alloc exceeds available host or CMA budget".into());
         }
         let b = if commands {
@@ -730,6 +740,35 @@ impl Backend for BoundedBackend {
     }
     fn supports_stream(&mut self) -> bool {
         self.inner.supports_stream()
+    }
+    fn stream_ready(&self, session: usize) -> bool {
+        self.inner.stream_ready(session)
+    }
+    fn stream_submit_gemm(&mut self, session: usize, g: &oxn::GemmArgs) -> Result<(), String> {
+        self.inner.stream_submit_gemm(session, g)
+    }
+    fn stream_submit_gemm_w8a8(
+        &mut self,
+        session: usize,
+        w: &oxn::GemmW8a8Args,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_gemm_w8a8(session, w)
+    }
+    fn stream_submit_hc_chain(
+        &mut self,
+        session: usize,
+        h: &oxn::HcChainArgs,
+    ) -> Result<(), String> {
+        self.inner.stream_submit_hc_chain(session, h)
+    }
+    fn stream_submit_batch(&mut self, session: usize, b: &oxn::BatchArgs) -> Result<(), String> {
+        self.inner.stream_submit_batch(session, b)
+    }
+    fn stream_poll_stats(&mut self, session: usize) -> Result<Option<oxn::GemmStats>, String> {
+        self.inner.stream_poll_stats(session)
+    }
+    fn stream_wait_stats(&mut self, session: usize) -> Result<oxn::GemmStats, String> {
+        self.inner.stream_wait_stats(session)
     }
     fn session_failed(&self) -> bool {
         self.inner.session_failed()
@@ -4197,7 +4236,7 @@ pub(crate) struct Prefill {
     pub(crate) unsplit_moe: bool,
     early_stream: bool,
     pub(crate) copy_verify: bool,
-    fully_resident_w4a8_moe: bool,
+    pub(crate) fully_resident_w4a8_moe: bool,
     /// Schedule selection is immutable across workers. Native strict keeps
     /// its original split because changing attention changes greedy IDs.
     pub(crate) minicpm5_w4a8: bool,
@@ -4358,7 +4397,7 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static TEST_W4A8_BANK_AVAILABLE: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
-    static TEST_NPU_MOE_PCT: std::cell::Cell<Option<Option<usize>>> =
+    pub(crate) static TEST_NPU_MOE_PCT: std::cell::Cell<Option<Option<usize>>> =
         const { std::cell::Cell::new(None) };
     static TEST_DENSE_Q6K_MOE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
@@ -4870,7 +4909,11 @@ impl Prefill {
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
         let snap_mini = plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus();
-        let spare = multipd::surplus(free, working).unwrap_or_default();
+        let spare = if snap_mini && w4a8 {
+            multipd::surplus_decode(free, working).unwrap_or_default()
+        } else {
+            multipd::surplus(free, working).unwrap_or_default()
+        };
         eprintln!(
             "oxe: prefill admission free={} MiB CPU+KV={} MiB DMA budget={} MiB",
             free >> 20,
@@ -5036,6 +5079,15 @@ impl Prefill {
         let pd_usage = Arc::new(PdUsage::new(ns));
         #[cfg(feature = "npu-device")]
         let guarded_dma = backend.name() == "device" && plan.desc.arch == "minicpm5_moe";
+        #[cfg(feature = "npu-device")]
+        if guarded_dma
+            && multipd::calibrated_x_plus()
+            && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off
+        {
+            pd_usage
+                .dma_host_reserve
+                .store(multipd::DECODE_PRESSURE_RESERVE, Ordering::Release);
+        }
         let mut backend = Box::new(BoundedBackend {
             inner: backend,
             usage: Arc::clone(&pd_usage),
@@ -6448,10 +6500,19 @@ impl Prefill {
         #[cfg(feature = "npu-device")]
         let margins = multipd::weight_margins(ws);
         #[cfg(feature = "npu-device")]
+        let snap_mini_w4a8 =
+            plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus() && moe_w4a8_active;
+        #[cfg(feature = "npu-device")]
         let mirror_budget = || {
             if guarded_dma {
                 multipd::available_after_weights(margins)
-                    .and_then(|free| multipd::surplus(free, cfg.kv_reserve))
+                    .and_then(|free| {
+                        if snap_mini_w4a8 {
+                            multipd::surplus_decode(free, cfg.kv_reserve)
+                        } else {
+                            multipd::surplus(free, cfg.kv_reserve)
+                        }
+                    })
                     .unwrap_or_default()
             } else {
                 usize::MAX
@@ -18711,11 +18772,18 @@ pub fn host_headroom() -> Option<usize> {
 }
 
 #[cfg(feature = "npu-device")]
-pub fn decode_under_pressure(weights: &WeightStore, kv: usize, snap_mini: bool) -> bool {
-    let use_decode_reserve = snap_mini && multipd::calibrated_x_plus();
+pub fn decode_under_pressure(
+    weights: &WeightStore,
+    kv: usize,
+    snap_mini: bool,
+    w4a8: bool,
+) -> bool {
+    let xplus_mini = snap_mini && multipd::calibrated_x_plus();
     multipd::available_after_weights(multipd::weight_margins(weights))
         .and_then(|free| {
-            if use_decode_reserve {
+            if xplus_mini && w4a8 {
+                multipd::surplus_decode_w4a8(free, kv)
+            } else if xplus_mini {
                 multipd::surplus_decode(free, kv)
             } else {
                 multipd::surplus(free, kv)

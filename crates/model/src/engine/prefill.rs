@@ -9349,11 +9349,6 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(feature = "npu-prefill")]
-    #[expect(
-        clippy::excessive_precision,
-        clippy::manual_clamp,
-        reason = "preserve min/max NaN handling and the exact rounding constants"
-    )]
     fn pf_moe_route_range(
         &self,
         pf: &Pf,
@@ -9363,11 +9358,36 @@ impl<'a> Engine<'a> {
         n_sub: usize,
         tid: usize,
     ) {
+        self.pf_moe_route_range_with_prune(pf, ts, l, t_off, n_sub, tid, false);
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[expect(
+        clippy::excessive_precision,
+        clippy::manual_clamp,
+        clippy::needless_range_loop,
+        clippy::too_many_arguments,
+        reason = "preserve min/max NaN handling and the exact rounding constants"
+    )]
+    fn pf_moe_route_range_with_prune(
+        &self,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        t_off: usize,
+        n_sub: usize,
+        tid: usize,
+        prune_verify: bool,
+    ) {
         let d = &self.plan.desc;
         let lt = self.plan.layers[l].moe();
         let (de, ne, ku) = (d.n_embd, d.n_expert, d.n_expert_used);
         let exp_bias = lt.exp_probs_b.map(|id| self.ws.get(id).f32_slice());
         let sg_w = lt.shexp_gate.map(|id| self.ws.get(id).f32_slice());
+        let do_prune = prune_verify
+            && (4..=64).contains(&ku)
+            && !self.is_moe_edge_layer(l)
+            && (self.moe_k_mid > 0 || self.moe_tau_solo > 0.0);
         for tl in share(pf, ts, n_sub, 4, tid) {
             let t = t_off + tl;
             // SAFETY: token `t` routing rows are owned by this thread.
@@ -9391,15 +9411,93 @@ impl<'a> Engine<'a> {
                 for j in 0..ku {
                     w[j] = probs[ids[j] as usize];
                 }
-                if d.expert_weights_norm {
+                let orig_sum = if d.expert_weights_norm {
                     let s = ops::sum(w).min(f32::INFINITY).max(6.103515625e-5);
                     for x in w.iter_mut() {
                         *x /= s;
                     }
+                    1.0
+                } else {
+                    ops::sum(w)
+                };
+                let mut k_eff = ku;
+                if do_prune {
+                    // Match `route_prune_lane(..., None)` + `route_finalize` exactly so
+                    // resident W4A8 copy verify uses the identical middle-layer fixed-K
+                    // routing and renormalization as CPU decode/verify.
+                    let mut order = [0usize; 64];
+                    for j in 0..ku {
+                        order[j] = j;
+                    }
+                    for i in 1..ku {
+                        let cur = order[i];
+                        let w_cur = w[cur];
+                        let mut p = i;
+                        while p > 0 && w[order[p - 1]] < w_cur {
+                            order[p] = order[p - 1];
+                            p -= 1;
+                        }
+                        order[p] = cur;
+                    }
+                    let mut dropped = [false; 64];
+                    let k_floor = if self.moe_k_floor > 0 {
+                        self.moe_k_floor
+                    } else if self.moe_min_k > 0 {
+                        self.moe_min_k
+                    } else {
+                        6
+                    }
+                    .clamp(1, ku);
+                    let k_mid = if self.moe_k_mid > 0 {
+                        self.moe_k_mid.clamp(k_floor, ku)
+                    } else {
+                        ku
+                    };
+                    let tau_shared = self.moe_prune_tau;
+                    for rank in (0..ku).rev() {
+                        if k_eff <= k_floor {
+                            break;
+                        }
+                        let idx = order[rank];
+                        if k_eff > k_mid || (tau_shared > 0.0 && w[idx] < tau_shared) {
+                            dropped[idx] = true;
+                            k_eff -= 1;
+                        }
+                    }
+                    if k_eff < ku {
+                        let mut dst = 0usize;
+                        for j in 0..ku {
+                            if !dropped[j] {
+                                ids[dst] = ids[j];
+                                w[dst] = w[j];
+                                dst += 1;
+                            }
+                        }
+                        for j in k_eff..ku {
+                            ids[j] = -1;
+                            w[j] = 0.0;
+                        }
+                        let s = ops::sum(&w[..k_eff]).min(f32::INFINITY).max(6.103515625e-5);
+                        if d.expert_weights_norm {
+                            for x in &mut w[..k_eff] {
+                                *x /= s;
+                            }
+                        } else {
+                            let ratio = orig_sum / s;
+                            let scale = if ku >= 16 && orig_sum > s {
+                                ratio.sqrt()
+                            } else {
+                                ratio
+                            };
+                            for x in &mut w[..k_eff] {
+                                *x *= scale;
+                            }
+                        }
+                    }
                 }
                 if d.expert_weights_scale != 0.0 && d.expert_weights_scale != 1.0 {
                     let sc = d.expert_weights_scale;
-                    for x in w.iter_mut() {
+                    for x in &mut w[..k_eff] {
                         *x *= sc;
                     }
                 }
@@ -10986,8 +11084,8 @@ impl<'a> Engine<'a> {
         self.pf_dense(pf, ts, &[router_op], n);
         self.bar(ctx, pf, PH_MOE_ROUTER_SHARED);
 
-        // [3] per-token routing
-        self.pf_moe_route_range(pf, ts, l, 0, n, tid);
+        // [3] per-token routing (honor fixed-K copy pruning ONLY on verify, never prompt prefill)
+        self.pf_moe_route_range_with_prune(pf, ts, l, 0, n, tid, verify && self.pruned_copy());
         self.bar(ctx, pf, PH_MOE_ROUTE_SWIGLU);
 
         const MAX_MOE_WAVES: usize = 24;
@@ -18137,6 +18235,182 @@ mod tests {
         eng.set_fast_config(0., 0., 0, false);
         eng.verify_copy(&pool, &tokens, &[1.; 32]);
         assert_eq!(reference(&eng), strict);
+    }
+
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    #[test]
+    fn resident_w4a8_copy_verify_matches_cpu_logits() {
+        use crate::npu_prefill::{Config, TEST_NPU_MOE_PCT, TEST_W4A8_MOE_MODE};
+        let path = std::env::temp_dir().join(format!("moe-copy-cos-{}.gguf", std::process::id()));
+        crate::testkit::mini_minicpm5_mixed_model(&path);
+        let (plan, ws, pool) = load_prefill_test_parts(&path, 4);
+        let mut eng = Engine::with_options(
+            &plan,
+            &ws,
+            EngineConfig {
+                n_ctx: 256,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions {
+                verify_lanes: 32,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        let prompt = [1, 2, 3, 4];
+        let tokens: Vec<u32> = (0..32).map(|i| (i % 13) + 1).collect();
+        eng.prefill(&pool, &prompt, 32).unwrap();
+        // Compare CPU vs HMX across both full-K and pruned fixed-K, and PCT=100 vs PCT=60.
+        let mut cfg_pruned = crate::engine::FastModeV2Config::strict();
+        cfg_pruned.relax_delta = 0.20;
+        cfg_pruned.moe_k_mid = 4;
+        cfg_pruned.moe_k_floor = 4;
+        cfg_pruned.moe_min_k = 4;
+        cfg_pruned.moe_edge_first = 1;
+        cfg_pruned.moe_edge_last = 0;
+        cfg_pruned.npu_verify = true;
+
+        let mut cfg_full = crate::engine::FastModeV2Config::strict();
+        cfg_full.relax_delta = 0.20;
+        cfg_full.npu_verify = true;
+
+        let mut cpu_refs = Vec::new();
+        for (label, cfg) in [("full", cfg_full), ("pruned", cfg_pruned)] {
+            eng.set_fast_config_v2(cfg);
+            for n in [6usize, 16, 32] {
+                eng.verify_copy_relaxed(&pool, &tokens[..n], &[1.; 32][..n]);
+                let lanes: Vec<Vec<f32>> = (0..n).map(|i| eng.logits_lane(i).to_vec()).collect();
+                cpu_refs.push((label, cfg, n, lanes));
+            }
+        }
+
+        TEST_W4A8_MOE_MODE.with(|mode| mode.set(Some(oxn::wfmt::W4a8MoeMode::On)));
+        let attached = eng.enable_npu_prefill(
+            &Gguf::open(&path).unwrap(),
+            &ws.info.model_sha256,
+            Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
+            Config {
+                pack_threads: 1,
+                ..Default::default()
+            },
+            pool.cpus(),
+        );
+        TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            attached.unwrap().moe_hot_slots_per_layer,
+            plan.desc.n_expert + 1
+        );
+        eng.npu_prefill.as_mut().unwrap().copy_verify = true;
+
+        for pct in [100usize, 60] {
+            TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(pct))));
+            for (label, cfg, n, ref_lanes) in &cpu_refs {
+                eng.set_fast_config_v2(*cfg);
+                let before = eng.npu_prefill_stats().unwrap().moe_zero_copy_experts;
+                eng.verify_copy_relaxed(&pool, &tokens[..*n], &[1.; 32][..*n]);
+                let after = eng.npu_prefill_stats().unwrap().moe_zero_copy_experts;
+                assert!(after > before, "{label} pct={pct} n={n}: HMX did not fire");
+                let mut min_cos = 1.0f64;
+                let mut worst_diff = 0.0f32;
+                for (i, exp) in ref_lanes.iter().enumerate().take(*n) {
+                    let got = eng.logits_lane(i);
+                    let (mut dot, mut na, mut nb, mut max_diff) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+                    for (&a, &b) in got.iter().zip(exp.iter()) {
+                        dot += (a as f64) * (b as f64);
+                        na += (a as f64) * (a as f64);
+                        nb += (b as f64) * (b as f64);
+                        max_diff = max_diff.max((a - b).abs());
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt());
+                    min_cos = min_cos.min(cos);
+                    worst_diff = worst_diff.max(max_diff);
+                    assert!(
+                        got.iter().all(|x| x.is_finite()),
+                        "{label} pct={pct} n={n} lane={i}: non-finite logit"
+                    );
+                    assert!(
+                        cos > 0.97,
+                        "{label} pct={pct} n={n} lane={i}: cos={cos:.6} max_diff={max_diff:.4}"
+                    );
+                }
+                assert!(min_cos > 0.97 && worst_diff.is_finite());
+            }
+        }
+        // Native Q4_K (`W4A8=Off`) through the exact same `resident_copy_moe` path must
+        // match CPU logits to high cosine and exact top-1 across both PCT=100 and PCT=60.
+        let path2 = std::env::temp_dir().join(format!("moe-copy-q4k-{}.gguf", std::process::id()));
+        crate::testkit::mini_minicpm5_mixed_model(&path2);
+        let (plan2, ws2, pool2) = load_prefill_test_parts(&path2, 4);
+        let mut eng2 = Engine::with_options(
+            &plan2,
+            &ws2,
+            EngineConfig {
+                n_ctx: 256,
+                logits: true,
+                trace: false,
+                profile: false,
+            },
+            EngineOptions {
+                verify_lanes: 32,
+                ..EngineOptions::default()
+            },
+        )
+        .unwrap();
+        eng2.prefill(&pool2, &prompt, 32).unwrap();
+        eng2.set_fast_config_v2(cfg_full);
+        eng2.verify_copy_relaxed(&pool2, &tokens[..16], &[1.; 32][..16]);
+        let cpu_q4k: Vec<Vec<f32>> = (0..16).map(|i| eng2.logits_lane(i).to_vec()).collect();
+        TEST_W4A8_MOE_MODE.with(|mode| mode.set(Some(oxn::wfmt::W4a8MoeMode::Off)));
+        let _ = eng2
+            .enable_npu_prefill(
+                &Gguf::open(&path2).unwrap(),
+                &ws2.info.model_sha256,
+                Box::new(oxn::emu::Emu::with_moe_caps(8 << 20, 4, oxn::CAPS_ALL)),
+                Config {
+                    pack_threads: 1,
+                    ..Default::default()
+                },
+                pool2.cpus(),
+            )
+            .unwrap();
+        TEST_W4A8_MOE_MODE.with(|mode| mode.set(None));
+        std::fs::remove_file(path2).unwrap();
+        eng2.npu_prefill.as_mut().unwrap().copy_verify = true;
+        eng2.npu_prefill.as_mut().unwrap().fully_resident_w4a8_moe = true;
+        for pct in [100usize, 60] {
+            TEST_NPU_MOE_PCT.with(|c| c.set(Some(Some(pct))));
+            eng2.verify_copy_relaxed(&pool2, &tokens[..16], &[1.; 32][..16]);
+            let mut min_cos = 1.0f64;
+            let mut top1 = 0usize;
+            for (i, exp) in cpu_q4k.iter().enumerate().take(16) {
+                let got = eng2.logits_lane(i);
+                let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                for (&a, &b) in got.iter().zip(exp.iter()) {
+                    dot += (a as f64) * (b as f64);
+                    na += (a as f64) * (a as f64);
+                    nb += (b as f64) * (b as f64);
+                }
+                min_cos = min_cos.min(dot / (na.sqrt() * nb.sqrt()));
+                let am = |xs: &[f32]| {
+                    xs.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0
+                };
+                if am(got) == am(exp) {
+                    top1 += 1;
+                }
+            }
+            assert!(
+                min_cos > 0.999 && top1 == 16,
+                "native Q4_K pct={pct}: min_cos={min_cos:.6} top1={top1}/16"
+            );
+        }
+        TEST_NPU_MOE_PCT.with(|c| c.set(None));
     }
 
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]

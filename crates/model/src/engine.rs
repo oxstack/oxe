@@ -2115,6 +2115,11 @@ pub struct Engine<'a> {
     // consumer agrees on whether the run needs float rows.
     #[cfg(feature = "npu-prefill")]
     verifying_on_npu: std::sync::atomic::AtomicBool,
+    // Separate from `verifying_on_npu` so resident copy-verify MoE offload
+    // disables fused `cpm5_post` (keeping float `x1 = xin + proj`) without
+    // forcing dense QKV/AttnOut/DenseFFN/Head onto slow dense HMX verify.
+    #[cfg(feature = "npu-prefill")]
+    verifying_copy_moe: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "npu-prefill"))]
     batch_probe_quarter_tile: bool,
     /// v0.5.11 Nanbeige cascaded split-loop verify toggle (`false` = strict full 2-loop).
@@ -3399,6 +3404,8 @@ impl<'a> Engine<'a> {
             batch_npu: batch_npu_enabled(),
             #[cfg(feature = "npu-prefill")]
             verifying_on_npu: Default::default(),
+            #[cfg(feature = "npu-prefill")]
+            verifying_copy_moe: Default::default(),
             #[cfg(all(test, feature = "npu-prefill"))]
             batch_probe_quarter_tile: false,
             fast_loop1_cascade: false,
@@ -8748,8 +8755,11 @@ impl<'a> Engine<'a> {
             .as_mut()
             .map(|a| self.copy_verify_scratch(a, pool.nthreads(), run.toks.len()));
         #[cfg(feature = "npu-prefill")]
-        self.verifying_on_npu
-            .store(copy_pf.is_some() || self.verify_on_npu(run), Relaxed);
+        {
+            self.verifying_on_npu
+                .store(self.verify_on_npu(run), Relaxed);
+            self.verifying_copy_moe.store(copy_pf.is_some(), Relaxed);
+        }
         #[cfg(feature = "npu-prefill")]
         let _copy_lease = copy_pf.map(|_| self.npu_prefill.as_ref().unwrap().begin_verify_lease());
         // Select once per dispatch. The default phase loop has no clock,
@@ -8771,7 +8781,10 @@ impl<'a> Engine<'a> {
             )
         });
         #[cfg(feature = "npu-prefill")]
-        self.verifying_on_npu.store(false, Relaxed);
+        {
+            self.verifying_on_npu.store(false, Relaxed);
+            self.verifying_copy_moe.store(false, Relaxed);
+        }
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -9671,7 +9684,9 @@ impl<'a> Engine<'a> {
 
     fn cpm5_post(&self, l: usize, lanes: usize) -> bool {
         #[cfg(feature = "npu-prefill")]
-        if self.plan.desc.arch == "minicpm5_moe" && self.verifying_on_npu.load(Relaxed) {
+        if self.plan.desc.arch == "minicpm5_moe"
+            && (self.verifying_on_npu.load(Relaxed) || self.verifying_copy_moe.load(Relaxed))
+        {
             return false;
         }
         if !self.cpm5_norm || !self.moe_fused || lanes > 16 || self.plan.desc.ff_shexp == 0 {

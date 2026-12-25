@@ -1168,16 +1168,15 @@ impl OxeEngine {
         }
         // A one-token prompt segment can precede the first real NPU batch.
         // Keep a compact trunk with no duplicate experts mapped.
-        if self
-            .eng
-            .npu_prefill_stats()
-            .is_some_and(|s| s.calls > 0 && (s.moe_hot_slabs > 0 || s.host_bank_bytes > 0))
-        {
-            self.release_mirrors_if(model::npu_prefill::decode_under_pressure(
-                self.eng.weights(),
-                self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
-                self.eng.plan.desc.arch == "minicpm5_moe",
-            ));
+        if let Some(s) = self.eng.npu_prefill_stats() {
+            if s.calls > 0 && (s.moe_hot_slabs > 0 || s.host_bank_bytes > 0) {
+                self.release_mirrors_if(model::npu_prefill::decode_under_pressure(
+                    self.eng.weights(),
+                    self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
+                    self.eng.plan.desc.arch == "minicpm5_moe",
+                    s.moe_w4a8_layers > 0,
+                ));
+            }
         }
     }
 
@@ -2076,11 +2075,8 @@ impl OxeEngine {
                 && !crate::cpu_pools::x1_elite()
                 && self.eng.is_fast_mode()
                 && self.eng.relax_delta() > 0.0;
-            let (g, active) = if relaxed_copy {
+            let (g, active) = if relaxed_copy || xplus_fast_copy {
                 self.eng.verify_copy_relaxed(vteam, &vt[..n], &surv[..n])
-            } else if xplus_fast_copy {
-                self.eng
-                    .verify_with_survivals(vteam, &vt[..n], None, &surv[..n])
             } else if self.fast_replay
                 && greedy
                 && prefer_wide
