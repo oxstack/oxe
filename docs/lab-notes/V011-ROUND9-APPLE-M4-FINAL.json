@@ -1,0 +1,578 @@
+{
+  "schema": 1,
+  "round": "V011-ROUND9-APPLE-M4-PERFECTION-MEGA-1",
+  "base_commit": "3ad3bf3f3ff04bb9dfa69b84b330ad2f3d726095",
+  "hardware": "Apple M4 Pro, 48 GiB, macOS arm64, Metal",
+  "toolchain": "Rust 1.100.1",
+  "build": "CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8",
+  "env": "OXE_METAL=auto OXE_PREWARM=1 OXE_FORBID_FALLBACK=1, 8 threads, 5120 context",
+  "units": "tok/s for plain/strict/fast/turbo; ms for prefill4k/cold/warm",
+  "baseline_unmodified_3d": {
+    "MiniCPM5": {
+      "passes": 3,
+      "per_pass": {
+        "plain": [
+          77.379,
+          76.925,
+          76.311
+        ],
+        "strict": [
+          100.372,
+          100.274,
+          100.344
+        ],
+        "fast": [
+          100.189,
+          100.713,
+          100.428
+        ],
+        "turbo": [
+          98.869,
+          97.826,
+          97.044
+        ],
+        "prefill4k": [
+          4080.27,
+          4184.796,
+          4173.879
+        ],
+        "cold": [
+          757.53,
+          745.876,
+          751.897
+        ],
+        "warm": [
+          271.92,
+          290.237,
+          295.47
+        ]
+      },
+      "median": {
+        "plain": 76.925,
+        "strict": 100.344,
+        "fast": 100.428,
+        "turbo": 97.826,
+        "prefill4k": 4173.879,
+        "cold": 751.897,
+        "warm": 290.237
+      },
+      "fast_matching_sequences": [
+        9,
+        10,
+        10
+      ],
+      "turbo_matching_sequences": [
+        4,
+        5,
+        5
+      ],
+      "strict_sha256": [
+        "828db09cd0f279b5cb60b5f63d326a212c1cb1c766817c275008824797e6cb95"
+      ],
+      "all_tests_passed": true,
+      "nonzero_growth_bytes": [
+        170000384,
+        250806272
+      ],
+      "metal_intervals_per_pass": 40
+    },
+    "Nanbeige": {
+      "passes": 3,
+      "per_pass": {
+        "plain": [
+          29.93,
+          30.767,
+          25.6
+        ],
+        "strict": [
+          32.647,
+          36.664,
+          34.686
+        ],
+        "fast": [
+          31.147,
+          38.856,
+          33.096
+        ],
+        "turbo": [
+          33.646,
+          30.645,
+          37.647
+        ],
+        "prefill4k": [
+          11501.242,
+          11384.899,
+          11670.695
+        ],
+        "cold": [
+          2242.4,
+          2102.339,
+          2081.826
+        ],
+        "warm": [
+          1913.795,
+          1819.704,
+          1816.998
+        ]
+      },
+      "median": {
+        "plain": 29.93,
+        "strict": 34.686,
+        "fast": 33.096,
+        "turbo": 33.646,
+        "prefill4k": 11501.242,
+        "cold": 2102.339,
+        "warm": 1819.704
+      },
+      "fast_matching_sequences": [
+        10,
+        10,
+        10
+      ],
+      "turbo_matching_sequences": [
+        10,
+        10,
+        10
+      ],
+      "strict_sha256": [
+        "553d924b21b2cc28e4b79bd768346f015ce6ce1d4b3fb5ad06ac845f5f058d3c"
+      ],
+      "all_tests_passed": true,
+      "nonzero_growth_bytes": [],
+      "metal_intervals_per_pass": 40
+    },
+    "Qwen4": {
+      "passes": 3,
+      "per_pass": {
+        "plain": [
+          49.324,
+          50.636,
+          50.956
+        ],
+        "strict": [
+          97.952,
+          99.331,
+          99.948
+        ],
+        "fast": [
+          99.122,
+          99.803,
+          96.253
+        ],
+        "turbo": [
+          101.025,
+          104.803,
+          104.245
+        ],
+        "prefill4k": [
+          5367.587,
+          5308.147,
+          5276.699
+        ],
+        "cold": [
+          1201.111,
+          1162.488,
+          1160.897
+        ],
+        "warm": [
+          915.653,
+          773.754,
+          813.062
+        ]
+      },
+      "median": {
+        "plain": 50.636,
+        "strict": 99.331,
+        "fast": 99.122,
+        "turbo": 104.245,
+        "prefill4k": 5308.147,
+        "cold": 1162.488,
+        "warm": 813.062
+      },
+      "fast_matching_sequences": [
+        10,
+        10,
+        10
+      ],
+      "turbo_matching_sequences": [
+        8,
+        8,
+        8
+      ],
+      "strict_sha256": [
+        "73f0b7ef9520605ede9f85261fff2b5aebd8daf4ceb1ba0680d9ca3f50063902"
+      ],
+      "all_tests_passed": true,
+      "nonzero_growth_bytes": [
+        21299200,
+        62914560,
+        2679996416
+      ],
+      "metal_intervals_per_pass": 40
+    }
+  },
+  "final": {
+    "MiniCPM5": {
+      "passes": 5,
+      "per_pass": {
+        "plain": [
+          77.079,
+          76.613,
+          76.601,
+          77.125,
+          77.032
+        ],
+        "strict": [
+          100.305,
+          99.743,
+          98.274,
+          100.842,
+          98.935
+        ],
+        "fast": [
+          101.114,
+          99.074,
+          101.16,
+          103.214,
+          101.663
+        ],
+        "turbo": [
+          99.877,
+          99.026,
+          101.836,
+          99.124,
+          98.684
+        ],
+        "prefill4k": [
+          4078.868,
+          4076.79,
+          4177.335,
+          4110.691,
+          4180.8
+        ],
+        "cold": [
+          750.144,
+          770.029,
+          754.623,
+          741.31,
+          741.737
+        ],
+        "warm": [
+          235.598,
+          300.636,
+          286.725,
+          239.16,
+          246.553
+        ]
+      },
+      "median": {
+        "plain": 77.032,
+        "strict": 99.743,
+        "fast": 101.16,
+        "turbo": 99.124,
+        "prefill4k": 4110.691,
+        "cold": 750.144,
+        "warm": 246.553
+      },
+      "fast_matching_sequences": [
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "turbo_matching_sequences": [
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "strict_sha256": [
+        "828db09cd0f279b5cb60b5f63d326a212c1cb1c766817c275008824797e6cb95"
+      ],
+      "all_tests_passed": true,
+      "nonzero_growth_bytes": [
+        170000384,
+        250806272
+      ],
+      "metal_intervals_per_pass": 40
+    },
+    "Nanbeige": {
+      "passes": 5,
+      "per_pass": {
+        "plain": [
+          24.652,
+          29.349,
+          27.443,
+          26.384,
+          25.66
+        ],
+        "strict": [
+          39.405,
+          34.143,
+          31.427,
+          30.576,
+          35.809
+        ],
+        "fast": [
+          37.832,
+          31.806,
+          36.043,
+          32.929,
+          35.125
+        ],
+        "turbo": [
+          37.187,
+          30.159,
+          34.993,
+          36.009,
+          40.006
+        ],
+        "prefill4k": [
+          12449.375,
+          11543.265,
+          11663.301,
+          12329.441,
+          12045.817
+        ],
+        "cold": [
+          2206.69,
+          2160.693,
+          2154.682,
+          2200.773,
+          2175.513
+        ],
+        "warm": [
+          2001.841,
+          1798.112,
+          1874.757,
+          1722.247,
+          1723.844
+        ]
+      },
+      "median": {
+        "plain": 26.384,
+        "strict": 34.143,
+        "fast": 35.125,
+        "turbo": 36.009,
+        "prefill4k": 12045.817,
+        "cold": 2175.513,
+        "warm": 1798.112
+      },
+      "fast_matching_sequences": [
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "turbo_matching_sequences": [
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "strict_sha256": [
+        "553d924b21b2cc28e4b79bd768346f015ce6ce1d4b3fb5ad06ac845f5f058d3c"
+      ],
+      "all_tests_passed": true,
+      "nonzero_growth_bytes": [],
+      "metal_intervals_per_pass": 40
+    },
+    "Qwen4": {
+      "passes": 3,
+      "per_pass": {
+        "plain": [
+          49.481,
+          49.338,
+          50.454
+        ],
+        "strict": [
+          94.169,
+          99.211,
+          95.339
+        ],
+        "fast": [
+          97.984,
+          98.227,
+          100.926
+        ],
+        "turbo": [
+          102.368,
+          102.972,
+          103.933
+        ],
+        "prefill4k": [
+          5296.325,
+          5692.377,
+          5331.194
+        ],
+        "cold": [
+          1340.22,
+          1171.297,
+          1176.023
+        ],
+        "warm": [
+          809.446,
+          2001.045,
+          804.127
+        ]
+      },
+      "median": {
+        "plain": 49.481,
+        "strict": 95.339,
+        "fast": 98.227,
+        "turbo": 102.972,
+        "prefill4k": 5331.194,
+        "cold": 1176.023,
+        "warm": 809.446
+      },
+      "fast_matching_sequences": [
+        10,
+        10,
+        10
+      ],
+      "turbo_matching_sequences": [
+        8,
+        8,
+        8
+      ],
+      "strict_sha256": [
+        "73f0b7ef9520605ede9f85261fff2b5aebd8daf4ceb1ba0680d9ca3f50063902"
+      ],
+      "all_tests_passed": true,
+      "nonzero_growth_bytes": [
+        21299200,
+        62914560,
+        2679996416
+      ],
+      "metal_intervals_per_pass": 40
+    }
+  },
+  "turbo_probe_minicpm5": {
+    "relax_delta=0": {
+      "median": {
+        "strict": 99.839,
+        "fast": 100.673,
+        "turbo": 101.225
+      },
+      "turbo_matching_sequences": [
+        10,
+        10,
+        10
+      ]
+    },
+    "no_vocab_cap": {
+      "median": {
+        "strict": 99.6,
+        "fast": 100.041,
+        "turbo": 98.036
+      },
+      "turbo_matching_sequences": [
+        5,
+        5,
+        6
+      ]
+    },
+    "exact_attention_and_weights": {
+      "median": {
+        "strict": 95.946,
+        "fast": 97.778,
+        "turbo": 97.063
+      },
+      "turbo_matching_sequences": [
+        5,
+        5,
+        4
+      ]
+    },
+    "router_floor": {
+      "median": {
+        "strict": 98.846,
+        "fast": 98.398,
+        "turbo": 96.66
+      },
+      "turbo_matching_sequences": [
+        4,
+        5,
+        6
+      ]
+    }
+  },
+  "negative_results": {
+    "nanbeige_7_threads": {
+      "median": {
+        "plain": 28.088,
+        "strict": 32.314,
+        "fast": 35.274,
+        "turbo": 33.121
+      }
+    },
+    "nanbeige_6_threads": {
+      "median": {
+        "plain": 27.366,
+        "strict": 30.4,
+        "fast": 34.759,
+        "turbo": 34.671
+      }
+    }
+  },
+  "klein_1024_synthetic_fixture": {
+    "runs": [
+      {
+        "total_s": 28.714,
+        "dit_s": 27.25,
+        "vae_s": 1.462,
+        "growth_bytes": 0
+      },
+      {
+        "total_s": 29.093,
+        "dit_s": 27.631,
+        "vae_s": 1.459,
+        "growth_bytes": 0
+      },
+      {
+        "total_s": 29.058,
+        "dit_s": 27.595,
+        "vae_s": 1.46,
+        "growth_bytes": 0
+      }
+    ],
+    "mean_total_s": 28.955,
+    "latent_sha256": "12b8cee19d16b36af5499b04a90bf80d17397116f343b5a72a7bacdf037445df",
+    "rgb_sha256": "7f1ba0a8ebb42e3dc3e5acc876d8f8aa27f50cb137e4ebb676c69b7046ff08db"
+  },
+  "pooled_identical_code": {
+    "Nanbeige": {
+      "passes": 8,
+      "plain": 26.913,
+      "strict": 34.415,
+      "fast": 34.111,
+      "turbo": 35.501
+    },
+    "Qwen4": {
+      "passes": 6,
+      "plain": 49.968,
+      "strict": 98.582,
+      "fast": 98.674,
+      "turbo": 103.453
+    }
+  },
+  "hygiene": {
+    "cargo_fmt_check": "pass",
+    "clippy_locked_workspace_excl_qwen4exp_all_targets_deny_warnings": "pass",
+    "env_documented_tests": "2/2 pass",
+    "documented_runtime_environment_survives_scrubbing": "pass",
+    "startup_checks": "25/25 pass",
+    "server_oxe_engine_unit_tests": "36 pass, 1 ignored",
+    "scan_tree": "0 findings in 2602 tracked files",
+    "arcade": "80/80 tests, release build ok"
+  },
+  "dogfood": {
+    "oxe_serve": "oxe-server on loopback, MiniCPM5 + DSpark, ctx 5120: strict, fast, turbo, strict chat all HTTP 200, 32 tokens, identical text digest; stream reached DONE; health, slots, metrics 200; SIGTERM stopped it",
+    "oxe_chat": "one-shot chat against the live endpoint returned a reply, exit 0",
+    "oxe_tune": "not supported on macOS: exit 2, requires Linux ARM64"
+  }
+}
