@@ -219,8 +219,8 @@ extern "C" Batch *oxe_image_plan(const char *source, const ImageStage *stages, s
                 }
                 stage.option = op.taps == 14;
                 stage.op = gpu.win;
-                stage.threads = MTLSizeMake(32, 1, 1);
-                if (stage.op.maxTotalThreadsPerThreadgroup < 32) return nullptr;
+                stage.threads = MTLSizeMake(k % 32 == 0 && n % 64 == 0 ? 128 : 32, 1, 1);
+                if (stage.op.maxTotalThreadsPerThreadgroup < stage.threads.width) return nullptr;
                 stage.flagFirst = true;
                 stage.bias = copy(op.bias, n);
                 stage.weights = alloc(16 * k * n * 2);
@@ -376,7 +376,8 @@ extern "C" bool oxe_image_batch(Batch *plan, const float *input) {
                     [enc setBuffer:stage.weights offset:0 atIndex:1];
                     [enc setBuffer:plan->products offset:0 atIndex:2];
                     [enc setBytes:d length:16 atIndex:3];
-                    [enc dispatchThreadgroups:MTLSizeMake(d[3] / 32, 128, 16)
+                    unsigned tile = stage.threads.width == 128 ? 64 : 32;
+                    [enc dispatchThreadgroups:MTLSizeMake(d[3] / tile, 4096 / tile, 16)
                         threadsPerThreadgroup:stage.threads];
                     [enc setComputePipelineState:plan->gpu->inverse];
                     [enc setBuffer:plan->products offset:0 atIndex:0];

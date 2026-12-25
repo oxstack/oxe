@@ -302,24 +302,26 @@ inline void flash(device const half *qkv, device half *out, uint tokens, uint st
     simdgroup_half8x8 q[D/8];
     for(uint j=0;j<D/8;j++)
         simdgroup_load(q[j],qkv+start*3*width+head+j*8,3*width);
-    // Stage 16 keys and values for 32 queries. Retain each eight-key
-    // online softmax update in its original order.
+    constexpr uint DS=D+8;
+    const float inv=rsqrt(float(D));
+    // Publish the next panel only after every group finished the prior one.
     for(uint t=0;t<tokens;t+=8) {
+        auto panel=kv+(t/16%2)*32*DS;
         if(t%16==0) {
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for(uint i=sg*32+lane;i<32*D/4;i+=128) {
-                uint src=(t+i/(D/4)%16)*3*width+(1+i/(16*D/4))*width+head;
-                ((threadgroup half4 *)kv)[i]=((device const half4 *)(qkv+src))[i%(D/4)];
+            for(uint i=sg*32+lane;i<32*D/8;i+=128) {
+                uint row=i/(D/8), col=i%(D/8);
+                uint src=(t+row%16)*3*width+(1+row/16)*width+head;
+                ((threadgroup uint4 *)panel)[row*(DS/8)+col]=((device const uint4 *)(qkv+src))[col];
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         simdgroup_float8x8 s=make_filled_simdgroup_matrix<float,8,8>(0.f);
         for(uint j=0;j<D/8;j++) {
             simdgroup_half8x8 k;
-            simdgroup_load(k,kv+t%16*D+j*8,D,ulong2(0),true);
+            simdgroup_load(k,panel+t%16*DS+j*8,DS,ulong2(0),true);
             simdgroup_multiply_accumulate(s,q[j],k,s);
         }
-        float2 score=float2(s.thread_elements()[0],s.thread_elements()[1])*rsqrt(float(D));
+        float2 score=float2(s.thread_elements()[0],s.thread_elements()[1])*inv;
         float top=max(score.x,score.y);
         top=max(top,simd_shuffle_xor(top,1));
         top=max(top,simd_shuffle_xor(top,8));
@@ -336,16 +338,16 @@ inline void flash(device const half *qkv, device half *out, uint tokens, uint st
         p.thread_elements()[1]=half(prob.y);
         for(uint j=0;j<D/8;j++) {
             simdgroup_half8x8 v;
-            simdgroup_load(v,kv+(16+t%16)*D+j*8,D);
+            simdgroup_load(v,panel+(16+t%16)*DS+j*8,DS);
             sum[j].thread_elements()[0]*=scale;
             sum[j].thread_elements()[1]*=scale;
             simdgroup_multiply_accumulate(sum[j],p,v,sum[j]);
         }
     }
-    for(uint j=0;j<D/8;j++) for(uint e=0;e<2;e++) {
-        half val=half(sum[j].thread_elements()[e]/mass);
-        if(!isfinite(val)) atomic_store_explicit(bad,1u,memory_order_relaxed);
-        out[(start+f.x)*stride+head+j*8+f.y+e]=val;
+    for(uint j=0;j<D/8;j++) {
+        half2 val=half2(float2(sum[j].thread_elements()[0],sum[j].thread_elements()[1])/mass);
+        if(!all(isfinite(val))) atomic_store_explicit(bad,1u,memory_order_relaxed);
+        ((device half2 *)out)[((start+f.x)*stride+head+j*8+f.y)/2]=val;
     }
 }
 // Each group computes the complete ordered QK product for a different
@@ -488,10 +490,53 @@ inline void image_tile32(device const half *x,device const half *w,device Output
         y[(row+i/4*8+f.x)*n+col+i%4*8+f.y+e]=Output(acc[i].thread_elements()[e]);
 }
 
+// Four SIMD groups share alternating panels. Each lane copies two
+// aligned vectors per operand. The barrier also protects panel reuse.
+template<bool Transpose,uint PS,typename Pair,typename Output>
+inline void image_tile64(device const half *x,device const half *w,device Output *y,
+                         uint k,uint n,uint2 tile,uint lane,uint sg,uint tid,
+                         threadgroup uint4 *ax,threadgroup uint4 *bw) {
+    uint row=tile.y*64,col=tile.x*64,r=sg/2*32,c=sg%2*32;
+    simdgroup_float8x8 acc[16];
+    for(uint i=0;i<16;i++) acc[i]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+    for(uint h=0;h<k;h+=32) {
+        uint base=h/32%2*64*(PS/8);
+        for(uint i=tid;i<256;i+=128) {
+            uint dst=base+i/4*(PS/8)+i%4;
+            uint src=(row+i/4)*k+h+i%4*8;
+            ax[dst]=*(device const uint4 *)(x+src);
+            if(Transpose) bw[dst]=*(device const uint4 *)(w+(col+i/4)*k+h+i%4*8);
+            else bw[base+i]=*(device const uint4 *)(w+(h+i/8)*n+col+i%8*8);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint u=0;u<32;u+=8) {
+            simdgroup_half8x8 a[4],b[4];
+            for(uint j=0;j<4;j++) {
+                simdgroup_load(a[j],(threadgroup half *)(ax+base)+(r+j*8)*PS+u,PS);
+                auto weights=(threadgroup half *)(bw+base);
+                if(Transpose) simdgroup_load(b[j],weights+(c+j*8)*PS+u,PS,ulong2(0),true);
+                else simdgroup_load(b[j],weights+u*64+c+j*8,64);
+            }
+            for(uint i=0;i<16;i++)
+                simdgroup_multiply_accumulate(acc[i],a[i/4],b[i%4],acc[i]);
+        }
+    }
+    uint2 f=image_coords(lane);
+    for(uint i=0;i<16;i++)
+        ((device Pair *)y)[((row+r+i/4*8+f.x)*n+col+c+i%4*8+f.y)/2]=
+            Pair(acc[i].thread_elements()[0],acc[i].thread_elements()[1]);
+}
+
 kernel void win_product(device const half *x,device const half *w,device half *y,
-    constant uint4 &d,uint3 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
-    image_tile32<false>(x+tile.z*4096*d.z,w+tile.z*d.z*d.w,y+tile.z*4096*d.w,
-                        d.z,d.w,tile.xy,lane);
+    constant uint4 &d,uint3 tile [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint4 ax[512],bw[512];
+    x+=tile.z*4096*d.z;
+    w+=tile.z*d.z*d.w;
+    y+=tile.z*4096*d.w;
+    if(d.z%32==0 && d.w%64==0)
+        image_tile64<false,32,half2>(x,w,y,d.z,d.w,tile.xy,lane,sg,tid,ax,bw);
+    else image_tile32<false>(x,w,y,d.z,d.w,tile.xy,lane);
 }
 
 kernel void win_output(device const half *x,constant uint &start,device half *y,

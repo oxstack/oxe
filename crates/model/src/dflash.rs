@@ -2178,6 +2178,7 @@ type DraftCache = Option<Box<dyn std::any::Any + Send + Sync>>;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct MiniDraft<'a> {
     cache: &'a mut DraftCache,
+    pub warmup: bool,
     pub matrices: [&'a [u8]; 37],
     pub norms: [&'a [f32]; 22],
     pub ids: &'a [u32],
@@ -3624,6 +3625,119 @@ impl DsparkModel {
         )
     }
 
+    /// Bind the immutable DSpark views before serving. With no pending
+    /// features and an empty prefix, draft attention cannot write either
+    /// KV bank. Discard the scratch output and leave all counters alone.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub fn prepare_metal_draft(&mut self, target: &Engine) -> Result<(), String> {
+        if !target.mini_metal_active()
+            || !self.metal_q4
+            || self.layers.len() != 5
+            || self.kv.n_ctx < 128
+            || self.cfg.rms_eps != 1e-6
+            || self.cfg.rope_freq_base != 5_000_000.
+            || !self.draft_head.as_ref().is_some_and(|h| {
+                h.head_quant == DraftHeadQuant::Q4K && h.static_w.as_slice().len() == 16384 * 1152
+            })
+        {
+            return Ok(());
+        }
+        let ids = [self.cfg.mask_token_id; 7];
+        let rows = (self.scratch.u_norm.len() / 2048).min(ids.len());
+        let mut top = [[0; 2]; 7 * MARKOV_TOP_K];
+        if !self.metal_draft(
+            target,
+            &ids[..rows],
+            0,
+            0,
+            0,
+            true,
+            &mut top[..rows * MARKOV_TOP_K],
+        ) {
+            return Err("MiniCPM5 Metal DSpark preparation failed".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[allow(clippy::too_many_arguments)]
+    fn metal_draft(
+        &mut self,
+        target: &Engine,
+        ids: &[u32],
+        metal_start: usize,
+        kv_end_after_pend: usize,
+        pos: usize,
+        warmup: bool,
+        top: &mut [[u32; 2]],
+    ) -> bool {
+        let (Some(backend), Some(head)) = (
+            &target.mini,
+            self.draft_head
+                .as_ref()
+                .filter(|h| h.head_quant == DraftHeadQuant::Q4K),
+        ) else {
+            return false;
+        };
+        let mut norms: [&[f32]; 22] = [&[]; 22];
+        let mut matrices: [&[u8]; 37] = [&[]; 37];
+        norms[0] = &self.enc_output_norm;
+        matrices[0] = self.fc.packed_q4k_slice().unwrap_or_default();
+        for (i, l) in self.layers.iter().enumerate() {
+            norms[1 + i * 4..5 + i * 4].copy_from_slice(&[
+                l.attn_norm.as_ref(),
+                l.attn_q_norm.as_deref().unwrap_or_default(),
+                l.attn_k_norm.as_deref().unwrap_or_default(),
+                l.ffn_norm.as_ref(),
+            ]);
+            matrices[1 + i * 7..8 + i * 7].copy_from_slice(
+                &[
+                    &l.attn_q,
+                    &l.attn_k,
+                    &l.attn_v,
+                    &l.attn_out,
+                    &l.ffn_gate,
+                    &l.ffn_up,
+                    &l.ffn_down,
+                ]
+                .map(|m| m.packed_q4k_slice().unwrap_or_default()),
+            );
+        }
+        norms[21] = &self.output_norm;
+        matrices[36] = head.static_w.as_slice();
+        if matrices.iter().any(|m| m.is_empty()) {
+            return false;
+        }
+        let n_blk = ids.len();
+        let n_pend = if warmup { 0 } else { self.pending_count };
+        let fc_k = self.fc.k();
+        // SAFETY: all retained allocations belong to this model.
+        // Both head replacement paths clear metal_cache before freeing
+        // the old head. The backbone, norms and KV never move.
+        let done = unsafe {
+            backend.lock().unwrap().draft(MiniDraft {
+                cache: &mut self.metal_cache,
+                warmup,
+                matrices,
+                norms,
+                ids,
+                taps: &self.pending_taps[..n_pend * fc_k],
+                k: self.kv.k.metal_kv(),
+                v: self.kv.vt.metal_kv(),
+                context: self.kv.n_ctx,
+                stride: self.kv.v_stride,
+                start: metal_start,
+                end: kv_end_after_pend,
+                position: pos,
+                hidden: &mut self.scratch.u_norm[..n_blk * 2048],
+                top,
+            })
+        };
+        done && top
+            .iter()
+            .all(|&[id, bits]| id < 16384 && f32::from_bits(bits).is_finite())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draft_block_priced<P: Team + ?Sized>(
         &mut self,
@@ -3739,81 +3853,29 @@ impl DsparkModel {
             && self.cfg.rope_freq_base == 5_000_000.
             && self.kv.n_ctx >= 128
         {
-            if let (Some(backend), Some(head)) = (
-                &target.mini,
-                self.draft_head
-                    .as_ref()
-                    .filter(|h| h.head_quant == DraftHeadQuant::Q4K),
-            ) {
-                let mut ids = [self.cfg.mask_token_id; 7];
-                ids[0] = x_anchor;
-                ids[1..1 + n_seed].copy_from_slice(&seed_arr[..n_seed]);
-                let mut norms: [&[f32]; 22] = [&[]; 22];
-                let mut matrices: [&[u8]; 37] = [&[]; 37];
-                norms[0] = &self.enc_output_norm;
-                matrices[0] = self.fc.packed_q4k_slice().unwrap_or_default();
-                for (i, l) in self.layers.iter().enumerate() {
-                    norms[1 + i * 4..5 + i * 4].copy_from_slice(&[
-                        l.attn_norm.as_ref(),
-                        l.attn_q_norm.as_deref().unwrap_or_default(),
-                        l.attn_k_norm.as_deref().unwrap_or_default(),
-                        l.ffn_norm.as_ref(),
-                    ]);
-                    matrices[1 + i * 7..8 + i * 7].copy_from_slice(
-                        &[
-                            &l.attn_q,
-                            &l.attn_k,
-                            &l.attn_v,
-                            &l.attn_out,
-                            &l.ffn_gate,
-                            &l.ffn_up,
-                            &l.ffn_down,
-                        ]
-                        .map(|m| m.packed_q4k_slice().unwrap_or_default()),
-                    );
+            let mut ids = [self.cfg.mask_token_id; 7];
+            ids[0] = x_anchor;
+            ids[1..1 + n_seed].copy_from_slice(&seed_arr[..n_seed]);
+            let mut top = [[0u32; 2]; 7 * MARKOV_TOP_K];
+            let top = &mut top[..n_blk * MARKOV_TOP_K];
+            gpu_done = self.metal_draft(
+                target,
+                &ids[..n_blk],
+                metal_start,
+                kv_end_after_pend,
+                pos,
+                false,
+                top,
+            );
+            if gpu_done {
+                for (dst, &[id, bits]) in self.scratch.top64_global.iter_mut().zip(top.iter()) {
+                    *dst = (id, f32::from_bits(bits));
                 }
-                norms[21] = &self.output_norm;
-                matrices[36] = head.static_w.as_slice();
-                if matrices.iter().all(|m| !m.is_empty()) {
-                    let mut top = [[0u32; 2]; 7 * MARKOV_TOP_K];
-                    let top = &mut top[..n_blk * MARKOV_TOP_K];
-                    // SAFETY: all retained allocations belong to this model.
-                    // Both head replacement paths clear metal_cache before freeing
-                    // the old head. The backbone, norms and KV never move.
-                    gpu_done = unsafe {
-                        backend.lock().unwrap().draft(MiniDraft {
-                            cache: &mut self.metal_cache,
-                            matrices,
-                            norms,
-                            ids: &ids[..n_blk],
-                            taps: &self.pending_taps[..n_pend * fc_k],
-                            k: self.kv.k.metal_kv(),
-                            v: self.kv.vt.metal_kv(),
-                            context: self.kv.n_ctx,
-                            stride: self.kv.v_stride,
-                            start: metal_start,
-                            end: kv_end_after_pend,
-                            position: pos,
-                            hidden: &mut self.scratch.u_norm[..n_blk * de],
-                            top,
-                        })
-                    };
-                    gpu_done &= top
-                        .iter()
-                        .all(|&[id, bits]| id < 16384 && f32::from_bits(bits).is_finite());
-                    if gpu_done {
-                        for (dst, &[id, bits]) in
-                            self.scratch.top64_global.iter_mut().zip(top.iter())
-                        {
-                            *dst = (id, f32::from_bits(bits));
-                        }
-                        self.scratch.top64_counts[..n_blk].fill(MARKOV_TOP_K);
-                        if self.metal_rounds == 0 {
-                            eprintln!("oxe Metal: resident MiniCPM5 DSpark");
-                        }
-                        self.metal_rounds += 1;
-                    }
+                self.scratch.top64_counts[..n_blk].fill(MARKOV_TOP_K);
+                if self.metal_rounds == 0 {
+                    eprintln!("oxe Metal: resident MiniCPM5 DSpark");
                 }
+                self.metal_rounds += 1;
             }
         }
         if !gpu_done && n_pend != 0 {

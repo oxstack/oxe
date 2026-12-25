@@ -862,6 +862,9 @@ impl OxeEngine {
         let eng = {
             let mut core = eng;
             oxe_metal::moe::attach(&mut core)?;
+            if let Some(driver) = &mut dspark {
+                driver.model.prepare_metal_draft(&core)?;
+            }
             core
         };
         #[cfg(feature = "npu-device")]

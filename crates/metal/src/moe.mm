@@ -2,8 +2,11 @@
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <initializer_list>
 #include <chrono>
+#include <atomic>
+#include <mutex>
 #include <cstring>
 #include <unistd.h>
 #include "profile.h"
@@ -11,10 +14,64 @@
 
 using Buffer = id<MTLBuffer>;
 
+// One replaceable file per shader configuration, GPU and OS build. The cache is an
+// optimization only. A miss still builds the exact same Metal pipelines.
+struct MiniArchive {
+    id<MTLBinaryArchive> archive=nil;
+    NSURL *url=nil;
+    bool writing=false;
+
+    void open(id<MTLDevice> device,const char *source,unsigned panel,bool chain) {
+        auto env=NSProcessInfo.processInfo.environment;
+        NSString *root=env[@"XDG_CACHE_HOME"];
+        if (!root.length) root=[env[@"HOME"] stringByAppendingPathComponent:@"Library/Caches"];
+        if (!root.isAbsolutePath) return;
+        auto dir=[NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"oxe/metal"] isDirectory:YES];
+        auto fs=NSFileManager.defaultManager;
+        if (![fs createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+            NSLog(@"Metal: archive directory unavailable");
+            return;
+        }
+        NSString *architecture=@"";
+        if (@available(macOS 14.0,*)) architecture=device.architecture.name;
+        auto key=[NSString stringWithFormat:@"%s/%u/%d/%@/%@/%@",source,panel,chain,
+                  NSProcessInfo.processInfo.operatingSystemVersionString,device.name,architecture];
+        auto data=[key dataUsingEncoding:NSUTF8StringEncoding];
+        if (data.length>UINT32_MAX) return;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(data.bytes,CC_LONG(data.length),digest);
+        auto name=[NSMutableString stringWithString:@"mini-"];
+        for (auto byte:digest) [name appendFormat:@"%02x",byte];
+        url=[dir URLByAppendingPathComponent:name];
+        auto desc=[MTLBinaryArchiveDescriptor new];
+        if ([fs fileExistsAtPath:url.path]) {
+            desc.url=url;
+            archive=[device newBinaryArchiveWithDescriptor:desc error:nil];
+            if (archive) return;
+            NSLog(@"Metal: rebuilding unreadable MiniCPM5 archive");
+            desc.url=nil;
+        }
+        archive=[device newBinaryArchiveWithDescriptor:desc error:nil];
+        writing=archive!=nil;
+        if (!writing) NSLog(@"Metal: archive creation failed");
+    }
+    void save() {
+        if (!writing) return;
+        auto temp=[url URLByAppendingPathExtension:NSUUID.UUID.UUIDString];
+        if (![archive serializeToURL:temp error:nil] ||
+            rename(temp.fileSystemRepresentation,url.fileSystemRepresentation)) {
+            [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
+            NSLog(@"Metal: archive save failed");
+        }
+    }
+};
+
 // The source is fixed by the build. Both the isolated expert probe and
 // the production graph use the same entry points. Retain no model data.
 struct MiniProgram {
     id<MTLDevice> device;
+    id<MTLCommandQueue> sharedQueue;
+    Buffer ping=nil;
     NSArray *names;
     NSArray<id<MTLComputePipelineState>> *ops;
 #ifdef MINI_GEMV
@@ -31,6 +88,9 @@ struct MiniProgram {
     unsigned panelWidth=4;
     MiniProgram(const char *source, bool narrow) {
         device = MTLCreateSystemDefaultDevice();
+        static id<MTLCommandQueue> queue = [device newCommandQueue];
+        sharedQueue = queue;
+        if (!sharedQueue) return;
         auto options = [MTLCompileOptions new];
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
         if (@available(macOS 15.0, *)) {
@@ -69,6 +129,8 @@ struct MiniProgram {
 #endif
 #ifdef MINI_GEMV
         if (narrow) {
+            ping=[device newBufferWithLength:16384 options:MTLResourceStorageModeShared];
+            if (!ping) return;
             const char *mode=std::getenv("OXE_METAL_GPU_CHAIN");
             gpuChain=mode && !strcmp(mode,"on");
             gemvBase = names.count;
@@ -83,11 +145,24 @@ struct MiniProgram {
         }
 #endif
         if (names.count > StageTimer::capacity) return;
+        MiniArchive cache;
+        if (narrow) cache.open(device,source,panelWidth,gpuChain);
         NSMutableArray *result = [NSMutableArray array];
         for (unsigned i = 0; i < names.count; ++i) {
             auto fn = [lib newFunctionWithName:names[i]];
             if (!fn) return;
-            auto op = [device newComputePipelineStateWithFunction:fn error:&error];
+            id<MTLComputePipelineState> op;
+            if (cache.archive) {
+                auto desc=[MTLComputePipelineDescriptor new];
+                desc.computeFunction=fn;
+                if (cache.writing && ![cache.archive addComputePipelineFunctionsWithDescriptor:desc error:&error]) {
+                    NSLog(@"Metal: archive population failed");
+                    cache.writing=false;
+                }
+                desc.binaryArchives=@[cache.archive];
+                op=[device newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone
+                                                     reflection:nil error:&error];
+            } else op=[device newComputePipelineStateWithFunction:fn error:&error];
             if (op.threadExecutionWidth != 32 || op.maxTotalThreadsPerThreadgroup < 128)
                 return;
 #ifdef MINI_SHARED_GQA
@@ -102,6 +177,7 @@ struct MiniProgram {
                         (unsigned long)op.staticThreadgroupMemoryLength);
             [result addObject:op];
         }
+        cache.save();
         ops = [result copy];
     }
 };
@@ -187,12 +263,13 @@ struct MiniMetalSession {
         // The prediction writes the first embedding before draft submission.
         static constexpr unsigned words[]={8*2048,16*2048,9*2048,8*4096,16*256,16*256,
                                            8*4096,8*2048,8*8192,8*8192,8*16384,9*10240};
-        Buffer buffers[12]={}, arena=nil;
+        Buffer arena=nil;
         bool prepare(id<MTLDevice> device) {
             if (!arena) {
                 size_t total=0;
                 for (unsigned n:words) total+=n;
                 arena=[device newBufferWithLength:total*4 options:MTLResourceStorageModeShared];
+                if (arena) memset(arena.contents,0,getpagesize());
             }
             return arena!=nil;
         }
@@ -208,6 +285,40 @@ static Buffer mini_weights(id<MTLDevice> device,void *mapping,size_t bytes) {
     return [device newBufferWithBytesNoCopy:mapping length:length
                                      options:MTLResourceStorageModeShared deallocator:nil];
 }
+
+#ifdef MINI_GEMV
+// The program has process lifetime. Publish only metadata, never a
+// session or model pointer, to the request activity hook.
+static std::atomic<const MiniProgram *> activeMini{nullptr};
+// A weak reference never extends a lease. Only the independently owned
+// immutable weight copy may be retained by an asynchronous ping.
+static std::mutex draftWeightsMutex;
+static __weak Buffer draftWeights;
+static bool warmMini(const MiniProgram &program) {
+    // Actual draft panels are warmed once with empty KV at model load.
+    // Request pings only use an independent zero panel on the same queue.
+    Buffer packed;
+    {
+        std::lock_guard<std::mutex> lock(draftWeightsMutex);
+        packed=draftWeights;
+    }
+    if (!packed) return true;
+    auto panel=program.ping;
+    auto cmd=[program.sharedQueue commandBuffer];
+    auto enc=[cmd computeCommandEncoder];
+    if (!enc) return false;
+    [enc setComputePipelineState:program.ops[program.gemvBase+MiniProgram::Linear4]];
+    [enc setBuffer:packed offset:0 atIndex:0];
+    [enc setBuffer:panel offset:9216 atIndex:1];
+    [enc setBuffer:panel offset:12288 atIndex:2];
+    unsigned dims[]={512,32,1};
+    [enc setBytes:dims length:sizeof(dims) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+    [enc endEncoding];
+    [cmd commit];
+    return true;
+}
+#endif
 
 extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, size_t bytes,
                                            const float *angles, unsigned context, bool flash, bool unretained) {
@@ -228,11 +339,11 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
             }(prune);
         session->unretained=unretained;
         session->program=&program;
-        session->queue=[program.device newCommandQueue];
+        session->queue=program.sharedQueue;
         session->weights=mini_weights(program.device,mapping,bytes);
         session->angles=[program.device newBufferWithBytes:angles length:context*128*4
                                                   options:MTLResourceStorageModeShared];
-        if (!session->queue || !session->weights || !session->angles) {
+        if (!session->queue || !session->weights || !session->angles || !session->draft.prepare(program.device)) {
             delete session;
             return nullptr;
         }
@@ -247,6 +358,9 @@ extern "C" MiniMetalSession *oxe_mini_new(const char *source, void *mapping, siz
                 return nullptr;
             }
         }
+#ifdef MINI_GEMV
+        activeMini.store(&program);
+#endif
         session->profile.prepare(program.device);
         return session;
     }
@@ -305,7 +419,6 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             model->ids && model->taps && !model->spans && !model->path.first && !model->matrix;
         if (predict) {
             auto device=session->program->device;
-            if (!session->draft.prepare(device)) return false;
             if (!session->prediction)
                 session->prediction=[device newBufferWithLength:20 options:MTLResourceStorageModeShared];
             if (!session->prediction) return false;
@@ -354,7 +467,7 @@ extern "C" bool oxe_moe_probe(const char *source, void *mapping, size_t bytes, c
             }
             if (!device.hasUnifiedMemory || !stream.setup(device,mapping,bytes,largest)) return false;
         }
-        auto queue=session ? session->queue : [device newCommandQueue];
+        auto queue=session ? session->queue : program.sharedQueue;
         size_t mask=getpagesize()-1;
         auto names = program.names;
         auto ops = program.ops;
@@ -1118,7 +1231,8 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
 // A binding set lives only while both the DSpark allocations and the
 // target session are live. ARC releases partially built sets on failure.
 struct DraftViews {
-    Buffer weights[37], scales[22], keys, values;
+    Buffer packed, keys, values;
+    size_t weights[37], scales[22];
 };
 
 extern "C" size_t oxe_mini_allocated(const MiniMetalSession *s) {
@@ -1134,6 +1248,7 @@ extern "C" DraftViews *oxe_mini_bind_draft(MiniMetalSession *s,
                                 uint16_t *k, uint16_t *v, const uint32_t *shape) {
     @autoreleasepool {
         auto device=s->program->device;
+        auto start=s->profile.wall ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         auto view=[&](const void *ptr,size_t bytes)->Buffer {
             if ((uintptr_t(ptr)|bytes)&(getpagesize()-1)) return nil;
             return [device newBufferWithBytesNoCopy:const_cast<void *>(ptr) length:bytes
@@ -1144,17 +1259,35 @@ extern "C" DraftViews *oxe_mini_bind_draft(MiniMetalSession *s,
         bindings.values=view(v,(size_t(shape[3])*2560+16383)&~size_t(16383));
         if (!bindings.keys || !bindings.values) return nullptr;
         const unsigned widths[]={4096,256,256,4096,8192,8192,8192};
+        size_t bytes=0;
+        auto width=[&](unsigned i) { return i==0 ? 10240u : i==36 ? 16384u : widths[(i-1)%7]; };
+        auto normWidth=[](unsigned i) { return i==21 || i%4<2 ? 2048u : 128u; };
         for (unsigned i=0;i<37;++i) {
-            unsigned width=i==0 ? 10240 : i==36 ? 16384 : widths[(i-1)%7];
-            bindings.weights[i]=view(matrices[i],width*1152);
-            if (!bindings.weights[i]) return nullptr;
+            if (!matrices[i] || (uintptr_t(matrices[i])&(getpagesize()-1))) return nullptr;
+            bindings.weights[i]=bytes;
+            bytes+=width(i)*1152;
         }
         for (unsigned i=0;i<22;++i) {
-            unsigned width=i==21 || i%4<2 ? 2048 : 128;
-            bindings.scales[i]=[device newBufferWithBytes:norms[i] length:width*4
-                                                   options:MTLResourceStorageModeShared];
-            if (!bindings.scales[i]) return nullptr;
+            bindings.scales[i]=bytes;
+            bytes+=normWidth(i)*4;
         }
+        const auto limit=device.recommendedMaxWorkingSetSize/100*85;
+        if (bytes>limit || !fitsResidency(limit-bytes,{s->weights,s->angles,s->draft.arena,
+                                                      bindings.keys,bindings.values})) return nullptr;
+        bindings.packed=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+        if (!bindings.packed) return nullptr;
+        auto dst=static_cast<uint8_t *>(bindings.packed.contents);
+        for (unsigned i=0;i<37;++i) memcpy(dst+bindings.weights[i],matrices[i],width(i)*1152);
+        for (unsigned i=0;i<22;++i) memcpy(dst+bindings.scales[i],norms[i],normWidth(i)*4);
+#ifdef MINI_GEMV
+        {
+            std::lock_guard<std::mutex> lock(draftWeightsMutex);
+            draftWeights=bindings.packed;
+        }
+#endif
+        if (s->profile.wall)
+            fprintf(stderr,"mini_draft bind_ms=%.4f packed_bytes=%zu\n",
+                    (clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-start)*1e-6,bytes);
         return new DraftViews(bindings);
     }
 }
@@ -1169,7 +1302,6 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
         using Clock=std::chrono::steady_clock;
         auto start=s->profile.wall ? Clock::now() : Clock::time_point{};
         const auto &program=*s->program;
-        auto device=program.device;
         const unsigned base=program.gemvBase, rows=shape[0], pending=shape[1], total=rows+pending;
         const auto &weights=views->weights;
         const auto &scales=views->scales;
@@ -1185,25 +1317,39 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             Slice(Buffer b,size_t start=0):buffer(b),offset(start) {}
             void *data() const { return static_cast<char *>(buffer.contents)+offset; }
         };
-        if (program.gpuChain && !draft.prepare(device)) return false;
         size_t offset=0;
         auto scratch=[&](unsigned i) {
-            auto bytes=draft.words[i]*4;
-            if (program.gpuChain) {
-                Slice slice(draft.arena,offset);
-                offset+=bytes;
-                return slice;
-            }
-            auto &slot=draft.buffers[i];
-            if (!slot) slot=[device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
-            return Slice(slot);
+            Slice slice(draft.arena,offset);
+            offset+=draft.words[i]*4;
+            return slice;
         };
+        auto scale=[&](unsigned i) { return Slice(views->packed,scales[i]); };
         auto x=scratch(0), norm=scratch(1), fc=scratch(2);
         auto q=scratch(3), key=scratch(4), val=scratch(5);
         auto context=scratch(6), proj=scratch(7), gate=scratch(8);
         auto up=scratch(9), output=scratch(10), input=scratch(11);
-        if (!program.gpuChain) for (auto slot:draft.buffers) if (!slot) return false;
-        auto cmd=[s->queue commandBuffer];
+        auto stamp=[&] { return s->profile.wall ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW)*1e-9 : 0.; };
+        double encoded=stamp();
+        uint32_t local[8];
+        if (rows>unsigned(reuse)) {
+            // A draft reads only a handful of embedding rows. Binding the
+            // full target mapping here makes the first command pay for
+            // residency of the entire model. The FC scratch is dead until
+            // after embedding and has room for all eight packed rows.
+            if (rows>8) return false;
+            constexpr size_t rowBytes=8*144;
+            constexpr size_t bytes=130560*rowBytes;
+            if (embedding>s->weights.length || bytes>s->weights.length-embedding) return false;
+            const auto src=static_cast<const uint8_t *>(s->weights.contents)+embedding;
+            auto dst=static_cast<uint8_t *>(fc.data());
+            for (unsigned i=0;i<rows-reuse;++i) {
+                if (ids[i+reuse]>=130560) return false;
+                local[i]=i;
+                memcpy(dst+i*rowBytes,src+ids[i+reuse]*rowBytes,rowBytes);
+            }
+        }
+        auto cmd=s->unretained ? [s->queue commandBufferWithUnretainedReferences] : [s->queue commandBuffer];
+        if (!cmd) return false;
         auto &profile=s->profile;
         profile.count=0;
         id<MTLComputeCommandEncoder> enc=nil;
@@ -1223,7 +1369,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             // Only K/V and the pending-feature projection can exceed eight rows.
             bool wide=n>8;
             auto op=wide ? MiniProgram::DraftWide : n>=5 ? MiniProgram::DraftTile : MiniProgram::Linear4;
-            bind(base+op,{weights[i],src,dst});
+            bind(base+op,{Slice(views->packed,weights[i]),src,dst});
             uint32_t dims[]={in,out,n};
             [enc setBytes:dims length:sizeof(dims) atIndex:3];
             if (wide) send(out/64,2,256);
@@ -1231,9 +1377,8 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             return profile.begin(cmd,enc,MiniProfile::Other);
         };
         if (rows>unsigned(reuse)) {
-            bind(base+MiniProgram::Embed,{s->weights});
-            [enc setBufferOffset:embedding atIndex:0];
-            [enc setBytes:ids+reuse length:(rows-reuse)*4 atIndex:1];
+            bind(base+MiniProgram::Embed,{fc});
+            [enc setBytes:local length:(rows-reuse)*4 atIndex:1];
             [enc setBuffer:x.buffer offset:x.offset+reuse*2048*4 atIndex:2];
             send(64,rows-reuse);
         }
@@ -1241,7 +1386,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             // Rust has already gathered the accepted path in logical order.
             memcpy(input.data(),features,pending*10240*4);
             if (!linear(0,input,fc,10240,2048,pending)) return false;
-            bind(7,{fc,scales[0],norm});
+            bind(7,{fc,scale(0),norm});
             [enc setBufferOffset:norm.offset+rows*2048*4 atIndex:2];
             send(pending);
         }
@@ -1250,13 +1395,13 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
         for (unsigned l=0;l<5;++l) {
             unsigned m=1+l*7,a=1+l*4;
             args[7]=l;
-            bind(7,{x,scales[a],norm});
+            bind(7,{x,scale(a),norm});
             send(rows);
             if (!linear(m,norm,q,2048,4096,rows)) return false;
             if (!linear(m+1,norm,key,2048,256,total)) return false;
             if (!linear(m+2,norm,val,2048,256,total)) return false;
             auto rotate=[&](Slice src,unsigned index,unsigned heads,unsigned count) {
-                bind(base+MiniProgram::DraftRotate,{src,scales[index],val,keys,values});
+                bind(base+MiniProgram::DraftRotate,{src,scale(index),val,keys,values});
                 [enc setBytes:args length:sizeof(args) atIndex:5];
                 [enc setBytes:&heads length:4 atIndex:6];
                 send(heads,count);
@@ -1269,7 +1414,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             if (!linear(m+3,context,proj,4096,2048,rows)) return false;
             bind(11,{x,proj});
             send(rows*16,1,128);
-            bind(7,{x,scales[a+3],norm});
+            bind(7,{x,scale(a+3),norm});
             send(rows);
             if (!linear(m+4,norm,gate,2048,8192,rows)) return false;
             if (!linear(m+5,norm,up,2048,8192,rows)) return false;
@@ -1279,7 +1424,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
             bind(11,{x,proj});
             send(rows*16,1,128);
         }
-        bind(7,{x,scales[21],norm});
+        bind(7,{x,scale(21),norm});
         send(rows);
         if (!linear(36,norm,output,2048,16384,rows)) return false;
         if (!profile.begin(cmd,enc,MiniProfile::DraftShortlist)) return false;
@@ -1289,6 +1434,7 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
         bind(base+MiniProgram::DraftTop,{up,proj});
         send(rows);
         [enc endEncoding];
+        double commit=stamp();
         [cmd commit];
         [cmd waitUntilCompleted];
         if (cmd.error) NSLog(@"Metal: %@",cmd.error.localizedDescription);
@@ -1297,10 +1443,12 @@ extern "C" bool oxe_mini_draft(MiniMetalSession *s, const DraftViews *views, siz
         memcpy(hidden,norm.data(),rows*2048*4);
         memcpy(top,proj.data(),rows*64*8);
         if (s->profile.wall)
-            fprintf(stderr,"mini_draft rows=%u pending=%u gpu_ms=%.4f wall_ms=%.4f allocated=%zu\n",
-                    rows,pending,1000*(cmd.GPUEndTime-cmd.GPUStartTime),
+            fprintf(stderr,"mini_draft enc_ms=%.4f commit_ms=0 kernel_start_ms=%.4f kernel_end_ms=%.4f gpu_start_ms=%.4f gpu_end_ms=%.4f "
+                    "rows=%u pending=%u gpu_ms=%.4f wall_ms=%.4f allocated=%zu warmup=%u\n",
+                    1000*(encoded-commit),1000*(cmd.kernelStartTime-commit),1000*(cmd.kernelEndTime-commit),
+                    1000*(cmd.GPUStartTime-commit),1000*(cmd.GPUEndTime-commit),rows,pending,1000*(cmd.GPUEndTime-cmd.GPUStartTime),
                     std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count(),
-                    oxe_mini_allocated(s));
+                    oxe_mini_allocated(s),shape[7]);
         return true;
     }
 #endif
@@ -1341,6 +1489,10 @@ extern "C" bool oxe_mini_top_probe(const char *source, const float *input, uint3
 
 extern "C" void *oxe_activity_begin() {
     @autoreleasepool {
+#ifdef MINI_GEMV
+        if (auto program=activeMini.load(); program && !warmMini(*program))
+            NSLog(@"Metal: MiniCPM5 warm submission failed");
+#endif
         id token=[NSProcessInfo.processInfo
             beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
             reason:@"Active model inference"];
