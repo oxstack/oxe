@@ -4,7 +4,7 @@ use super::Placement;
 use super::HOT_TIER_PD_CAP;
 
 #[cfg(any(feature = "npu-device", test))]
-const HOST_RESERVE: usize = 4 << 30;
+pub(super) const HOST_RESERVE: usize = 4 << 30;
 #[cfg(any(feature = "npu-device", test))]
 const CMA_RESERVE: usize = 64 << 20;
 
@@ -13,10 +13,19 @@ pub(super) fn dma_budget(meminfo: &str) -> Option<usize> {
     dma_budget_with_system_heap(meminfo, false)
 }
 
-#[cfg(any(feature = "npu-device", test))]
+#[cfg(test)]
 pub(super) fn dma_budget_with_system_heap(
     meminfo: &str,
     has_system_dma_heap: bool,
+) -> Option<usize> {
+    dma_budget_with_reserve(meminfo, has_system_dma_heap, HOST_RESERVE)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn dma_budget_with_reserve(
+    meminfo: &str,
+    has_system_dma_heap: bool,
+    host_reserve: usize,
 ) -> Option<usize> {
     let bytes = |key: &str| {
         let value = meminfo.lines().find_map(|line| line.strip_prefix(key))?;
@@ -24,7 +33,7 @@ pub(super) fn dma_budget_with_system_heap(
         let kib = fields.next()?.parse::<usize>().ok()?;
         (fields.next()? == "kB").then_some(kib.saturating_mul(1024))
     };
-    let host = bytes("MemAvailable:")?.saturating_sub(HOST_RESERVE);
+    let host = bytes("MemAvailable:")?.saturating_sub(host_reserve);
     // oxn_host allocates rpcmem buffers from RPCMEM_HEAP_ID_SYSTEM (/dev/dma_heap/system)
     // backed by scatter-gather IOMMU system RAM rather than contiguous CMA. On kernels with
     // a system DMA heap, CmaFree frequently drops near zero whenever Linux places movable
@@ -185,7 +194,9 @@ pub(super) fn available_after_weights((host, missing): (usize, usize)) -> Option
 }
 
 #[cfg(any(feature = "npu-device", test))]
-const DECODE_PRESSURE_RESERVE: usize = 2 << 30;
+pub(super) const DECODE_PRESSURE_RESERVE: usize = 2 << 30;
+#[cfg(any(feature = "npu-device", test))]
+pub(super) const W4A8_DECODE_PRESSURE_RESERVE: usize = 1 << 30;
 
 #[cfg(any(feature = "npu-device", test))]
 pub(super) fn surplus(free: usize, working: usize) -> Option<usize> {
@@ -193,13 +204,24 @@ pub(super) fn surplus(free: usize, working: usize) -> Option<usize> {
 }
 
 /// Hysteresis floor for post-prefill decode eviction (`1 GiB` below admission's
-/// `3 GiB` reserve) so a freshly admitted multi-PD W4A8 backend is not immediately
+/// `3 GiB` reserve) so a freshly admitted multi-PD backend is not immediately
 /// evicted by routine KV/checkpoint allocation on 32 GiB hosts while preserving a
 /// hard `2 GiB` safety reserve under `MemorySwapMax=0`.
 #[cfg(any(feature = "npu-device", test))]
 pub(super) fn surplus_decode(free: usize, working: usize) -> Option<usize> {
     free.checked_sub(working)?
         .checked_sub(DECODE_PRESSURE_RESERVE)
+}
+
+/// Hysteresis floor for X Plus 4-PD W4A8 post-prefill decode eviction (`1 GiB`
+/// below W4A8's `2 GiB` admission reserve, applied after subtracting the full
+/// file-backed weight footprint and KV working set) so routine checkpoint/scratch
+/// jitter does not falsely evict a 4-PD W4A8 backend while still preserving
+/// `~10 GiB` live host `MemAvailable` and `>= 1 GiB + kv` cgroup headroom.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn surplus_decode_w4a8(free: usize, working: usize) -> Option<usize> {
+    free.checked_sub(working)?
+        .checked_sub(W4A8_DECODE_PRESSURE_RESERVE)
 }
 
 #[cfg(test)]
@@ -222,6 +244,9 @@ fn pressure_admission_and_decode_release() {
     assert_eq!(surplus_decode(11 * g, 9 * g), Some(0));
     assert_eq!(surplus_decode(11 * g - 1, 9 * g), None);
     assert_eq!(surplus_decode(12 * g, 9 * g), Some(g));
+    assert_eq!(surplus_decode_w4a8(10 * g, 9 * g), Some(0));
+    assert_eq!(surplus_decode_w4a8(10 * g - 1, 9 * g), None);
+    assert_eq!(surplus_decode_w4a8(11 * g, 9 * g), Some(g));
     let w4a8_cap = 2000usize << 20;
     let w8_cap = 3200usize << 20;
     let w4a8_tries: Vec<_> = session_attempts_with_pd_cap(Some(9 * g), 4, None, w4a8_cap).collect();
@@ -232,10 +257,16 @@ fn pressure_admission_and_decode_release() {
 
 #[cfg(feature = "npu-device")]
 pub(super) fn live_dma_budget() -> Option<usize> {
+    live_dma_budget_with_reserve(HOST_RESERVE)
+}
+
+#[cfg(feature = "npu-device")]
+pub(super) fn live_dma_budget_with_reserve(host_reserve: usize) -> Option<usize> {
     let has_system_dma_heap = std::path::Path::new("/dev/dma_heap/system").exists();
-    dma_budget_with_system_heap(
+    dma_budget_with_reserve(
         &std::fs::read_to_string("/proc/meminfo").ok()?,
         has_system_dma_heap,
+        host_reserve,
     )
 }
 

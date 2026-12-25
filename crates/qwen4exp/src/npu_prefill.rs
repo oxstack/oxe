@@ -3553,7 +3553,11 @@ impl Qwen4NpuPrefill {
     pub fn verify_hmx_enabled(&self) -> bool {
         match self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) {
             2 => true,
-            1 => self.hc_chain_supported && self.pd_usage.stream_capable.load(Ordering::Acquire),
+            1 => {
+                self.hc_chain_supported
+                    && self.pd_usage.stream_capable.load(Ordering::Acquire)
+                    && !sched::calibrated_x_plus()
+            }
             _ => false,
         }
     }
@@ -3573,7 +3577,7 @@ impl Qwen4NpuPrefill {
     pub fn begin_prefill_lease(&self, tokens: usize) -> PrefillHmxLeaseGuard<'_> {
         let outer = self.pd_usage.lease_depth.fetch_add(1, Ordering::AcqRel) == 0;
         let min_stream = if self.verify_hmx_enabled() {
-            DEFAULT_VERIFY_MIN_TOKENS
+            self.verify_hmx_min_tokens()
         } else {
             PREFILL_STREAM_MIN
         };
