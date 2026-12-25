@@ -2740,8 +2740,13 @@ fn ignored_names(
                 | "OXE_CLUSTER_IROH_LOCAL"
                 | "OXE_CLUSTER_RELAY_URL"
                 | "OXE_CLUSTER_JOIN_KEY_FILE"
+                | "OXI_NOISE_DUMPS"
+                | "OXI_PE_HANDOFFS"
+                | "OXI_VAE_FIXTURE_1024"
+                | "OXI_DIT_TOKENS"
+                | "OXI_DIT_TUNE"
         );
-        if (key.starts_with("OXE_") || key.starts_with("OXN_"))
+        if (key.starts_with("OXE_") || key.starts_with("OXN_") || key == "OXI_NPU_STATS")
             && !parent_only
             && !forwarded.contains_key(key.as_ref())
             && !(cfg!(target_os = "macos") && key == "OXE_METAL")
@@ -5200,7 +5205,7 @@ margin_bytes = 1
             else {
                 continue;
             };
-            if !(key.starts_with("OXE_") || key.starts_with("OXN_"))
+            if !(key.starts_with("OXE_") || key.starts_with("OXN_") || key == "OXI_NPU_STATS")
                 || line.ends_with(" build |")
                 || (line.ends_with(" test |") && key != "OXE_FITQ_DECODE_3WAY")
                 || matches!(

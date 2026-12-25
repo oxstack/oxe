@@ -355,6 +355,16 @@ impl OxeArcadeView {
                                 |s| s.endpoint = url,
                                 move |v, cx| {
                                     if changed {
+                                        if let Some(waiter) = retire_incompatible(
+                                            &v.settings.endpoint,
+                                            &mut v.engine,
+                                            &mut v.fleet,
+                                            &mut v.cockpit,
+                                            &mut v.shutdowns,
+                                        ) {
+                                            v.finish_disconnect(Some(waiter), cx);
+                                        }
+                                        v.node = 0;
                                         v.reset_composer = true;
                                         v.render_info.clear();
                                         v.seed = None;
@@ -399,6 +409,10 @@ impl OxeArcadeView {
         let mut previous = self.settings.clone();
         let mut next = previous.clone();
         edit(&mut next);
+        let switching = next.endpoint != previous.endpoint;
+        if switching {
+            self.busy = Some("Changing endpoint");
+        }
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -409,6 +423,9 @@ impl OxeArcadeView {
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.saving = false;
+                if switching {
+                    v.busy = None;
+                }
                 match result {
                     Ok(mut next) => {
                         next.dev = v.settings.dev;

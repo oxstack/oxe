@@ -182,9 +182,25 @@ impl Drop for QuitGuard {
     }
 }
 
-struct Engine(Option<std::process::Child>);
+struct Engine {
+    child: Option<std::process::Child>,
+    endpoint: String,
+}
 
 impl Engine {
+    fn new(child: std::process::Child, endpoint: &str) -> Self {
+        Self {
+            child: Some(child),
+            endpoint: endpoint.into(),
+        }
+    }
+
+    fn matches(&self, endpoint: &str) -> bool {
+        self.endpoint == endpoint
+            || control::address(&self.endpoint)
+                .is_some_and(|addr| Some(addr) == control::address(endpoint))
+    }
+
     fn terminate(mut child: std::process::Child) {
         use std::time::{Duration, Instant};
         if !matches!(child.try_wait(), Ok(None)) {
@@ -195,8 +211,8 @@ impl Engine {
             .arg("-TERM")
             .arg(child.id().to_string())
             .status();
-        // Allow the supervisor its full eight seconds for NPU and image workers.
-        let deadline = Instant::now() + Duration::from_secs(10);
+        // Allow pending reload and media teardown plus the full 10s child grace.
+        let deadline = Instant::now() + Duration::from_secs(25);
         while Instant::now() < deadline {
             if !matches!(child.try_wait(), Ok(None)) {
                 return;
@@ -218,13 +234,13 @@ impl Engine {
     }
 
     fn shutdown(mut self) -> Option<ShutdownWaiter> {
-        self.0.take().map(Self::spawn_terminate)
+        self.child.take().map(Self::spawn_terminate)
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let _ = self.0.take().map(Self::spawn_terminate);
+        let _ = self.child.take().map(Self::spawn_terminate);
     }
 }
 
@@ -258,6 +274,25 @@ struct Fleet {
     status: &'static str,
     joining: bool,
     stopping: bool,
+}
+
+fn retire_incompatible(
+    endpoint: &str,
+    engine: &mut Option<Engine>,
+    fleet: &mut Fleet,
+    cockpit: &mut Option<client::Cockpit>,
+    shutdowns: &mut Vec<ShutdownWaiter>,
+) -> Option<ShutdownWaiter> {
+    *cockpit = None;
+    shutdowns.retain(|w| !w.is_done());
+    if engine.as_ref().is_some_and(|e| !e.matches(endpoint)) {
+        shutdowns.extend(engine.take().and_then(Engine::shutdown));
+    }
+    if fleet.agent.as_ref().is_some_and(|a| !a.matches(endpoint)) {
+        // Drop both callback tasks and the master credentials before rediscovery.
+        return std::mem::take(fleet).agent.and_then(Engine::shutdown);
+    }
+    None
 }
 
 #[derive(Default)]
@@ -303,7 +338,15 @@ impl Chat {
     }
 
     fn clear(&mut self, busy: &mut Option<&'static str>) {
-        *self = Self::default();
+        // Create and Talk share the transport but never route through Fleet.
+        self.turns.clear();
+        self.retry = None;
+        self.timings = Json::Null;
+        self.ttft = None;
+        if !matches!(*busy, Some("Developing" | "Reading aloud")) {
+            self.generation = None;
+            self.request = None;
+        }
         if *busy == Some("Generating") {
             *busy = None;
         }
@@ -844,9 +887,13 @@ impl OxeArcadeView {
         self.clear_master();
         self.fleet.events = None;
         self.fleet.address = None;
+        let waiter = self.fleet.agent.take().and_then(Engine::shutdown);
+        self.finish_disconnect(waiter, cx);
+    }
+
+    fn finish_disconnect(&mut self, waiter: Option<ShutdownWaiter>, cx: &mut Context<Self>) {
         self.fleet.stopping = true;
         self.fleet.status = "Disconnecting…";
-        let waiter = self.fleet.agent.take().and_then(Engine::shutdown);
         self.shutdowns.retain(|w| !w.is_done());
         self.shutdowns.extend(waiter.clone());
         cx.spawn(async move |this, cx| {
@@ -878,7 +925,7 @@ impl OxeArcadeView {
             self.wait_for_engine(addr, true, cx);
             return;
         }
-        if let Some(Engine(Some(engine))) = &mut self.engine {
+        if let Some(engine) = self.engine.as_mut().and_then(|e| e.child.as_mut()) {
             match engine.try_wait() {
                 Ok(Some(_)) => self.engine = None,
                 _ => {
@@ -892,7 +939,7 @@ impl OxeArcadeView {
             .args(autostart::engine_args(addr))
             .spawn()
         {
-            Ok(child) => self.engine = Some(Engine(Some(child))),
+            Ok(child) => self.engine = Some(Engine::new(child, &self.settings.endpoint)),
             Err(e) => {
                 self.note = format!("Cannot start oxe serve: {e}");
                 return;
@@ -922,13 +969,14 @@ impl OxeArcadeView {
         let sub = control::subscribe(addr);
         self.events = Some(cx.spawn(async move |this, cx| {
             let mut reconnecting = false;
+            let mut catalog_revision = 0;
             while let Ok(update) = sub.updates.recv().await {
                 let restored = reconnecting && matches!(update, control::Update::Snapshot(..));
                 reconnecting = matches!(update, control::Update::Disconnected(_))
                     || (reconnecting && !restored);
                 // Serialize refreshes with this subscription. Switching endpoints
                 // drops the task, so an old response cannot replace the new catalog.
-                if restored || matches!(update, control::Update::Catalog) {
+                if let Some(revision) = update.refresh_revision(catalog_revision, restored) {
                     let refresh = this
                         .read_with(cx, |v, _| {
                             v.snapshot.as_ref().is_some_and(|s| s.advertise_config)
@@ -944,6 +992,9 @@ impl OxeArcadeView {
                             )
                         })
                         .await;
+                    if result.is_ok() {
+                        catalog_revision = revision;
+                    }
                     if this
                         .update(cx, |v, cx| {
                             let Some(s) = &mut v.snapshot else {
@@ -971,7 +1022,7 @@ impl OxeArcadeView {
                     {
                         break;
                     }
-                    if !restored {
+                    if matches!(update, control::Update::Catalog(_)) {
                         continue;
                     }
                 }
@@ -981,7 +1032,7 @@ impl OxeArcadeView {
                             return;
                         };
                         match update {
-                            control::Update::Snapshot(local, jobs) => {
+                            control::Update::Snapshot(local, jobs, _) => {
                                 if restored && v.note.starts_with("Control stream disconnected") {
                                     v.note.clear();
                                 }
@@ -989,7 +1040,7 @@ impl OxeArcadeView {
                                 s.local = local;
                                 s.jobs = jobs;
                             }
-                            control::Update::Catalog => unreachable!(),
+                            control::Update::Catalog(_) => unreachable!(),
                             control::Update::Status(local) => {
                                 v.status_revision = v.status_revision.wrapping_add(1);
                                 s.local = local;
@@ -1534,6 +1585,83 @@ impl OxeArcadeView {
 }
 
 #[test]
+fn endpoint_switch_retires_owned_processes_and_fleet_routing() {
+    let owned = || {
+        Engine::new(
+            std::process::Command::new("sleep")
+                .arg("60")
+                .spawn()
+                .unwrap(),
+            "http://127.0.0.1:8090",
+        )
+    };
+    let mut engine = Some(owned());
+    let mut fleet = Fleet {
+        agent: Some(owned()),
+        route_chat: true,
+        master: Some(Arc::new(fleet::Master {
+            origin: "http://127.0.0.1:8095".into(),
+            key: "test".into(),
+        })),
+        topology: json!({"nodes":[{}]}),
+        events: Some(gpui::Task::ready(())),
+        polling: Some(gpui::Task::ready(())),
+        ..Default::default()
+    };
+    let mut shutdowns = Vec::new();
+    let alias = retire_incompatible(
+        "http://localhost:8090",
+        &mut engine,
+        &mut fleet,
+        &mut None,
+        &mut shutdowns,
+    );
+    assert!(alias.is_none() && shutdowns.is_empty() && fleet.route_chat && engine.is_some());
+    let mut cockpit = Some(client::Cockpit {
+        status: json!({}),
+        load: String::new(),
+        verification: String::new(),
+        acceptance: None,
+    });
+    let agent = retire_incompatible(
+        "http://127.0.0.1:8091",
+        &mut engine,
+        &mut fleet,
+        &mut cockpit,
+        &mut shutdowns,
+    );
+    assert!(engine.is_none() && cockpit.is_none());
+    assert!(fleet.agent.is_none() && fleet.master.is_none() && !fleet.route_chat);
+    assert!(fleet.events.is_none() && fleet.polling.is_none() && fleet.topology.is_null());
+    shutdowns.extend(agent);
+    assert_eq!(shutdowns.len(), 2);
+    for waiter in shutdowns {
+        waiter.wait();
+    }
+}
+
+#[test]
+fn leaving_fleet_keeps_local_media_callbacks_alive() {
+    for label in ["Developing", "Reading aloud"] {
+        let mut chat = Chat {
+            turns: vec![json!("old fleet chat")],
+            generation: Some(gpui::Task::ready(())),
+            request: Some(Generation(client::generation_agent())),
+            ..Default::default()
+        };
+        let mut busy = Some(label);
+        let mut fleet = Fleet {
+            route_chat: true,
+            ..Default::default()
+        };
+        chat.leave_fleet(&mut fleet, &mut busy);
+        assert!(chat.turns.is_empty() && !fleet.route_chat);
+        assert_eq!(busy, Some(label));
+        assert!(chat.generation.is_some() && chat.request.is_some());
+    }
+}
+
+#[test]
 fn chat_reset_invalidates_generation_and_retry() {
     let mut chat = Chat {
         turns: vec![json!("private")],
@@ -1600,7 +1728,7 @@ fn owned_listener_receives_term_on_drop() {
         .unwrap();
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "started");
-    drop(Engine(Some(child)));
+    drop(Engine::new(child, "http://127.0.0.1:8090"));
     assert_eq!(lines.next().unwrap().unwrap(), "stopped");
 }
 
@@ -1670,7 +1798,9 @@ fn shutdown_waits_for_slow_listener_exit_off_thread() {
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "ready");
     let start = Instant::now();
-    let waiter = Engine(Some(child)).shutdown().unwrap();
+    let waiter = Engine::new(child, "http://127.0.0.1:8090")
+        .shutdown()
+        .unwrap();
     assert!(start.elapsed() < Duration::from_millis(300));
     assert!(!waiter.is_done());
     waiter.wait();
@@ -1695,16 +1825,16 @@ fn unresponsive_listener_gets_a_bounded_shutdown_grace() {
         time::{Duration, Instant},
     };
     let mut child = std::process::Command::new("/bin/sh")
-        .args(["-c", "trap '' TERM; echo ready; exec sleep 30"])
+        .args(["-c", "trap '' TERM; echo ready; exec sleep 60"])
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
     assert_eq!(lines.next().unwrap().unwrap(), "ready");
     let start = Instant::now();
-    drop(Engine(Some(child)));
+    drop(Engine::new(child, "http://127.0.0.1:8090"));
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(lines.next().is_none());
-    assert!(start.elapsed() >= Duration::from_secs(10));
-    assert!(start.elapsed() < Duration::from_secs(20));
+    assert!(start.elapsed() >= Duration::from_secs(25));
+    assert!(start.elapsed() < Duration::from_secs(35));
 }

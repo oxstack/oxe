@@ -181,7 +181,8 @@ fn elite_compatible(dt: &[u8]) -> bool {
 pub fn x1_elite() -> bool {
     static ELITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ELITE.get_or_init(|| {
-        std::fs::read("/sys/firmware/devicetree/base/compatible")
+        std::fs::read("/proc/device-tree/compatible")
+            .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
             .is_ok_and(|dt| elite_compatible(&dt))
     })
 }

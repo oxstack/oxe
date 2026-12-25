@@ -289,9 +289,12 @@ fn events(live: Arc<LiveHost>, jobs: &Arc<Jobs>) -> Response<ServeBody> {
             let (name, value) = match event {
                 None => (
                     "snapshot",
-                    json!({"status":live.event_status().await,"jobs":jobs.list()}),
+                    json!({"status":live.event_status().await,"jobs":jobs.list(),"catalog_revision":jobs.catalog_revision()}),
                 ),
-                Some(Event::Catalog) => ("catalog", json!({})),
+                Some(Event::Catalog) => (
+                    "catalog",
+                    json!({"catalog_revision":jobs.catalog_revision()}),
+                ),
                 Some(Event::Status) => ("status", live.event_status().await),
                 Some(Event::Jobs) => ("jobs", json!(jobs.list())),
             };
@@ -657,6 +660,31 @@ mod tests {
         assert!(body.frame().await.unwrap().is_ok());
         let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert!(frame.starts_with(b"event: catalog\n"));
+    }
+
+    #[tokio::test]
+    async fn lagged_snapshot_includes_missed_catalog_revision() {
+        let config = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(config.path(), "[models]\n").unwrap();
+        let host = Arc::new(Host::new(Config::load(config.path()).unwrap()).unwrap());
+        let jobs = host.jobs.clone();
+        jobs.notify(Event::Catalog);
+        let mut body = events(LiveHost::new(host), &jobs).into_body();
+        for expected in [1, 2] {
+            if expected == 2 {
+                jobs.notify(Event::Catalog);
+                for _ in 0..64 {
+                    jobs.notify(Event::Jobs);
+                }
+            }
+            let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            let payload = std::str::from_utf8(&frame)
+                .unwrap()
+                .strip_prefix("event: snapshot\ndata: ")
+                .unwrap();
+            let snapshot: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(snapshot["catalog_revision"], expected);
+        }
     }
 
     #[tokio::test]

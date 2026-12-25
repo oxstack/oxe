@@ -895,22 +895,11 @@ impl PromptLookup {
             .or_else(|| sam.try_draft_with_match_len(anchor, 4, 4, cap, &mut out))
             .map(|len| {
                 out.truncate(match len {
-                    5..=7
-                        if width == CopyWidth::ResidentCpu
-                            && sched::is_snapdragon()
-                            && !crate::cpu_pools::x1_elite() =>
-                    {
-                        15
-                    }
+                    5..=7 if width == CopyWidth::ResidentCpu && sched::calibrated_x_plus() => 15,
                     4..=7 => PL_MAX_DEPTH,
                     // A long local match can fill a linear graph even on
                     // the first round after restoring a prompt snapshot.
-                    8.. if width == CopyWidth::ResidentCpu
-                        && sched::is_snapdragon()
-                        && !crate::cpu_pools::x1_elite() =>
-                    {
-                        24
-                    }
+                    8.. if width == CopyWidth::ResidentCpu && sched::calibrated_x_plus() => 24,
                     64.. if width == CopyWidth::Metal => 24,
                     _ if self.hit_ewma < 0.8 => 15,
                     _ => 24,
@@ -4117,7 +4106,7 @@ impl Qwen4Engine {
                 .and_then(|s| s.trim().parse::<f32>().ok())
                 .filter(|v| v.is_finite() && *v >= 0.0)
                 .unwrap_or(model::dflash::DEFAULT_DFLASH2_TREE_TAU_STOP);
-            let dflash_threads = if sched::is_snapdragon() && !crate::cpu_pools::x1_elite() {
+            let dflash_threads = if sched::calibrated_x_plus() {
                 threads_batch
             } else {
                 threads
@@ -4264,8 +4253,7 @@ impl Qwen4Engine {
         // Residency is known only after admitting expert slabs.
         let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
         let high_resident = resident
-            || (sched::is_snapdragon()
-                && !crate::cpu_pools::x1_elite()
+            || (sched::calibrated_x_plus()
                 && experts.as_ref().is_some_and(|e| e.is_high_resident()));
         // Keep all 7 quiet compute cores on high-residency 32 GiB X Plus hosts
         // (quota >= 160/256, leaving CPU 0 as dedicated NVMe/IRQ core); only
@@ -5600,8 +5588,7 @@ impl Qwen4Engine {
                     copy_src,
                     match_len,
                     df.sam_draft_buf.len(),
-                ) || (sched::is_snapdragon()
-                    && !crate::cpu_pools::x1_elite()
+                ) || (sched::calibrated_x_plus()
                     && matches!(
                         copy_src,
                         model::dflash::LinearCopySource::LiveSam
@@ -7088,12 +7075,9 @@ impl Qwen4Engine {
         // Wide GDN replay is optional and does not set the graph width.
         let resident_cpu = spec_tree::LINUX_ARM
             && self._experts.as_ref().is_some_and(|e| {
-                e.is_fully_resident()
-                    || (sched::is_snapdragon()
-                        && !crate::cpu_pools::x1_elite()
-                        && e.is_high_resident())
+                e.is_fully_resident() || (sched::calibrated_x_plus() && e.is_high_resident())
             });
-        let xplus_wide_copy = sched::is_snapdragon() && !crate::cpu_pools::x1_elite();
+        let xplus_wide_copy = sched::calibrated_x_plus();
         let width = CopyWidth::select(
             self.greedy_request,
             (self.strict_greedy && !self.is_fast_mode_active()) || xplus_wide_copy,
@@ -8245,7 +8229,7 @@ impl Qwen4Engine {
                 self.configure_fast_mode_v2(0.0, 0.0, 0.0, 0.0, 0, 0, 0, 0, 0);
             }
             FastMode::NearLossless(cfg) => {
-                let xplus = sched::is_snapdragon() && !crate::cpu_pools::x1_elite();
+                let xplus = sched::calibrated_x_plus();
                 let min_k = if cfg.moe_min_k > 0 {
                     cfg.moe_min_k
                 } else if cfg.turbo {
@@ -8531,8 +8515,7 @@ impl Engine for Qwen4Engine {
         Ok(())
     }
     fn select_decode_mode(&mut self, request: FastMode, copy: bool) -> Result<()> {
-        let xplus_keep_fast_copy =
-            sched::is_snapdragon() && !crate::cpu_pools::x1_elite() && request.is_fast();
+        let xplus_keep_fast_copy = sched::calibrated_x_plus() && request.is_fast();
         let controls = if copy && !xplus_keep_fast_copy {
             FastMode::Strict
         } else {
@@ -8587,11 +8570,14 @@ impl Engine for Qwen4Engine {
         if self._experts.is_none() || self.state_id.is_none() {
             return false;
         }
+        // Hibernation is optional and requires a reusable logits snapshot.
         if let Err(err) = self.materialize_logits() {
             eprintln!("qwen4: skipping hibernation, could not copy logits: {err}");
             return false;
         }
-        self.release_accelerators();
+        if self.release_accelerators().is_err() {
+            return false;
+        }
         self.ctx.release_prefill_scratch();
         self._model.release_weight_pages();
         if let Some(draft) = &self.dflash2 {
@@ -8603,9 +8589,7 @@ impl Engine for Qwen4Engine {
         true
     }
     fn resume_request(&mut self, prompt: usize, predict: i64) {
-        if cfg!(all(target_os = "macos", target_arch = "aarch64"))
-            || (sched::is_snapdragon() && !crate::cpu_pools::x1_elite())
-        {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) || sched::calibrated_x_plus() {
             self.verify_end = greedy_verify_end(self.context, prompt, predict);
         }
     }
@@ -8708,17 +8692,14 @@ impl Engine for Qwen4Engine {
             }
             if let Some(df) = &mut self.dflash2 {
                 let resident = self._experts.as_ref().is_some_and(|e| {
-                    e.is_fully_resident()
-                        || (sched::is_snapdragon()
-                            && !crate::cpu_pools::x1_elite()
-                            && e.is_high_resident())
+                    e.is_fully_resident() || (sched::calibrated_x_plus() && e.is_high_resident())
                 });
                 df.guard.set_resident(resident);
             }
             Ok(dense_ms)
         })();
         let dense_ms = result.inspect_err(|_| {
-            self.release_accelerators();
+            let _ = self.release_accelerators();
             // SAFETY: still asleep, no graph users, including after a partial replay.
             unsafe { self._model.discard_dense() };
         })?;
@@ -8729,10 +8710,10 @@ impl Engine for Qwen4Engine {
         );
         Ok(())
     }
-    fn release_accelerators(&mut self) {
-        if let Err(err) = self.materialize_logits() {
+    fn release_accelerators(&mut self) -> Result<()> {
+        let logits = self.materialize_logits();
+        if let Err(err) = &logits {
             eprintln!("qwen4: could not copy logits before accelerator release: {err}");
-            return;
         }
         #[cfg(feature = "flash-npu")]
         {
@@ -8778,6 +8759,7 @@ impl Engine for Qwen4Engine {
         // SIGTERM exits without running destructors. Save only after all
         // accelerators have been released, with exclusive worker access.
         self._model.save_ple_cache();
+        logits
     }
     fn finish_decode(&mut self) {
         if let Some(d) = &mut self.vdraft {
@@ -10137,6 +10119,21 @@ mod tests {
         assert!(sidecar_decode_mode(FastMode::Turbo(
             FastConfig::default_turbo()
         )));
+    }
+
+    #[test]
+    #[ignore = "requires an ARM64 Qwen4 checkpoint and OXE_MODEL_QWEN4"]
+    fn release_accelerators_after_logits_failure() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let mut engine = Qwen4Engine::open(Path::new(&path), 512, 8, 8).unwrap();
+        assert!(engine._experts.is_some());
+
+        // A verifier row outside the current view must fail to materialize.
+        engine.logits_dirty_row = Some(usize::MAX);
+        assert!(engine.release_accelerators().is_err());
+        assert!(engine._experts.is_none());
+        #[cfg(feature = "flash-npu")]
+        assert!(engine._npu.is_none());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

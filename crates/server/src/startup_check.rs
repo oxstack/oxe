@@ -54,7 +54,9 @@ pub fn run(usage: &str) {
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
         .filter(|(k, _)| {
-            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+            k.starts_with("OXE_")
+                || ((k.starts_with("OXN_") || k.starts_with("OXI_"))
+                    && KNOWN.iter().any(|(n, _)| n == k))
         })
         .collect();
     let rep = check_env(&env);
@@ -219,6 +221,7 @@ const MTP_CONFIDENCE: Kind = Kind::Check(|v| {
 
 /// Runtime engine switches and their accepted forms.
 const KNOWN: &[(&str, Kind)] = &[
+    ("OXI_NPU_STATS", Kind::Any),
     (
         "OXE_NEMO_DENSE_QUANT",
         Kind::Word(&[
@@ -1018,6 +1021,11 @@ const LOCAL: &[&str] = &[
     "OXE_TEST_TARGET_GGUF",
     "OXE_TEST_THREADS",
     "OXE_TOKENIZER_GGUF",
+    "OXI_NOISE_DUMPS",
+    "OXI_PE_HANDOFFS",
+    "OXI_VAE_FIXTURE_1024",
+    "OXI_DIT_TOKENS",
+    "OXI_DIT_TUNE",
 ];
 
 /// The launcher inherits only these exact names, never arbitrary prefixes.
@@ -1203,7 +1211,9 @@ pub fn check_env(env: &[(String, String)]) -> EnvReport {
     let mut env: Vec<&(String, String)> = env
         .iter()
         .filter(|(k, _)| {
-            k.starts_with("OXE_") || (k.starts_with("OXN_") && KNOWN.iter().any(|(n, _)| n == k))
+            k.starts_with("OXE_")
+                || ((k.starts_with("OXN_") || k.starts_with("OXI_"))
+                    && KNOWN.iter().any(|(n, _)| n == k))
         })
         .collect();
     env.sort();

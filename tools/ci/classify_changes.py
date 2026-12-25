@@ -109,6 +109,12 @@ def needs_qwen4exp(raw: str) -> bool:
 
 
 def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
+    """Check the Arcade workspace and its shared path dependencies.
+
+    >>> [classify("pull_request", [f"crates/{name}/src/lib.rs"])["arcade"]
+    ...  for name in ("oxe-control", "fitq", "sched", "scheduler")]
+    [True, True, True, False]
+    """
     # Non-PR events (push to main, merge_group, workflow_dispatch) always run full CI.
     if event_name != "pull_request":
         return {
@@ -139,7 +145,7 @@ def classify(event_name: str, paths: Iterable[str]) -> dict[str, bool]:
     full_macos = macos and any(needs_full_macos(p) for p in cleaned)
     return {
         "arcade": any(
-            p.startswith("apps/oxe-arcade/")
+            p.startswith(("apps/oxe-arcade/", "crates/oxe-control/", "crates/fitq/", "crates/sched/"))
             or p in {"tools/ci/sign_notarize_macos_dmg.sh", ".github/workflows/release.yml"}
             for p in cleaned
         ),

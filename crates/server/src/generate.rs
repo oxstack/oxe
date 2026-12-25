@@ -5847,10 +5847,7 @@ impl<E: Engine> Worker<E> {
                         self.engine.spec_set_depth(depth);
                         run.cur_depth = depth;
                     }
-                    if run.greedy
-                        && (p.fast_mode.is_turbo()
-                            || (sched::is_snapdragon() && !crate::cpu_pools::x1_elite()))
-                    {
+                    if run.greedy && (p.fast_mode.is_turbo() || sched::calibrated_x_plus()) {
                         self.engine.set_copy_budget(
                             usize::try_from(p.n_predict)
                                 .unwrap_or(usize::MAX)

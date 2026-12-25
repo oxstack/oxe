@@ -1859,7 +1859,7 @@ fn dense_copy_width(width: usize, pos: usize, locked: bool, m2: impl FnOnce() ->
 }
 
 fn nanbeige_decode_config(cfg: crate::engine::FastConfig) -> model::engine::FastModeV2Config {
-    let xplus = sched::is_snapdragon() && !crate::cpu_pools::x1_elite();
+    let xplus = sched::calibrated_x_plus();
     nanbeige_decode_config_for(cfg, xplus)
 }
 
@@ -2071,8 +2071,7 @@ impl OxeEngine {
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let xplus_fast_copy = greedy
-                && sched::is_snapdragon()
-                && !crate::cpu_pools::x1_elite()
+                && sched::calibrated_x_plus()
                 && self.eng.is_fast_mode()
                 && self.eng.relax_delta() > 0.0;
             let (g, active) = if relaxed_copy || xplus_fast_copy {
@@ -2286,8 +2285,7 @@ impl OxeEngine {
             let burst_cap = if wide {
                 rows - 1
             } else if ramp
-                && sched::is_snapdragon()
-                && !crate::cpu_pools::x1_elite()
+                && sched::calibrated_x_plus()
                 && d.depth >= single_cap
                 && self.copy_rows >= 64
             {
@@ -2400,16 +2398,14 @@ impl OxeEngine {
                 self.eng
                     .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let xplus_nano_relaxed = greedy
-                && sched::is_snapdragon()
-                && !crate::cpu_pools::x1_elite()
+                && sched::calibrated_x_plus()
                 && self.eng.is_fast_mode()
                 && self.eng.relax_delta() > 0.0;
             let mut g = [u32::MAX; 64];
             let packed = if !xplus_nano_relaxed
                 && (wide
                     || (greedy
-                        && (self.packed_replay
-                            || (sched::is_snapdragon() && !crate::cpu_pools::x1_elite() && burst))
+                        && (self.packed_replay || (sched::calibrated_x_plus() && burst))
                         && copy_src == model::dflash::LinearCopySource::WorkspaceSam))
                 && n > 16
             {
@@ -3979,7 +3975,7 @@ impl Engine for OxeEngine {
     fn n_past(&self) -> usize {
         self.eng.pos()
     }
-    fn release_accelerators(&mut self) {
+    fn release_accelerators(&mut self) -> Result<()> {
         #[cfg(feature = "npu-device")]
         {
             self.eng.release_cpm5_draft();
@@ -4002,6 +3998,7 @@ impl Engine for OxeEngine {
                 s.reserved_dma_bytes
             );
         }
+        Ok(())
     }
     fn auto_horizon_eligible(&self, short_edit: bool) -> bool {
         short_edit
@@ -4079,15 +4076,13 @@ impl Engine for OxeEngine {
         // Short Nanbeige edits can already have a complete workspace
         // continuation. Keep the ordinary SAM priority before opening
         // an expanding live-copy window on Apple Linux.
-        let xplus_keep_fast_copy =
-            sched::is_snapdragon() && !crate::cpu_pools::x1_elite() && request.is_fast();
+        let xplus_keep_fast_copy = sched::calibrated_x_plus() && request.is_fast();
         if (request.is_turbo() || xplus_keep_fast_copy) && !self.prefer_workspace {
             self.turbo_copy.get_or_insert_default();
         } else {
             self.turbo_copy = None;
         }
-        let nanbeige_strict_copy = sched::is_snapdragon()
-            && !crate::cpu_pools::x1_elite()
+        let nanbeige_strict_copy = sched::calibrated_x_plus()
             && self.dflash2.as_ref().is_some_and(|d| d.short_dense_verify);
         self.copy_rows = if (request.is_fast() || nanbeige_strict_copy) && !self.prefer_workspace {
             64
@@ -6407,7 +6402,7 @@ mod npu_tests {
         assert!(calls > 0);
         e.prefill(&[3]).unwrap();
         assert_eq!(e.eng.npu_prefill_stats().unwrap().calls, calls);
-        e.release_accelerators();
+        e.release_accelerators().unwrap();
         assert!(e.eng.npu_prefill_stats().is_none());
         assert_eq!(
             e.state_id().unwrap(),
@@ -6466,12 +6461,8 @@ impl OxeEngine {
                 let caller = cfg;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
                 let elite_dspark = self.elite_dspark_target();
-                let fixed = !cfg.turbo
-                    && self.fixed_dspark_target()
-                    && !(sched::is_snapdragon() && !crate::cpu_pools::x1_elite());
-                let xplus_mini = self.fixed_dspark_target()
-                    && sched::is_snapdragon()
-                    && !crate::cpu_pools::x1_elite();
+                let fixed = !cfg.turbo && self.fixed_dspark_target() && !sched::calibrated_x_plus();
+                let xplus_mini = self.fixed_dspark_target() && sched::calibrated_x_plus();
                 if xplus_mini {
                     // Use consistent fixed-K routing (`moe_k_mid == moe_k_floor`) across solo
                     // decode, neural verify, and 32-row workspace copies so `v2_batch` width
@@ -6545,11 +6536,11 @@ impl OxeEngine {
                 //   shadow-strict) while Gap12-adaptive relaxed acceptance (`relax_delta = 0.55`,
                 //   `gap_lock = 2.5`) plus `prefer_wide` burst-31 copies (`verify_copy_relaxed`)
                 //   accelerate both neural verify and cold/warm edits beyond `:strict`.
-                // - `:turbo` uses a fixed 11-expert middle-layer budget (`moe_k_mid ==
-                //   moe_k_floor == 11`, `edge = 2/2`, `turbo_decode = true`, `pruned_copy()`)
+                // - `:turbo` uses a fixed 10-expert middle-layer budget (`moe_k_mid ==
+                //   moe_k_floor == 10`, `edge = 2/2`, `turbo_decode = true`, `pruned_copy()`)
                 //   with exact greedy argmax (`relax_delta = 0.0`) so full strict `witness_mask`
                 //   tree pruning stays active and `edit_warm` matches `edit_cold` 100% verbatim
-                //   while cutting 31.25% of middle-layer MoE traffic across neural verify and
+                //   while cutting 37.5% of middle-layer MoE traffic across neural verify and
                 //   `WorkspaceSam` burst-31 copies.
                 let mut elite_vocab_cap = None;
                 if elite_dspark && !cfg.turbo {

@@ -117,15 +117,29 @@ fn event_bytes(event: ImageEvent, edit: bool) -> Bytes {
     out.extend_from_slice(b"\n\n");
     Bytes::from(out)
 }
-fn streaming(events: Events, edit: bool, guard: Cancel, slot: Arc<OwnedSemaphorePermit>) -> Reply {
+fn streaming(
+    events: Events,
+    edit: bool,
+    guard: Cancel,
+    slot: Arc<OwnedSemaphorePermit>,
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Reply {
     const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
     let stream = futures_util::stream::unfold(
-        (events, guard, slot, false),
-        move |(mut events, guard, slot, done)| async move {
+        (events, guard, slot, stop, false),
+        move |(mut events, guard, slot, mut stop, done)| async move {
             if done {
                 return None;
             }
-            let (data, done) = match tokio::time::timeout(KEEPALIVE, events.next()).await {
+            let event = tokio::select! {
+                biased;
+                _ = stop.wait_for(|stopping| *stopping) => {
+                    guard.0.store(true, Ordering::Release);
+                    Ok(ImageEvent::Failed("stopping".into()))
+                }
+                event = tokio::time::timeout(KEEPALIVE, events.next()) => event,
+            };
+            let (data, done) = match event {
                 Ok(event) => {
                     let done = matches!(event, ImageEvent::Completed(_) | ImageEvent::Failed(_));
                     (event_bytes(event, edit), done)
@@ -134,7 +148,7 @@ fn streaming(events: Events, edit: bool, guard: Cancel, slot: Arc<OwnedSemaphore
             };
             Some((
                 Ok::<_, Infallible>(hyper::body::Frame::data(data)),
-                (events, guard, slot, done),
+                (events, guard, slot, stop, done),
             ))
         },
     );
@@ -380,7 +394,7 @@ impl Service {
             }
         });
         tokio::select! {
-        result=started=>if let Ok(events)=result{return streaming(events,edit,guard,slot)},
+        result=started=>if let Ok(events)=result{return streaming(events,edit,guard,slot,stop)},
         _=stop.changed()=>guard.0.store(true,Ordering::Release)
         }
         await_job(work, guard, &mut stop).await
@@ -429,40 +443,60 @@ pub fn serve(
                 slot: Arc::new(Semaphore::new(1)),
             });
             let mut reclaim = tokio::time::interval(std::time::Duration::from_secs(1));
+            let mut connections = tokio::task::JoinSet::new();
             loop {
                 let (stream, _) = tokio::select! {
-                accept=listener.accept()=>accept.map_err(|e|e.to_string())?,
-                _=reclaim.tick()=>{
-                    if state.cache.state() == State::Resident {
-                        let worker=state.clone();
-                        tokio::task::spawn_blocking(move || worker.reclaim_idle());
+                    biased;
+                    _ = term.recv() => break,
+                    _ = connections.join_next(), if !connections.is_empty() => continue,
+                    _ = reclaim.tick() => {
+                        if state.cache.state() == State::Resident {
+                            let worker = state.clone();
+                            tokio::task::spawn_blocking(move || worker.reclaim_idle());
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                _=term.recv()=>{
-                    state.stopping.send_replace(true);
-                    // A disconnected request still holds the slot in spawn_blocking.
-                    let _drained = state.slot.acquire().await;
-                    state.cache.pressure();
-                    return Ok(())
-                }
+                    accept = listener.accept() => accept.map_err(|e| e.to_string())?,
                 };
                 let _ = stream.set_nodelay(true);
-                let state = state.clone();
-                let mut shutdown = state.stopping.subscribe();
-                tokio::spawn(async move {
-                    let svc = hyper::service::service_fn(move |req| {
-                        let s = state.clone();
-                        async move { Ok::<_, Infallible>(s.answer(req).await) }
-                    });
-                    let builder = hyper::server::conn::http1::Builder::new();
-                    tokio::select! {
-                    _=builder.serve_connection(hyper_util::rt::TokioIo::new(stream),svc)=>{},
-                    _=shutdown.changed()=>{}
-                    }
-                });
+                connections.spawn(serve_connection(stream, state.clone()));
             }
+            drop(listener);
+            state.stopping.send_replace(true);
+            if tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while connections.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+            {
+                connections.shutdown().await;
+            }
+            // A disconnected request still holds the slot in spawn_blocking.
+            let _drained = state.slot.acquire().await;
+            state.cache.pressure();
+            Ok(())
         })
+}
+
+async fn serve_connection(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    state: Arc<Service>,
+) {
+    let mut shutdown = state.stopping.subscribe();
+    let svc = hyper::service::service_fn(move |req| {
+        let state = state.clone();
+        async move { Ok::<_, Infallible>(state.answer(req).await) }
+    });
+    let conn = hyper::server::conn::http1::Builder::new()
+        .serve_connection(hyper_util::rt::TokioIo::new(stream), svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = &mut conn => {}
+        _ = async { let _ = shutdown.wait_for(|stopping| *stopping).await; } => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
 }
 
 async fn await_job(
@@ -502,38 +536,62 @@ mod tests {
     use super::*;
 
     #[cfg(debug_assertions)]
+    fn test_service() -> Arc<Service> {
+        Arc::new(Service {
+            decisions: Default::default(),
+            loopback: true,
+            stopping: tokio::sync::watch::channel(false).0,
+            access: Access {
+                port: 8080,
+                extra_hosts: vec![],
+                keys: vec![],
+            },
+            models: vec![("art:turbo".into(), "turbo")],
+            manifest: Manifest::Test,
+            cache: LazyCompanionPool::new(std::time::Duration::from_secs(5)),
+            slot: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn shutdown_drains_active_http_upload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+
+        let state = test_service();
+        let (mut client, io) = tokio::io::duplex(8192);
+        let server = tokio::spawn(serve_connection(io, state.clone()));
+        client.write_all(
+            b"POST /v1/images/generations HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{",
+        ).await.unwrap();
+        timeout(Duration::from_secs(2), async {
+            while state.slot.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        state.stopping.send_replace(true);
+
+        let mut reply = String::new();
+        timeout(Duration::from_secs(2), client.read_to_string(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.starts_with("HTTP/1.1 503"), "{reply}");
+        assert!(reply.contains("stopping"), "{reply}");
+        server.await.unwrap();
+    }
+
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn progressive_http() {
         use base64::{engine::general_purpose::STANDARD, Engine};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for edit in [false, true] {
-            let state = Arc::new(Service {
-                decisions: Default::default(),
-                loopback: true,
-                stopping: tokio::sync::watch::channel(false).0,
-                access: Access {
-                    port: 8080,
-                    extra_hosts: vec![],
-                    keys: vec![],
-                },
-                models: vec![("art:turbo".into(), "turbo")],
-                manifest: Manifest::Test,
-                cache: LazyCompanionPool::new(std::time::Duration::from_secs(5)),
-                slot: Arc::new(Semaphore::new(1)),
-            });
             let (mut client, io) = tokio::io::duplex(8192);
-            let server = tokio::spawn(async move {
-                hyper::server::conn::http1::Builder::new()
-                    .serve_connection(
-                        hyper_util::rt::TokioIo::new(io),
-                        hyper::service::service_fn(move |req| {
-                            let s = state.clone();
-                            async move { Ok::<_, Infallible>(s.answer(req).await) }
-                        }),
-                    )
-                    .await
-                    .unwrap()
-            });
+            let server = tokio::spawn(serve_connection(io, test_service()));
             let mut body = json!({"model":"art:turbo","size":"256x256","steps":3,"prompt":"trees","stream":true});
             let (path, prefix) = if edit {
                 let png = |mask: bool| {
@@ -691,11 +749,28 @@ mod tests {
         assert_eq!(slot.available_permits(), 1);
     }
 
+    #[tokio::test]
+    async fn shutdown_sends_terminal_image_event() {
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
+        let (_send, rx) = events();
+        let (signal, stop) = tokio::sync::watch::channel(false);
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut body = streaming(rx, false, Cancel(flag.clone()), Arc::new(slot), stop).into_body();
+        signal.send_replace(true);
+        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(frame.starts_with(b"event: error"));
+        assert!(std::str::from_utf8(&frame).unwrap().contains("stopping"));
+        assert!(flag.load(Ordering::Acquire));
+        assert!(body.frame().await.is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn silent_stream_keeps_alive_until_completion() {
         let slot = Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap();
         let (send, rx) = events();
-        let mut body = streaming(rx, false, Cancel(Arc::default()), Arc::new(slot)).into_body();
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let mut body =
+            streaming(rx, false, Cancel(Arc::default()), Arc::new(slot), stop).into_body();
         let start = tokio::time::Instant::now();
         for seconds in [15, 30] {
             let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
@@ -716,7 +791,8 @@ mod tests {
         let cancel = Arc::new(AtomicBool::new(false));
         let guard = Cancel(cancel.clone());
         let (send, rx) = events();
-        let mut body = streaming(rx, false, guard, permit).into_body();
+        let (_stop, stop) = tokio::sync::watch::channel(false);
+        let mut body = streaming(rx, false, guard, permit, stop).into_body();
         let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(frame, ": keepalive\n\n");
         let work = tokio::task::spawn_blocking(move || {
