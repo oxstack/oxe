@@ -97,6 +97,8 @@ OXE_FUNC_END(\name)
     five 18,20,4,16
 .endm
 
+.set oryon_no_strm,0
+
 .macro asymmetric name,bits,fixed=0
 start \name,\fixed
 .if \bits == 5
@@ -138,7 +140,9 @@ start \name,\fixed
     add x6,x5,#4
     add x7,x6,#32
 .if \fixed
+.if !oryon_no_strm
     prfm pldl1strm,[x2,#2304]
+.endif
     .if block13
     mov v0.16b,v13.16b
     .else
@@ -185,15 +189,15 @@ start \name,\fixed
     stripe5 128
     stripe5 192
 .else
-.if rows == 0
+.if rows == 0 && !oryon_no_strm
     prfm pldl1strm,[x8,#1152]
 .endif
-.if \fixed
+.if \fixed && !oryon_no_strm
     prfm pldl1strm,[x8,#2304]
 .endif
     stripe 0
     stripe 64
-.if \fixed
+.if \fixed && !oryon_no_strm
     prfm pldl1strm,[x8,#2432]
 .endif
     stripe 128
@@ -395,7 +399,7 @@ start \name,\fixed
 .set block13,0
 .rept (1+\fixed)
 2:
-.if \fixed
+.if \fixed && !oryon_no_strm
     prfm pldl1strm,[x2,#3360]
     prfm pldl1strm,[x2,#3488]
 .endif
@@ -497,6 +501,14 @@ finish13 \name,\fixed
     asymmetric oxe_w13_q5_\width,5
     six oxe_w13_q6_\width
 .endr
+#ifdef __linux__
+.set rows,0
+.set oryon_no_strm,1
+    asymmetric oxe_w13_q4_oryon,4
+    asymmetric oxe_w13_q5_oryon,5
+    six oxe_w13_q6_oryon
+.set oryon_no_strm,0
+#endif
 
 OXE_STACK_NOTE
 #endif

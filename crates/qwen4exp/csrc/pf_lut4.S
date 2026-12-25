@@ -43,16 +43,12 @@
             mla v\b\().4s, v27.4s, v25.4s
         .endif
         .ifc \op,fold
-            ldp x19, x20, [x2, #(16 * \p)]
             .if \p >= (8 - np)
                 ldp q26, q27, [sp, #(32 * (\p - (8 - np)))]
             .endif
-            ldr s18, [x19, x16]
-            ldr s19, [x20, x16]
+            ld1r {v18.2d}, [x16], #8
             scvtf v\a\().4s, v\a\().4s
             scvtf v\b\().4s, v\b\().4s
-            zip1 v18.4s, v18.4s, v19.4s
-            dup v18.2d, v18.d[0]
             fmul v20.4s, v16.4s, v18.4s
             fmul v21.4s, v17.4s, v18.4s
             .if \p < (8 - np)
@@ -136,15 +132,15 @@ OXE_SYM(pf_lut4_\n):
     .endif
     mov v31.16b, v0.16b
     mov x7, #0
-    mov x17, #292             // sizeof(block_q8_K)
-    mul x21, x4, x17
+    mov x17, #(8 * np)
+    madd x21, x4, x17, x2
 1:  // Row group
     .if np > 4
         movi v30.4s, #0
     .endif
     pairs init
     movi v30.16b, #15
-    mov x16, #0
+    mov x16, x2
 2:  // One K block. Stop prefetching at the end of the last group.
     sub x22, x22, #1
     cmp x22, #2
@@ -184,7 +180,6 @@ OXE_SYM(pf_lut4_\n):
     zip2 v17.4s, v16.4s, v16.4s
     zip1 v16.4s, v16.4s, v16.4s
     pairs fold
-    add x16, x16, #292
     cmp x16, x21
     b.lo 2b
     pairs store
@@ -298,9 +293,9 @@ OXE_SYM(pf_lut4_decode):
     ret
     .cfi_endproc
 OXE_FUNC_END(pf_lut4_decode)
-// Pack one 512-byte SMMLA block per Q8_K pair. Read each input pointer
-// once per pair. ST2 interleaves [a0,a1] and [b0,b1] as [a0,b0,a1,b1].
-// x0 scratch, x1 input pointers, x2 blocks, w3 pairs.
+// Pack one 512-byte SMMLA block per Q8_K pair plus contiguous [d_a, d_b]
+// float pairs in xd[block][pair]. ST2 interleaves [a0,a1] and [b0,b1].
+// x0 xp scratch, x1 xd scratch, x2 input pointers, x3 blocks, w4 pairs.
 .p2align 4
 #ifndef __APPLE__
 .hidden pf_lut4_pack
@@ -309,27 +304,33 @@ OXE_FUNC_BEGIN(pf_lut4_pack)
 OXE_SYM(pf_lut4_pack):
     .cfi_startproc
     bti c
+    mov w7, w4
+    lsl x7, x7, #3
 1:
-    ldp x4, x5, [x1], #16
-    mov x6, x2
-    add x4, x4, #4
-    add x5, x5, #4
+    ldp x5, x6, [x2], #16
+    mov x9, x1
+    add x1, x1, #8
+    mov x8, x3
 2:
+    ldr s0, [x5], #4
+    ldr s1, [x6], #4
+    stp s0, s1, [x9]
+    add x9, x9, x7
     .rept 4
-        ldp q0, q2, [x4], #32
-        ldp q1, q3, [x5], #32
-        ldp q4, q6, [x4], #32
-        ldp q5, q7, [x5], #32
+        ldp q0, q2, [x5], #32
+        ldp q1, q3, [x6], #32
+        ldp q4, q6, [x5], #32
+        ldp q5, q7, [x6], #32
         st2 {v0.2d, v1.2d}, [x0], #32
         st2 {v2.2d, v3.2d}, [x0], #32
         st2 {v4.2d, v5.2d}, [x0], #32
         st2 {v6.2d, v7.2d}, [x0], #32
     .endr
-    add x4, x4, #36
-    add x5, x5, #36
-    subs x6, x6, #1
+    add x5, x5, #32
+    add x6, x6, #32
+    subs x8, x8, #1
     b.ne 2b
-    subs w3, w3, #1
+    subs w4, w4, #1
     b.ne 1b
     ret
     .cfi_endproc

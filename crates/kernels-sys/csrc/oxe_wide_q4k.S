@@ -19,18 +19,40 @@
 .endif
 .endm
 
-.macro narrow_fold p,a,b,acc,scale
+.macro narrow_fold p,a,b,acc,scale,save=0
 .if \p < pairs
 .if \scale == 12
     ldr q12,[x12,#(16*\p)]
-    fmul v12.4s,v12.4s,v10.4s
+    fmul v14.4s,v12.4s,v10.4s
+    mul v\a\().4s,v\a\().4s,v8.4s
+    mul v\b\().4s,v\b\().4s,v9.4s
+    scvtf v\a\().4s,v\a\().4s
+    scvtf v\b\().4s,v\b\().4s
+    fmla v\acc\().4s,v14.4s,v\a\().4s
+    fmla v\acc\().4s,v14.4s,v\b\().4s
+.if \save
+    mov v\a\().16b,v12.16b
 .endif
+.else
     mul v\a\().4s,v\a\().4s,v8.4s
     mul v\b\().4s,v\b\().4s,v9.4s
     scvtf v\a\().4s,v\a\().4s
     scvtf v\b\().4s,v\b\().4s
     fmla v\acc\().4s,v\scale\().4s,v\a\().4s
     fmla v\acc\().4s,v\scale\().4s,v\b\().4s
+.endif
+.endif
+.endm
+
+.macro narrow_fold_saved p,a,b,acc,dxreg
+.if \p < pairs
+    fmul v12.4s,v\dxreg\().4s,v10.4s
+    mul v\a\().4s,v\a\().4s,v8.4s
+    mul v\b\().4s,v\b\().4s,v9.4s
+    scvtf v\a\().4s,v\a\().4s
+    scvtf v\b\().4s,v\b\().4s
+    fmla v\acc\().4s,v12.4s,v\a\().4s
+    fmla v\acc\().4s,v12.4s,v\b\().4s
 .endif
 .endm
 
@@ -191,12 +213,13 @@
 .if pairs <= 3
     narrow_fold 0,16,17,0,28
     narrow_fold 1,20,21,2,30
+    narrow_fold 2,24,25,4,12,1
 .else
-    narrow_fold 0,16,17,0,12
-    narrow_fold 1,20,21,2,12
+    narrow_fold 0,16,17,0,12,1
+    narrow_fold 1,20,21,2,12,1
+    narrow_fold 2,24,25,4,12,1
+    narrow_fold 3,28,29,6,12,1
 .endif
-    narrow_fold 2,24,25,4,12
-    narrow_fold 3,28,29,6,12
 
 .if pairs >= 3
     ldr d10,[x16]
@@ -210,12 +233,13 @@
 .if pairs <= 3
     narrow_fold 0,18,19,1,29
     narrow_fold 1,22,23,3,31
+    narrow_fold_saved 2,26,27,5,24
 .else
-    narrow_fold 0,18,19,1,12
-    narrow_fold 1,22,23,3,12
+    narrow_fold_saved 0,18,19,1,16
+    narrow_fold_saved 1,22,23,3,20
+    narrow_fold_saved 2,26,27,5,24
+    narrow_fold_saved 3,30,31,7,28
 .endif
-    narrow_fold 2,26,27,5,12
-    narrow_fold 3,30,31,7,12
 
     subs w7,w7,#1
     b.ne 4b

@@ -166,12 +166,25 @@ extern "C" {
 using NarrowDot = void(const uint8_t *, const void *, const void *, void *,
                        const float32x4_t *, const float32x4_t *);
 NarrowDot oxe_q4k_narrow1, oxe_q4k_narrow2, oxe_q4k_narrow3, oxe_q4k_narrow4;
+#ifdef __linux__
+NarrowDot oxe_q4k_narrow1_oryon, oxe_q4k_narrow2_oryon, oxe_q4k_narrow3_oryon, oxe_q4k_narrow4_oryon;
+#endif
 }
 template <int NP>
 OXE_VL_INLINE void oxe_q4k_dot_narrow(const uint8_t *w, const int8_t (*x)[NP*8][16],
         const int16_t (*sc)[8][4], float (&acc)[NP][4][4],
         const float32x4_t *wd, const float32x4_t *xd) {
     static_assert(NP >= 1 && NP <= 4);
+#ifdef __linux__
+    if (oxe_snapdragon()) {
+        constexpr NarrowDot *oryon[] = {
+            oxe_q4k_narrow1_oryon, oxe_q4k_narrow2_oryon,
+            oxe_q4k_narrow3_oryon, oxe_q4k_narrow4_oryon
+        };
+        oryon[NP-1](w, x, sc, acc, wd, xd);
+        return;
+    }
+#endif
     constexpr NarrowDot *leaves[] = {oxe_q4k_narrow1, oxe_q4k_narrow2, oxe_q4k_narrow3, oxe_q4k_narrow4};
     leaves[NP-1](w, x, sc, acc, wd, xd);
 }

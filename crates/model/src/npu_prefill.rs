@@ -1385,14 +1385,15 @@ fn allocate_hot_pool<B>(
     // target within the remaining slot table. Allow one partial expert
     // per slab. A failed mapping costs neither slots nor budget.
     let target = need.min(budget);
-    let cap = if sessions >= 4 || compact {
+    let cap = if compact {
         target
             .div_ceil(slots.max(1))
             .saturating_add(largest)
             .max(MAX_HOT_SLAB_BYTES)
             .max(min)
     } else if sessions > 1 {
-        // Preserve the measured native three-session schedule and its fallbacks.
+        // Use full contiguous 512 MiB slabs across multi-PD (3-PD and 4-PD) to avoid
+        // fragmenting W4A8 layers across 54 small slabs; automatically steps down on failure.
         oxn::MAX_SLOT_BYTES
     } else {
         MAX_HOT_SLAB_BYTES.max(min)
@@ -4847,8 +4848,14 @@ impl Prefill {
                 bytes.min(3 * HOT_TIER_PD_CAP)
             }
         });
-        multipd::prepare(
+        let pd_cap = if w4a8 && full_hot {
+            multipd::W4A8_PD_CAP
+        } else {
+            HOT_TIER_PD_CAP
+        };
+        multipd::prepare_with_cap(
             budget,
+            pd_cap,
             backend,
             |backend| backend.sessions(),
             |sessions| {
@@ -5175,9 +5182,20 @@ impl Prefill {
         let calibrated = mini_three
             && std::fs::read("/proc/device-tree/compatible")
                 .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1p42100"));
+        let elite_w4a8_ycol = ns >= 3
+            && n_phys_blocks == 28
+            && native_multi_pd_eligible(&plan.desc)
+            && moe_slab_supported
+            && moe_layers.len() == 28
+            && moe_layers[0].is_none()
+            && moe_layers[1..]
+                .iter()
+                .all(|m| m.is_some_and(|m| m.gate_kind == oxn::MOE_KIND_W4A8))
+            && std::fs::read("/proc/device-tree/compatible")
+                .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100"));
         let ycol = multipd::use_ycol(
             std::env::var("OXE_NPU_MOE_YCOL").ok().as_deref(),
-            calibrated && moe_ycol_cap,
+            (calibrated || elite_w4a8_ycol) && moe_ycol_cap,
             &moe_layers,
         );
         for meta in moe_layers.iter_mut().flatten() {
@@ -6710,15 +6728,25 @@ impl Prefill {
             .min()
             .unwrap_or(0);
 
-        let resident_moe = std::env::var("OXE_NPU_RESIDENT_MOE").as_deref() == Ok("1");
+        let resident_moe_env = std::env::var("OXE_NPU_RESIDENT_MOE").ok();
+        let resident_moe = resident_moe_env.as_deref() == Some("1");
+        let resident_banks = resident_moe_env.as_deref() != Some("0");
         // Fully resident experts need no weight copies. Put the gathered
         // inputs in the old W mapping and give both output banks the entire
-        // former X+Y region. Keep the descriptor tail and slot budget intact.
-        if mini_three
-            && moe_w4a8_layers == 27
+        // former X+Y region (`y_half = 32 MiB - 32 KiB = 255` R-tiles/wave,
+        // halving wave count from 10 to 5 on 2048-token microbatches).
+        // Keep the descriptor tail and slot budget intact.
+        let mini_multi_resident = ns >= 3
+            && n_phys_blocks == 28
+            && native_multi_pd_eligible(&plan.desc)
+            && moe_slab_supported
+            && moe_layers.len() == 28
+            && moe_layers[0].is_none()
+            && moe_layers[1..].iter().all(Option::is_some);
+        if mini_multi_resident
             && moe_hot_slots_per_layer > plan.desc.n_expert
             && moe_gather_rows_supported
-            && resident_moe
+            && resident_banks
         {
             for staging in moe.iter_mut().flatten() {
                 staging.use_resident_banks();

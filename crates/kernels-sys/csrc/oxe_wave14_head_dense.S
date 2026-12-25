@@ -53,10 +53,17 @@ OXE_FUNC_END(\name)
     sdot v\a\().4s,v23.16b,v21.16b
     sdot v\b\().4s,v\r\().16b,v22.16b
 .endm
+.set temporal_w14,0
 .macro stripe off
+.if temporal_w14
+    ldp q17,q18,[x8,#\off]
+    ld1r {v21.2d},[x6],#8
+    ldp q19,q20,[x8,#(\off+32)]
+.else
     ldnp q17,q18,[x8,#\off]
     ld1r {v21.2d},[x6],#8
     ldnp q19,q20,[x8,#(\off+32)]
+.endif
     ld1r {v22.2d},[x7],#8
     nibble 17,1,5
     nibble 18,2,6
@@ -87,17 +94,26 @@ OXE_FUNC_END(\name)
 .macro stripe5 off
     ld1r {v21.2d},[x6],#8
     ld1r {v22.2d},[x7],#8
+.if temporal_w14
+    ldp q17,q18,[x8,#\off]
+.else
     ldnp q17,q18,[x8,#\off]
+.endif
     ldp q19,q20,[x13,#\off]
     five 17,19,1,5
     five 18,20,2,6
+.if temporal_w14
+    ldp q17,q18,[x8,#(\off+32)]
+.else
     ldnp q17,q18,[x8,#(\off+32)]
+.endif
     ldp q19,q20,[x13,#(\off+32)]
     five 17,19,3,7
     five 18,20,4,16
 .endm
 
-.macro asymmetric name,bits,stream=1,fused_min=0
+.macro asymmetric name,bits,stream=1,fused_min=0,temporal=0
+.set temporal_w14,\temporal
 start \name,8,3
 .if \bits == 5
     movi v30.16b,#1
@@ -268,7 +284,7 @@ asymmetric oxe_w14_q5,5
 // 256 * 128 * 128 * 128 = 2^29 bounds the scaled int32 sum.
 // SCVTF #2 cancels the exact factor before the original FP fold.
 .macro sixpair off,shift,a,b,c,d,lo,hi
-    .if apple_q6
+    .if apple_q6 || temporal_w14
     ldp q16,q17,[x6,#(\lo+\off)]
     .else
     ldnp q16,q17,[x6,#(\lo+\off)]
@@ -328,8 +344,9 @@ asymmetric oxe_w14_q5,5
     mla v25.4s,v6.4s,v7.4s
 
 .endm
-.macro sixkernel name,apple,stream=1
+.macro sixkernel name,apple,stream=1,temporal=0
 .set apple_q6,\apple
+.set temporal_w14,\temporal
 start \name,8,3
     movi v31.16b,#170
     movi v30.16b,#252
@@ -708,7 +725,7 @@ q80_wide oxe_w14_q80_eight,4
     fmla v\b\().4s,v8.4s,v18.4s
 .endm
 
-.macro stream_q80 name,lanes
+.macro stream_q80 name,lanes,temporal=0
 OXE_FUNC_BEGIN(\name)
 OXE_SYM(\name):
     fmov x17,d8
@@ -739,7 +756,11 @@ OXE_SYM(\name):
     ldp q2,q3,[x2,#32]
     ldp q4,q5,[x2,#64]
     ldp q6,q7,[x2,#96]
+.if \temporal
+    prfm pldl1keep,[x2,#544]
+.else
     prfm pldl1strm,[x2,#544]
+.endif
     add x2,x2,#128
     zip1 v16.8h,v16.8h,v16.8h
     fcvtl2 v17.4s,v16.8h
@@ -820,6 +841,32 @@ OXE_FUNC_END(oxe_k4_v6)
 
 #ifdef __linux__
 asymmetric oxe_w14_q5_fused,5,1,1
+// Oryon temporal (ldp, zero pldl1strm) variants; preserves existing entry offsets.
+asymmetric oxe_w14_q4_oryon,4,0,0,1
+sixkernel oxe_w14_q6_oryon,0,0,1
+.text
+.p2align 4
+OXE_FUNC_BEGIN(oxe_k4_v6_oryon)
+OXE_SYM(oxe_k4_v6_oryon):
+    stp x29,x30,[sp,#-48]!
+    mov x29,sp
+    stp x1,x2,[sp,#16]
+    stp x4,x5,[sp,#32]
+    mov x1,x3
+    mov x3,x2
+    mov x2,x0
+    mov w0,#2048
+    mov w4,w5
+    bl OXE_SYM(oxe_w14_q4_oryon)
+    ldp x2,x3,[sp,#16]
+    ldp x1,x4,[sp,#32]
+    mov w0,#2048
+    ldp x29,x30,[sp],#48
+    b OXE_SYM(oxe_w14_q6_oryon)
+OXE_FUNC_END(oxe_k4_v6_oryon)
+.irp n,1,2,3,4,5,6,7,8
+stream_q80 oxe_w14_q80_\n\()lane_oryon,\n,1
+.endr
 #endif
 
 #ifdef __APPLE__

@@ -669,9 +669,9 @@ _Static_assert(sizeof(block_q8_K) == 292 && offsetof(block_q8_K, d) == 0 &&
 _Static_assert(offsetof(block_lut4_r4, sc) == 16 && offsetof(block_lut4_r4, qs) == 48,
                "pf_lut4.S weight layout");
 
-typedef void lut4_kernel(const block_lut4_r4 *, const void *, const block_q8_K * const *,
+typedef void lut4_kernel(const block_lut4_r4 *, const void *, const float *,
                          float * const *, int64_t, int64_t, int, int8x16_t);
-extern void pf_lut4_pack(void *, const block_q8_K * const *, int64_t, int);
+extern void pf_lut4_pack(void *, float *, const block_q8_K * const *, int64_t, int);
 extern void pf_lut4_decode(const block_lut4_r4 *, const block_q8_K *, float *, int64_t, int64_t, int8x16_t);
 extern lut4_kernel pf_lut4_1, pf_lut4_2, pf_lut4_3, pf_lut4_4, pf_lut4_5, pf_lut4_6, pf_lut4_7, pf_lut4_8;
 
@@ -686,12 +686,13 @@ static __attribute__((noinline)) void lut4_asm_run(int8x16_t lut, int64_t nb, in
     const int pairs = (nl + 1) / 2;
     lut4_kernel * kernel = kernels[pairs - 1];
     if (nl & 1) y[nl] = y[nl - 1];
-    // Bounded by the dispatch guard (8 pairs x 16 blocks x 512 B).
+    // Bounded by the dispatch guard (8 pairs x 16 blocks x 512 B + 1 KiB xd).
     // Pack only the active blocks so short K does not stride by 8 KiB.
     _Alignas(64) int8_t xp[pairs][nb][512];
-    pf_lut4_pack(xp, y, nb, pairs);
-    kernel(bx, xp, y, s, nb, ng, nl, lut);
-    if (up) kernel(up, xp, y, s_up, nb, ng, nl, lut);
+    _Alignas(64) float xd[nb][pairs][2];
+    pf_lut4_pack(xp, &xd[0][0][0], y, nb, pairs);
+    kernel(bx, xp, &xd[0][0][0], s, nb, ng, nl, lut);
+    if (up) kernel(up, xp, &xd[0][0][0], s_up, nb, ng, nl, lut);
 }
 #endif
 #endif

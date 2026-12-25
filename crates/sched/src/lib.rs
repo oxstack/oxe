@@ -1331,11 +1331,12 @@ pub fn is_snapdragon() -> bool {
     })
 }
 
-/// Prefer an allowed CPU outside the actual executor reservation for FastRPC.
+/// Prefer a quiet non-IRQ allowed CPU outside the actual executor reservation for FastRPC.
 pub fn rpc_cpu(allowed: &[usize], compute: &[usize]) -> Option<usize> {
     allowed
         .iter()
-        .find(|cpu| !compute.contains(cpu))
+        .find(|&&cpu| cpu != 0 && !compute.contains(&cpu))
+        .or_else(|| allowed.iter().find(|cpu| !compute.contains(cpu)))
         .or_else(|| allowed.first())
         .copied()
 }

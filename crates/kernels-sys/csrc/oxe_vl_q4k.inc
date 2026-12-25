@@ -112,7 +112,7 @@ OXE_VL_INLINE void oxe_vl_q4k_1lane_impl(int n, float * s, const void * w, const
     if ((oxe_w14_dense(n, nc) && !(n == 4096 && nc == 2048)) ||
         (n == 2048 && nc == 151936))
 #ifdef __linux__
-        return oxe_w14_q4_base(n, s, w, x, nc);
+        return oxe_snapdragon() ? oxe_w14_q4_oryon(n, s, w, x, nc) : oxe_w14_q4_base(n, s, w, x, nc);
 #else
         return oxe_w14_q4(n, s, w, x, nc);
 #endif

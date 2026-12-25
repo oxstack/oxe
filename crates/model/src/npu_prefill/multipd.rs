@@ -217,14 +217,27 @@ pub(super) fn live_dma_budget() -> Option<usize> {
     )
 }
 
-// Budget the full per-PD tier, including staging, dense weights and slab rounding.
+// W4A8 MoE experts are ~1.52 MiB each (~6.47 GiB across 27 MiniCPM5 layers + ~2.0 GiB dense
+// and staging across 4 PDs = ~8.5 GiB total, ~2.12 GiB/PD). Budgeting 2.5 GiB per PD unlocks
+// safe 4-PD W4A8 inside 26 GiB MemoryMax/MemorySwapMax=0 scopes while keeping >= 1.5 GiB DMA
+// margin plus the 3 GiB surplus reserve intact and falling back 4->3->2->1 on any shortage.
 #[cfg(any(feature = "npu-device", test))]
+pub(super) const W4A8_PD_CAP: usize = 2560 << 20;
+
+// Budget the full per-PD tier, including staging, dense weights and slab rounding.
+#[cfg(test)]
 fn session_attempts(budget: Option<usize>) -> impl Iterator<Item = usize> {
-    let sessions = (budget.unwrap_or_default() / HOT_TIER_PD_CAP).clamp(1, 4);
+    session_attempts_with_cap(budget, HOT_TIER_PD_CAP)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+fn session_attempts_with_cap(budget: Option<usize>, pd_cap: usize) -> impl Iterator<Item = usize> {
+    let sessions = (budget.unwrap_or_default() / pd_cap.max(1)).clamp(1, 4);
     (1..=sessions).rev()
 }
 
 #[cfg(any(feature = "npu-device", test))]
+#[allow(dead_code)]
 pub(super) fn prepare<T, R>(
     budget: Option<usize>,
     initial: T,
@@ -232,8 +245,20 @@ pub(super) fn prepare<T, R>(
     open: impl Fn(usize) -> Result<T, String>,
     build: impl Fn(T) -> Result<R, String>,
 ) -> Result<R, String> {
+    prepare_with_cap(budget, HOT_TIER_PD_CAP, initial, session_count, open, build)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn prepare_with_cap<T, R>(
+    budget: Option<usize>,
+    pd_cap: usize,
+    initial: T,
+    session_count: impl Fn(&T) -> usize,
+    open: impl Fn(usize) -> Result<T, String>,
+    build: impl Fn(T) -> Result<R, String>,
+) -> Result<R, String> {
     let mut initial = Some(initial);
-    for sessions in session_attempts(budget) {
+    for sessions in session_attempts_with_cap(budget, pd_cap) {
         let backend = match initial.take() {
             Some(backend) if session_count(&backend) == sessions => Ok(backend),
             previous => {
@@ -447,6 +472,14 @@ mod tests {
             Some(3)
         );
         assert_eq!(session_attempts(Some(4 * HOT_TIER_PD_CAP)).next(), Some(4));
+        assert_eq!(
+            session_attempts_with_cap(Some(4 * W4A8_PD_CAP - 1), W4A8_PD_CAP).next(),
+            Some(3)
+        );
+        assert_eq!(
+            session_attempts_with_cap(Some(12999 << 20), W4A8_PD_CAP).collect::<Vec<_>>(),
+            [4, 3, 2, 1]
+        );
         let mut layers = [0; 4];
         for layer in 1..28 {
             layers[contiguous_session_for_block(layer, 28, 4)] += 1;
@@ -465,15 +498,31 @@ mod tests {
                 Ok,
             );
             assert!(pool.len() <= slots);
-            assert_eq!(pool[0], 128 << 20);
+            assert_eq!(pool[0], oxn::MAX_SLOT_BYTES);
             assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
+            // Compact mode retains 128 MiB cap for fragmented/constrained PDs.
+            let compact_pool = allocate_hot_pool(
+                4,
+                true,
+                &sizes,
+                161,
+                slots,
+                HOT_TIER_PD_CAP - (512 << 20),
+                Ok,
+            );
+            assert!(compact_pool.len() <= slots);
+            assert_eq!(compact_pool[0], 128 << 20);
+            assert_eq!(
+                pack_hot_slabs_multi_slice(&sizes, 161, &compact_pool).0,
+                161
+            );
         }
     }
 
     #[test]
     fn failed_mapping_preserves_previous_slabs_and_retries_smaller() {
         let mut attempts = Vec::new();
-        let pool = allocate_hot_pool(4, false, &[2 << 20], 161, 5, 384 << 20, |bytes| {
+        let pool = allocate_hot_pool(4, true, &[2 << 20], 161, 5, 384 << 20, |bytes| {
             attempts.push(bytes >> 20);
             if attempts.len() == 2 {
                 Err("fragmented".to_string())

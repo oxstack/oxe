@@ -36,6 +36,56 @@ unsafe extern "C" {
         a: *const *const u8,
         y: *const *mut f32,
     );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q4k_k512_1_oryon(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q6k_k512_1_oryon(w: *const u8, a: *const u8, y: *mut f32, groups: u32);
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q4k_k512_np_oryon(
+        w: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+        m: usize,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q6k_k512_np_oryon(
+        w: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+        m: usize,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q444_1_oryon(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q446_1_oryon(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q444_2_oryon(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q446_2_oryon(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
     fn oxe_cpm5_res_rms_q8k_1(
         x: *const f32,
         r: *const f32,
@@ -105,7 +155,10 @@ pub(crate) unsafe fn down_1lane_slice(
     y: *mut f32,
     rows: usize,
 ) -> bool {
+    let oryon = sched::is_snapdragon();
     let leaf = match ty {
+        QType::Q4K if oryon => oxe_cpm5_down_q4k_k512_1_oryon,
+        QType::Q6K if oryon => oxe_cpm5_down_q6k_k512_1_oryon,
         QType::Q4K => oxe_cpm5_down_q4k_k512_1,
         QType::Q6K => oxe_cpm5_down_q6k_k512_1,
         _ => return false,
@@ -127,9 +180,25 @@ pub(crate) unsafe fn down_1lane_slice(
 pub unsafe fn down(ty: QType, w: *const u8, a: &[*const u8], y: &[*mut f32]) -> bool {
     #[cfg(draft_asm)]
     if expert_supported() && a.len() == y.len() && (1..=16).contains(&a.len()) {
+        #[cfg(target_os = "linux")]
+        let oryon = sched::is_snapdragon();
+        #[cfg(not(target_os = "linux"))]
+        let oryon = false;
         // SAFETY: validated pointer counts and caller-provided complete rows.
         unsafe {
             match (ty, a.len()) {
+                #[cfg(target_os = "linux")]
+                (QType::Q4K, 1) if oryon => oxe_cpm5_down_q4k_k512_1_oryon(w, a[0], y[0], 256),
+                #[cfg(target_os = "linux")]
+                (QType::Q6K, 1) if oryon => oxe_cpm5_down_q6k_k512_1_oryon(w, a[0], y[0], 256),
+                #[cfg(target_os = "linux")]
+                (QType::Q4K, m) if oryon => {
+                    oxe_cpm5_down_q4k_k512_np_oryon(w, a.as_ptr(), y.as_ptr(), m)
+                }
+                #[cfg(target_os = "linux")]
+                (QType::Q6K, m) if oryon => {
+                    oxe_cpm5_down_q6k_k512_np_oryon(w, a.as_ptr(), y.as_ptr(), m)
+                }
                 (QType::Q4K, 1) => oxe_cpm5_down_q4k_k512_1(w, a[0], y[0], 256),
                 (QType::Q6K, 1) => oxe_cpm5_down_q6k_k512_1(w, a[0], y[0], 256),
                 (QType::Q4K, m) => oxe_cpm5_down_q4k_k512_np(w, a.as_ptr(), y.as_ptr(), m),
@@ -155,7 +224,19 @@ pub unsafe fn expert(
 ) -> bool {
     #[cfg(draft_asm)]
     if expert_supported() && a.len() == y.len() {
+        #[cfg(target_os = "linux")]
+        let oryon = sched::is_snapdragon();
+        #[cfg(not(target_os = "linux"))]
+        let oryon = false;
         let leaf = match (ty, a.len()) {
+            #[cfg(target_os = "linux")]
+            (QType::Q4K, 1) if oryon => oxe_cpm5_exp_q444_1_oryon,
+            #[cfg(target_os = "linux")]
+            (QType::Q6K, 1) if oryon => oxe_cpm5_exp_q446_1_oryon,
+            #[cfg(target_os = "linux")]
+            (QType::Q4K, 2) if oryon => oxe_cpm5_exp_q444_2_oryon,
+            #[cfg(target_os = "linux")]
+            (QType::Q6K, 2) if oryon => oxe_cpm5_exp_q446_2_oryon,
             (QType::Q4K, 1) => oxe_cpm5_exp_q444_1,
             (QType::Q6K, 1) => oxe_cpm5_exp_q446_1,
             (QType::Q4K, 2) => oxe_cpm5_exp_q444_2,

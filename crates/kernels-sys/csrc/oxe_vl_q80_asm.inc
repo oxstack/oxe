@@ -106,6 +106,11 @@ extern "C" void oxe_w14_q80_eight(int, float *const *, const void *, const void 
 using Q80Stream = void(int, float *const *, const void *, const void *const *, int);
 extern "C" Q80Stream oxe_w14_q80_1lane, oxe_w14_q80_2lane, oxe_w14_q80_3lane, oxe_w14_q80_4lane,
                      oxe_w14_q80_5lane, oxe_w14_q80_6lane, oxe_w14_q80_7lane, oxe_w14_q80_8lane;
+#ifdef __linux__
+extern "C" Q80Stream oxe_w14_q80_1lane_oryon, oxe_w14_q80_2lane_oryon, oxe_w14_q80_3lane_oryon,
+                     oxe_w14_q80_4lane_oryon, oxe_w14_q80_5lane_oryon, oxe_w14_q80_6lane_oryon,
+                     oxe_w14_q80_7lane_oryon, oxe_w14_q80_8lane_oryon;
+#endif
 #endif
 
 // Full packs 128 blocks for two or four pairs (20 or 40 KiB). Keeping
@@ -341,10 +346,20 @@ static void oxe_vl_gemv_q8_0(int n, float * const * s, const void * vx, const vo
             oxe_w14_q80_1lane, oxe_w14_q80_2lane, oxe_w14_q80_3lane, oxe_w14_q80_4lane,
             oxe_w14_q80_5lane, oxe_w14_q80_6lane, oxe_w14_q80_7lane, oxe_w14_q80_8lane
         };
+#ifdef __linux__
+        static constexpr Q80Stream *stream_oryon[] = {
+            oxe_w14_q80_1lane_oryon, oxe_w14_q80_2lane_oryon, oxe_w14_q80_3lane_oryon,
+            oxe_w14_q80_4lane_oryon, oxe_w14_q80_5lane_oryon, oxe_w14_q80_6lane_oryon,
+            oxe_w14_q80_7lane_oryon, oxe_w14_q80_8lane_oryon
+        };
+        const auto *tbl = oxe_snapdragon() ? stream_oryon : stream;
+#else
+        const auto *tbl = stream;
+#endif
         const void *lanes[8];
         for (int i = 0; i < nl; ++i) lanes[i] = vy[i];
         if (nl & 1) lanes[nl] = vy[nl-1];
-        return stream[nl-1](n/32, s, vx, lanes, nc/4);
+        return tbl[nl-1](n/32, s, vx, lanes, nc/4);
     }
     // MiniCPM5's 2048-wide projections fit the same whole-K activation tile.
     if (nc == 2048 && (n == 2048 || n == 2560 || n == 3072 || n == 4096)) {

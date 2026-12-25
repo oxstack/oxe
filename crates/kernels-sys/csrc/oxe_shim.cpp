@@ -252,11 +252,13 @@ static unsigned long oxe_linux_part() {
     }();
     return id;
 }
-static bool oxe_snapdragon() { return (oxe_linux_part() >> 24) == 0x51; }
+extern "C" bool oxe_snapdragon() { return (oxe_linux_part() >> 24) == 0x51; }
 extern "C" bool oxe_m2_linux() {
     const auto part = oxe_linux_part();
     return part == 0x61000320 || part == 0x61000330;
 }
+#else
+extern "C" bool oxe_snapdragon() { return false; }
 #endif
 
 // ---- verify-lane GEMVs (OD-6b): weights read and unpacked once for 2-4 lanes, bitwise the GEMV per lane

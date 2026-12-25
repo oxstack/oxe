@@ -153,11 +153,14 @@ fn qwen4_thread_tiers_for_mask(
             }
         }
     }
-    // Reserve the service CPU and widen only for full prefill panels.
+    // Reserve CPU 0 (IRQs/OS) and one spare core for `oxe-npu-rpc` while
+    // widening `threads_batch = 10` on 12-core X Elite so wide `T >= 12`
+    // SAM/Burst-24 verification scales cleanly without 11/12-core preemption
+    // stalls; `threads_prompt` keeps device NPU prefill on the 8-core team.
     match total_cpus {
         8 => return (6, 6, 7),
         10 => return (8, 8, 9),
-        12 if elite && allowed.len() == 12 => return (8, 8, 8),
+        12 if elite && allowed.len() == 12 => return (8, 8, 10),
         12 => return (8, 8, 11),
         _ => {}
     }
@@ -3389,7 +3392,7 @@ mod default_pool_tests {
         let all: Vec<_> = (0..12).collect();
         assert_eq!(
             super::qwen4_thread_tiers_for_mask(&all, 12, &empty, true),
-            (8, 8, 8)
+            (8, 8, 10)
         );
         assert_eq!(
             super::qwen4_thread_tiers_for_mask(&all[..8], 8, &empty, true),

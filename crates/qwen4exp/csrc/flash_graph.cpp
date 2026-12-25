@@ -1414,6 +1414,10 @@ static inline void fg_prfm_kv_row(const void * p, size_t bytes) {
 extern "C" bool oxe_w6_split_quant();
 extern "C" void oxe_w10_gu4(const void *, const void *, const void *, float *, void *, int);
 extern "C" decltype(oxe_w10_gu4) oxe_w10_gu6;
+#ifdef __linux__
+extern "C" decltype(oxe_w10_gu4) oxe_w10_gu6_base;
+extern "C" bool oxe_snapdragon();
+#endif
 extern "C" void oxe_w10_lanes(int, const void *, const void *, const void *const *,
                               float *const *, float *const *, void *const *, int, int);
 extern "C" void fg_w9_qk2(const uint8_t *, const uint8_t *, const void *, const void *, void *, uint32_t);
@@ -5592,7 +5596,12 @@ void repack_moe_op(ggml_tensor * dst, int ith, int nth, void *) {
                 if (j != i) gates[j] = nullptr;
             }
             if (m == 1) {
-                (wg->type == GGML_TYPE_Q4_K ? oxe_w10_gu4 : oxe_w10_gu6)(
+#ifdef __linux__
+                auto * gu6 = oxe_snapdragon() ? oxe_w10_gu6_base : oxe_w10_gu6;
+#else
+                auto * gu6 = oxe_w10_gu6;
+#endif
+                (wg->type == GGML_TYPE_Q4_K ? oxe_w10_gu4 : gu6)(
                     gates[i], ups[i], a[0], act.data(), out[0], 64);
                 continue;
             }

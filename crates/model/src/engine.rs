@@ -4097,6 +4097,72 @@ impl<'a> Engine<'a> {
         None
     }
 
+    /// Check whether a continuation candidate `cand_tok` immediately following the last verified
+    /// lane `parent_ln` of a burst is accepted under the exact same two-sided Gap12-adaptive
+    /// relaxation rules as [`Engine::accepts_child`], evaluating only the single packed LM-head
+    /// row group containing `cand_tok` from `self.hidden(parent_ln)`.
+    pub fn accepts_bonus_token(
+        &self,
+        parent_ln: usize,
+        cand_tok: u32,
+        pred_id: u32,
+        pred_val: f32,
+    ) -> Option<f32> {
+        if cand_tok == pred_id {
+            return Some(pred_val);
+        }
+        if self.relax_delta <= 0.0 || !pred_val.is_finite() {
+            return None;
+        }
+        let tier = self
+            .token_lock_tier(pred_id)
+            .max(self.token_lock_tier(cand_tok));
+        if tier >= Self::TOKEN_LOCK_HARD {
+            return None;
+        }
+        let gap12 = if self.gap_lock > 0.0 {
+            let (_, _, second_val) = self.gather_argmax_top2(parent_ln);
+            if second_val.is_finite() {
+                (pred_val - second_val).max(0.0)
+            } else {
+                f32::NAN
+            }
+        } else {
+            f32::NAN
+        };
+        let eff = self.delta_eff(gap12, tier);
+        if eff <= 0.0 {
+            return None;
+        }
+        let w = self.w(self.plan.output);
+        let id = cand_tok as usize;
+        if id >= w.rows || id >= self.plan.desc.n_vocab {
+            return None;
+        }
+        let h = self.hidden(parent_ln);
+        let nr = if w.is_f32() { 1 } else { w.qtype().nr() };
+        let base = (id / nr) * nr;
+        let end = (base + nr).min(w.rows);
+        if end - base > 16 {
+            return None;
+        }
+        let mut out = [0.0f32; 16];
+        let mut acts = Acts::new(w.k);
+        let act = if w.is_f32() {
+            std::ptr::null()
+        } else {
+            acts.get(w.qtype(), h)
+        };
+        self.mv(w, 0, base..end, out.as_mut_ptr(), h.as_ptr(), act);
+        self.plan.desc.cap_logits(&mut out[..end - base]);
+        let cand_val = out[id - base];
+        if cand_val.is_finite() && cand_val >= pred_val - eff {
+            Some(cand_val)
+        } else {
+            None
+        }
+    }
+
     /// Use the per-head M1 attention path instead of the tiled one (A/B and tests; the results
     /// are bit-identical). Also selected by `OXE_ATTN=legacy` at construction.
     pub fn set_attn_legacy(&mut self, legacy: bool) {
@@ -22084,6 +22150,12 @@ mod w5c_tests {
         assert!(eng.accepts_child(0, 1, 3, 0, 10.0).is_none()); // tok 3 is HARD (0.00)
 
         assert!(eng.accepts_child(0, 1, 4, 3, 10.0).is_none()); // HARD winner
+
+        // `accepts_bonus_token` enforces identical two-sided HARD/SOFT/gap12 locks!
+        assert!(eng.accepts_bonus_token(0, 0, 0, 10.0).is_some()); // exact match
+        assert!(eng.accepts_bonus_token(0, 3, 0, 10.0).is_none()); // HARD candidate
+        assert!(eng.accepts_bonus_token(0, 4, 3, 10.0).is_none()); // HARD winner
+        assert!(eng.accepts_bonus_token(0, 4, 0, 100.0).is_none()); // gap12 >= gap_lock (or huge deficit)
 
         // 2. Verify Layer-Adaptive MoE Pruning + Batch-Aware Singleton Tail Pruning!
         let moe_layers: Vec<usize> = plan

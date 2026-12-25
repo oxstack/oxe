@@ -685,6 +685,19 @@ fn rpc_uses_spare_within_affinity() {
         crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5]),
         Some(6)
     );
+    // Prefer a quiet spare core over IRQ-bearing CPU 0 when another spare exists.
+    assert_eq!(
+        crate::rpc_cpu(
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            &[11, 1, 5, 9, 2, 6, 10, 3]
+        ),
+        Some(4)
+    );
+    // Fall back to CPU 0 when it is the only spare core outside compute.
+    assert_eq!(
+        crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[4, 1, 5, 2, 6, 3, 7]),
+        Some(0)
+    );
     assert_eq!(crate::rpc_cpu(&[4, 5, 6, 7], &[4, 5, 6]), Some(7));
     assert_eq!(crate::rpc_cpu(&[4, 5], &[4, 5]), Some(4));
     assert_eq!(crate::rpc_cpu(&[], &[]), None);
