@@ -1,8 +1,13 @@
-//! Best-effort pacing between prefill calls. Never change the prompt grid.
-use std::{path::PathBuf, sync::OnceLock, time::Duration};
+//! Best-effort pacing between prefill chunks and decode steps. Preserve the prompt grid.
+use std::{
+    path::PathBuf,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 struct Sensor {
     path: PathBuf,
+    target: Option<u32>,
     trigger: u32,
 }
 
@@ -29,14 +34,25 @@ fn discover() -> Option<Sensor> {
             std::fs::read_to_string(p.join("type")).is_ok_and(|v| v.trim() == "macsmc_soc_die")
         })?
         .join("temp");
-    Some(Sensor { path, trigger })
+    let target = std::env::var("OXE_THERMAL_PI_TARGET_C")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|v| (55..=78).contains(v))
+        .map(|v| v * 1000);
+    Some(Sensor {
+        path,
+        trigger,
+        target,
+    })
 }
 
-/// A fresh governor per prefill segment. After the first hot boundary,
-/// leave headroom for the next chunk until this segment finishes.
+/// Per-segment feedback state. Legacy prefill pacing latches the hot threshold.
 #[derive(Default)]
 pub struct PrefillPacer {
     hot: bool,
+    last: Option<Instant>,
+    integral: f64,
+    step: u8,
 }
 
 static PACING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -53,16 +69,141 @@ static PAUSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(
 pub fn thermal_pauses() -> u64 {
     PAUSES.load(std::sync::atomic::Ordering::Relaxed)
 }
+static SENSOR: OnceLock<Option<Sensor>> = OnceLock::new();
+
+pub fn pi_enabled() -> bool {
+    SENSOR
+        .get_or_init(discover)
+        .as_ref()
+        .is_some_and(|s| s.target.is_some())
+}
+
+#[test]
+fn thermal_team_hysteresis_before_delay() {
+    let mut p = PrefillPacer::default();
+    for (error, step, delay) in [
+        (-4., 0, false),
+        (1., 1, false),
+        (2., 2, false),
+        (1., 2, true),
+        (-1., 2, true),
+        (-2., 1, false),
+        (-2.5, 1, false),
+        (-3., 0, false),
+    ] {
+        assert_eq!(p.step_team(error), delay);
+        assert_eq!(p.step, step);
+    }
+}
+
 impl PrefillPacer {
+    /// Optional decode feedback. Legacy hysteresis applies only to prefill.
+    pub fn before_decode(&mut self, cancelled: impl Fn() -> bool) {
+        if cancelled() {
+            return;
+        }
+        let Some(sensor) = SENSOR.get_or_init(discover) else {
+            return;
+        };
+        if let Some(target) = sensor.target {
+            self.feedback(sensor, target, false, cancelled);
+        }
+    }
+
+    // Integrate degree-seconds. Limit windup during long chunks and never
+    // build up negative credit while cold. Output is idle time per active second.
+    fn control(&mut self, error: f64, dt: f64) -> f64 {
+        self.integral = (self.integral + error * dt.min(2.)).clamp(0., 40.);
+        (0.10 * error + 0.025 * self.integral).clamp(0., 1.)
+    }
+
+    // Shed one pair per sample. Restore a pair only after cooling another
+    // two degrees. A hot first sample must still traverse the middle team.
+    fn step_team(&mut self, error: f64) -> bool {
+        self.step = match (self.step, error) {
+            (0, e) if e >= -1. => 1,
+            (1, e) if e >= 0. => 2,
+            (2, e) if e <= -2. => 1,
+            (1, e) if e <= -3. => 0,
+            (step, _) => return step == 2,
+        };
+        self.integral = 0.;
+        false
+    }
+
+    fn feedback(
+        &mut self,
+        sensor: &Sensor,
+        target: u32,
+        teams: bool,
+        cancelled: impl Fn() -> bool,
+    ) {
+        let now = Instant::now();
+        let dt = self
+            .last
+            .map_or(0., |last| now.duration_since(last).as_secs_f64());
+        if self.last.is_some() && dt < 0.05 {
+            return;
+        }
+        let temp = std::fs::read_to_string(&sensor.path)
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| (1..=125000).contains(v));
+        self.last = Some(now);
+        let Some(temp) = temp else {
+            self.integral = 0.;
+            self.step = 0;
+            return;
+        };
+        let error = (temp as f64 - target as f64) / 1000.;
+        if teams && !self.step_team(error) {
+            return;
+        }
+        let ratio = self.control(error, dt);
+        let mut remaining = Duration::from_secs_f64(ratio * dt.min(2.));
+        let mut waiting = None;
+        while !remaining.is_zero() && !cancelled() {
+            waiting.get_or_insert_with(|| {
+                PAUSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                PACING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Waiting
+            });
+            let slice = remaining.min(Duration::from_millis(50));
+            std::thread::sleep(slice);
+            remaining -= slice;
+        }
+        self.last = Some(Instant::now());
+    }
+
+    /// Return the number of pairs to park for this prompt chunk.
+    pub fn team_step(&mut self, teams: bool, cancelled: impl Fn() -> bool) -> u8 {
+        if cancelled() {
+            return 0;
+        }
+        if let Some((sensor, target)) = SENSOR
+            .get_or_init(discover)
+            .as_ref()
+            .filter(|_| teams)
+            .and_then(|s| Some((s, s.target?)))
+        {
+            self.feedback(sensor, target, true, cancelled);
+            return self.step;
+        }
+        self.before_chunk(cancelled);
+        0
+    }
+
     /// Poll only between chunks and stop on cancellation or sensor loss.
     pub fn before_chunk(&mut self, cancelled: impl Fn() -> bool) {
         if cancelled() {
             return;
         }
-        static SENSOR: OnceLock<Option<Sensor>> = OnceLock::new();
         let Some(sensor) = SENSOR.get_or_init(discover) else {
             return;
         };
+        if let Some(target) = sensor.target {
+            return self.feedback(sensor, target, false, cancelled);
+        }
         self.pace(
             sensor.trigger,
             || {
@@ -117,6 +258,26 @@ impl PrefillPacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cancelled_team_step_preserves_controller() {
+        let mut p = PrefillPacer {
+            step: 2,
+            integral: 4.,
+            ..Default::default()
+        };
+        assert_eq!(p.team_step(true, || true), 0);
+        assert_eq!((p.step, p.integral, p.last), (2, 4., None));
+    }
+    #[test]
+    fn pi_saturates_and_recovers() {
+        let mut p = PrefillPacer::default();
+        assert_eq!(p.control(-10., 10.), 0.);
+        assert_eq!(p.control(2., 1.), 0.25);
+        assert_eq!(p.control(0., 1.), 0.05);
+        assert_eq!(p.control(50., 10.), 1.);
+        assert_eq!(p.control(-20., 2.), 0.);
+        assert_eq!(p.control(0., 1.), 0.);
+    }
     #[test]
     fn reserve_headroom_only_after_activation() {
         let mut pacer = PrefillPacer::default();

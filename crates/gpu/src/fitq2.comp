@@ -102,20 +102,20 @@ void main() {
             activations[bank+i] = vec4(ivec4(x<<24,x<<16,x<<8,x)>>24);
         }
         barrier();
-        vec4 acc[ROWS];
-        [[unroll]] for (uint i=0; i<ROWS; ++i) acc[i]=vec4(0);
+        float acc[ROWS];
+        [[unroll]] for (uint i=0; i<ROWS; ++i) acc[i]=0.;
         for (uint j=0; j<8; ++j) {
             uint tile = (8*b+j)*(cols/16)+n/16;
             uvec4 q = decode(tile*28,n%16);
             [[unroll]] for (uint v=0; v<4; ++v) {
                 vec4 w = vec4((uvec4(q[v]) >> uvec4(0,8,16,24)) & 255u);
                 [[unroll]] for (uint i=0; i<ROWS; ++i)
-                    acc[i] = fma(w,activations[bank+i*32+j*4+v],acc[i]);
+                    acc[i] += dot(w,activations[bank+i*32+j*4+v]);
             }
         }
         [[unroll]] for (uint i=0; i<ROWS; ++i) {
             uint mb = (first+i)*blocks+b;
-            int r = 2*int(dot(acc[i],vec4(1)))-42*data[total+mb*34];
+            int r = 2*int(acc[i])-42*data[total+mb*34];
             if (raw==0) z[i] += (intBitsToFloat(data[total+mb*34+1])*0.5)*float(r);
             else if (lane<cols && first+i<rows) y[mb*cols+n]=r;
         }

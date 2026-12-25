@@ -15,6 +15,8 @@ pub fn discover(model: &Path, mode: &str) -> io::Result<Option<Arc<Folder>>> {
             "invalid FITQ2 sidecar or source identity",
         )
     };
+    let normalized = mode.trim().to_ascii_lowercase();
+    let mode = normalized.as_str();
     match mode {
         "off" => return Ok(None),
         "auto" | "on" => {}

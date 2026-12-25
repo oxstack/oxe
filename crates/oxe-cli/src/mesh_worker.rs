@@ -69,6 +69,15 @@ impl Worker {
             decoding: AtomicBool::new(false),
         })
     }
+    pub(super) fn matches_catalog(&self, cfg: &Config) -> bool {
+        cfg.models.get(&self.cap.model).is_some_and(|m| {
+            m.advertised
+                && m.model == self.path
+                && !m.image()
+                && m.audio_kind().is_none()
+                && (m.context_window as usize).min(8448) == self.cap.context
+        })
+    }
     pub(super) fn capability(&self) -> Option<&Capability> {
         (self.slot.available_permits() > 0).then_some(&self.cap)
     }

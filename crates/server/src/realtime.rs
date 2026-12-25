@@ -73,6 +73,53 @@ fn wav(len: usize) -> Vec<u8> {
     h.extend(size.to_le_bytes());
     h
 }
+/// Route multipart uploads without decoding image/audio data on the router.
+/// The destination still validates the original form and payload.
+pub async fn multipart_model(content_type: &str, data: Bytes) -> Result<String, &'static str> {
+    let err = "expected a multipart upload with one model";
+    let boundary = multer::parse_boundary(content_type)
+        .ok()
+        .filter(|s| s.len() <= 70)
+        .ok_or(err)?;
+    let mut form =
+        multer::Multipart::new(stream::once(async { Ok::<_, Infallible>(data) }), boundary);
+    let mut model = None;
+    while let Some(mut field) = form.next_field().await.map_err(|_| err)? {
+        if field.name() == Some("model") {
+            if model.is_some() {
+                return Err(err);
+            }
+            let mut value = Vec::new();
+            while let Some(chunk) = field.chunk().await.map_err(|_| err)? {
+                if chunk.len() > 128 - value.len() {
+                    return Err(err);
+                }
+                value.extend_from_slice(&chunk);
+            }
+            model = Some(String::from_utf8(value).map_err(|_| err)?);
+        }
+    }
+    model.filter(|s| !s.is_empty()).ok_or(err)
+}
+
+#[tokio::test]
+async fn multipart_routing_ignores_file_content_and_rejects_duplicate_models() {
+    let ct = "multipart/form-data; boundary=b";
+    let field = "--b\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nart\r\n";
+    let file = "--b\r\nContent-Disposition: form-data; name=\"images[]\"\r\n\r\nbytes\r\n";
+    assert_eq!(
+        multipart_model(ct, format!("{file}{field}--b--\r\n").into())
+            .await
+            .unwrap(),
+        "art"
+    );
+    assert!(
+        multipart_model(ct, format!("{field}{field}--b--\r\n").into())
+            .await
+            .is_err()
+    );
+}
+
 pub async fn parse(mut req: Request<Incoming>) -> Result<(String, Job), &'static str> {
     if req.uri().path() == "/v1/realtime" {
         let headers = req.headers();

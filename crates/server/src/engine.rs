@@ -350,6 +350,11 @@ pub trait Engine: Send + 'static {
     fn commit_constrained(&mut self, _tree: &crate::json_ff::DecisionTree) -> Result<()> {
         Err(EngineError("unsupported constrained tree".into()))
     }
+    fn thermal_teams(&self) -> bool {
+        false
+    }
+    fn set_thermal_step(&mut self, _step: u8) {}
+
     /// [`Engine::prefill`] for a segment whose logits the caller does not read (every prompt
     /// segment but the last token). Engines may skip the output head; the state afterwards is
     /// the same. Default: plain `prefill`.
@@ -640,6 +645,10 @@ pub trait Engine: Send + 'static {
     /// (engines that only implement `decode_spec` decide themselves).
     fn spec_max_depth(&self) -> usize {
         usize::MAX
+    }
+    /// Allow opt-in cost-based depth on supported relaxed requests.
+    fn relaxed_ev_depth(&self) -> bool {
+        false
     }
     /// Optional draft cap near the output limit. The anchor is already emitted.
     fn spec_budget(&self, _predict: i64, _decoded: usize) -> usize {

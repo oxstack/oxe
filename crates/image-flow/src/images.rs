@@ -116,7 +116,7 @@ struct Fields {
     seed: Option<u64>,
     steps: Option<usize>,
     snapback: Option<bool>,
-    #[serde(alias = "images", alias = "image[]")]
+    #[serde(alias = "images", alias = "image[]", alias = "images[]")]
     image: Option<Files>,
     mask: Option<String>,
 }
@@ -213,7 +213,7 @@ fn multipart(ct: &str, body: &[u8]) -> Result<Fields> {
             .ok_or("missing part boundary")?;
         tail = &data[end + delim.len()..];
         let bytes = &data[..end];
-        if matches!(name, "image" | "image[]") {
+        if matches!(name, "image" | "image[]" | "images[]") {
             if files.len() >= 4 {
                 return Err("too many images".into());
             }
@@ -1076,6 +1076,16 @@ impl Job {
     }
 
     pub fn validate(&self, manifest: &Manifest, mode: &str) -> Result<()> {
+        // A latent has 128 BF16 channels per 16x16 patch.
+        if self.oxe_mesh_cfg.is_some()
+            && self
+                .width
+                .div_ceil(16)
+                .saturating_mul(self.height.div_ceil(16))
+                > (4 << 20) / (128 * 2)
+        {
+            return Err("mesh CFG latent exceeds the 4 MiB tensor limit".into());
+        }
         if self.oxe_mesh_cfg.is_some()
             && (mode != "fast" || !matches!(manifest, Manifest::Ideogram { .. }))
         {
@@ -2637,7 +2647,7 @@ mod edit_tests {
             ("model", &b"art"[..]),
             ("prompt", b"sky"),
             ("image", &images[0]),
-            ("image[]", &images[1]),
+            ("images[]", &images[1]),
             ("image", &images[2]),
         ] {
             body.extend(
