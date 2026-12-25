@@ -3590,6 +3590,7 @@ impl Qwen4Engine {
         ctx: &mut GraphCtx,
         npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
         verify_hmx_allowed: bool,
+        fast_w4a8: bool,
     ) {
         if let Some(npu) = npu {
             let ud =
@@ -3606,7 +3607,7 @@ impl Qwen4Engine {
                 } else {
                     0
                 };
-                ctx.set_npu_verify_min_tokens(verify_min);
+                ctx.set_npu_verify(verify_min, fast_w4a8);
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -4018,7 +4019,7 @@ impl Qwen4Engine {
             );
         }
         #[cfg(feature = "flash-npu")]
-        Self::attach_npu(&mut ctx, &npu, false);
+        Self::attach_npu(&mut ctx, &npu, false, false);
         if let Some(ref gpu) = gpu {
             let ud =
                 (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
@@ -4621,7 +4622,10 @@ impl Qwen4Engine {
                 self.fast_npu_verify
                     .resolve(npu.verify_hmx_min_tokens(), fast_active)
             });
-            self.ctx.set_npu_verify_min_tokens(verify_min);
+            self.ctx.set_npu_verify(verify_min, self.fast_w4a8);
+            if let Some(experts) = &self._experts {
+                experts.set_allow_routed_w4a8(self.fast_w4a8);
+            }
         }
     }
 
@@ -8506,7 +8510,15 @@ impl Engine for Qwen4Engine {
             #[cfg(feature = "flash-npu")]
             {
                 self._npu = npu;
-                Self::attach_npu(&mut self.ctx, &self._npu, verify_hmx_allowed);
+                if let Some(experts) = &self._experts {
+                    experts.set_allow_routed_w4a8(self.fast_w4a8);
+                }
+                Self::attach_npu(
+                    &mut self.ctx,
+                    &self._npu,
+                    verify_hmx_allowed,
+                    self.fast_w4a8,
+                );
             }
             if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {
                 return Err(EngineError(

@@ -3837,12 +3837,13 @@ impl<'a> Engine<'a> {
 
     /// True when Hexagon HMX dense speculative verify will dispatch for a pure-dense batch of
     /// `n_tokens` tokens (i.e. `npu_prefill` is ready, `n_tokens >= NPU_DENSE_VERIFY_MIN_T`,
-    /// and either `OXE_NPU_VERIFY=1` or per-request `npu_verify_req` is active).
+    /// and the relaxed greedy request enables NPU verification).
     #[inline]
     pub fn npu_dense_verify_active(&self, n_tokens: usize) -> bool {
         #[cfg(feature = "npu-prefill")]
         {
-            self.plan.desc.n_expert == 0
+            self.is_fast_mode()
+                && self.plan.desc.n_expert == 0
                 && self.plan.desc.num_loops < 2
                 && self.plan.desc.n_recurrent() == 0
                 && self.trace.is_none()
@@ -8664,8 +8665,8 @@ impl<'a> Engine<'a> {
         if self.tiles.rows != 0 {
             self.tiles.head.store(0, Relaxed);
         }
-        // Borrow existing prompt scratch for the entire team job. Never
-        // allocate a second arena or wait for another prefill to finish.
+        // Use the same arena slot as prompt prefill. A short prompt can
+        // leave the slot smaller than the following speculative burst.
         #[cfg(feature = "npu-prefill")]
         let mut arena = self
             .resident_copy_ready(run)
@@ -8678,15 +8679,12 @@ impl<'a> Engine<'a> {
         #[cfg(feature = "npu-prefill")]
         let copy_pf = arena
             .as_mut()
-            .and_then(|a| a.as_deref_mut())
-            .and_then(|pf| {
-                pf.prepare_copy_verify(pool.nthreads(), run.toks.len())
-                    .then_some(pf)
-            })
-            .map(|pf| &*pf);
+            .map(|a| self.copy_verify_scratch(a, pool.nthreads(), run.toks.len()));
         #[cfg(feature = "npu-prefill")]
         self.verifying_on_npu
             .store(copy_pf.is_some() || self.verify_on_npu(run), Relaxed);
+        #[cfg(feature = "npu-prefill")]
+        let _copy_lease = copy_pf.map(|_| self.npu_prefill.as_ref().unwrap().begin_verify_lease());
         // Select once per dispatch. The default phase loop has no clock,
         // lock or per-phase calibration branch.
         let execute = if self.calibration.is_some() {
@@ -8719,6 +8717,9 @@ impl<'a> Engine<'a> {
             && self.trace.is_none()
             && active >= crate::npu_prefill::NPU_DENSE_VERIFY_MIN_T
             && self.npu_prefill.as_ref().is_some_and(|p| {
+                if p.is_failed() {
+                    return false;
+                }
                 if let Some(ms) = run.multi_slot {
                     // Approximate HMX is never a strict target. Only dispatch
                     // homogeneous relaxed batches with a full hardware tile.
@@ -8731,9 +8732,7 @@ impl<'a> Engine<'a> {
                     };
                     self.batch_npu && self.is_fast_mode() && ms.n_seqs >= 2 && active >= min_rows
                 } else {
-                    self.plan.desc.n_expert == 0
-                        && self.plan.desc.num_loops < 2
-                        && p.verify_enabled_for(self.npu_verify_req, self.plan, self.ws)
+                    self.npu_dense_verify_active(active)
                 }
             })
     }
@@ -8741,10 +8740,10 @@ impl<'a> Engine<'a> {
     #[cfg(feature = "npu-prefill")]
     fn resident_copy_ready(&self, run: &Run<'_>) -> bool {
         run.exact_copy
-            && run.tree.is_none()
+            && !run.replay_router
             && run.multi_slot.is_none()
             && run.lane_offset == 0
-            && run.toks.len() >= 16
+            && (4..=MAX_LANES).contains(&run.toks.len())
             && self.npu_verify_req
             && self.moe_fused
             && !self.cfg.profile
@@ -8755,7 +8754,7 @@ impl<'a> Engine<'a> {
             && self
                 .npu_prefill
                 .as_ref()
-                .is_some_and(|p| p.resident_copy_ready(self.plan.desc.n_expert))
+                .is_some_and(|p| p.resident_copy_ready(run.toks.len()))
     }
 
     fn thread_run<const SHARD: bool, const CALIBRATE: bool>(

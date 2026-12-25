@@ -762,6 +762,7 @@ struct fg_ctx {
     void * npu_direct_act_ud = nullptr;
     int npu_min_tokens = 64;
     int npu_verify_min_tokens = 0;
+    bool npu_verify_routed = false;
     int64_t npu_max_act_bytes = 32LL << 20;
     int64_t npu_max_out_bytes = 64LL << 20;
     std::atomic<bool> npu_failed{false};
@@ -11362,10 +11363,10 @@ struct G {
                t_pad * O * 2 <= c.npu_max_out_bytes;
     }
 
-    // Opt-in concurrent verify split (`OXE_QWEN4_VERIFY_HMX=auto|on`): allows `M=16..31`
+    // Opt-in concurrent verify split (`OXE_QWEN4_VERIFY_HMX=auto|on`): allows partial tiles
     // ONLY on async-overlapped dense ops (`hc_chain`, `qkv_gate`, `shexp_chain`, `shexp_gate_up`).
     bool npu_verify_fits(int64_t T, int64_t K, int64_t O) const {
-        if (c.npu_verify_min_tokens <= 0 || T < c.npu_verify_min_tokens || T >= c.npu_min_tokens) {
+        if (vmode != 1 || c.npu_verify_min_tokens <= 0 || T < c.npu_verify_min_tokens || T >= c.npu_min_tokens) {
             return false;
         }
         const int64_t t_pad = (T + 31) & ~31LL;
@@ -13206,7 +13207,22 @@ struct G {
         }
         cur = ggml_reshape_3d(ctx0, cur, m.shape.embedding, 1, n_tokens);
         ggml_tensor * experts = nullptr;
-        if (c.expert_fn && ((c.opts.batch_min_tokens > 0 && n_tokens >= c.opts.batch_min_tokens) || n_tokens > c.per_tok_cap)) {
+        if (routed_verify_hmx()) {
+            c.calls[il] = {&c, il};
+            ggml_tensor * la[2] = {cur, selected_experts};
+            ggml_tensor * launch = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2,
+                expert_trampoline<FG_EXP_VERIFY_LAUNCH>, GGML_N_TASKS_MAX, &c.calls[il]);
+            cb(launch, "ffn_moe_verify_launch", il);
+            ggml_build_forward_expand(gf, launch);
+            // These projections are CPU ops on the exact-column graph. Expand
+            // them here so the DSP keeps running while the shared expert executes.
+            shexp_pre = build_shexp(cur_in, il);
+            ggml_build_forward_expand(gf, shexp_pre);
+            ggml_tensor * wa[3] = {cur, selected_experts, launch};
+            experts = ggml_custom_4d(ctx0, GGML_TYPE_F32, m.shape.embedding, m.shape.active, n_tokens, 1,
+                wa, 3, expert_trampoline<FG_EXP_VERIFY_WAIT>, GGML_N_TASKS_MAX, &c.calls[il]);
+            cb(experts, "ffn_moe_down", il);
+        } else if (c.expert_fn && ((c.opts.batch_min_tokens > 0 && n_tokens >= c.opts.batch_min_tokens) || n_tokens > c.per_tok_cap)) {
             // (F38: also any ubatch wider than the per-token op's cap, e.g. 2-16 token chunks on small pools)
             // engine path, large ubatch (prefill) or unified decode/verify batch: one node streams distinct experts
             c.calls[il] = {&c, il};
@@ -13319,6 +13335,11 @@ struct G {
         return moe_out;
     }
 
+    bool routed_verify_hmx() const {
+        return vmode == 1 && cols_exact && c.expert_fn && c.expert_async && !c.npu_failed &&
+               c.npu_verify_routed && c.npu_verify_min_tokens > 0 && n_tokens >= c.npu_verify_min_tokens;
+    }
+
     ggml_tensor * build_layer_ffn(
         ggml_tensor * cur, int il,
         ggml_tensor * hc_res = nullptr, ggml_tensor * hc_inj = nullptr, bool * did_hc = nullptr) {
@@ -13327,7 +13348,7 @@ struct G {
         shexp_pre = nullptr;
         // Overlap Hexagon HMX fused [ffn_gate_shexp || ffn_up_shexp] with CPU routed MoE across all 40 layers
         // during prefill (when P6 shexp_combine is inactive).
-        const bool npu_shexp = c.npu_mm_fn && !c.npu_failed &&
+        const bool npu_shexp = !routed_verify_hmx() && c.npu_mm_fn && !c.npu_failed &&
                                m.npu_fused_shexp.count(L.ffn_gate_shexp) &&
                                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
                                ((!cols_exact && npu_fits(n_tokens, L.ffn_gate_shexp->ne[0],
@@ -18090,7 +18111,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                              (uint64_t) (uint32_t) c->npu_verify_min_tokens |
                              ((uint64_t) (c->npu_mm_fn && !c->npu_failed ? 1 : 0) << 32) |
                              ((uint64_t) (c->npu_hc_chain_fn ? 1 : 0) << 33) |
-                             ((uint64_t) (c->npu_shexp_chain_fn ? 1 : 0) << 34)};
+                             ((uint64_t) (c->npu_shexp_chain_fn ? 1 : 0) << 34) |
+                             ((uint64_t) (c->npu_verify_routed && c->expert_async) << 35)};
     const bool use_plain_galloc = (dslot == &c->dcs[0]);
     // All verify slots (dcs[1..]) share ONE `c->verify_galloc`. Because `ggml_gallocr_alloc_graph`
     // skips tensors whose `tensor->data` is already non-null, a cached verify slot whose shared
@@ -19136,9 +19158,10 @@ void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
     c->npu_failed = false;
 }
 
-void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens) {
+void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens, int routed) {
     if (!c) return;
     c->npu_verify_min_tokens = min_tokens > 0 ? min_tokens : 0;
+    c->npu_verify_routed = routed != 0 && c->npu_verify_min_tokens > 0;
 }
 
 void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes) {
@@ -24304,7 +24327,7 @@ int fg_selftest_verify_hmx_eligibility(int nth) {
 
     // 1. Default off (`npu_verify_min_tokens == 0`): vmode=1 must stay strictly CPU-only.
     ctr.reset();
-    fg_ctx_set_npu_verify_min_tokens(ctx, 0);
+    fg_ctx_set_npu_verify_min_tokens(ctx, 0, 0);
     int rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
     int crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
     if (rc != 0 || crc != 0 || !all_finite(4) ||
@@ -24318,7 +24341,7 @@ int fg_selftest_verify_hmx_eligibility(int nth) {
     // 2. Opt in (`npu_verify_min_tokens == 4`) on the SAME ctx: must bust DecCache and route
     //    linear verify (n=4) through hc_chain, qkv_gate, shexp_gate_up, and shexp_down!
     ctr.reset();
-    fg_ctx_set_npu_verify_min_tokens(ctx, 4);
+    fg_ctx_set_npu_verify_min_tokens(ctx, 4, 0);
     rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
     crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
     if (rc != 0 || crc != 0 || !all_finite(4) ||
@@ -24366,7 +24389,7 @@ int fg_selftest_verify_hmx_eligibility(int nth) {
 
     // 5. Toggle back off on the SAME ctx: DecCache must invalidate back to 0 NPU launches.
     ctr.reset();
-    fg_ctx_set_npu_verify_min_tokens(ctx, 0);
+    fg_ctx_set_npu_verify_min_tokens(ctx, 0, 0);
     rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
     crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
     if (rc != 0 || crc != 0 || !all_finite(4) ||
@@ -24375,6 +24398,48 @@ int fg_selftest_verify_hmx_eligibility(int nth) {
         std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL toggle_off(4) rc=%d crc=%d hc=%d qkv=%d gu=%d dn=%d\n",
                      rc, crc, ctr.hc_launch, ctr.qkv_launch, ctr.shexp_gu_launch, ctr.shexp_dn_launch);
         ok = false;
+    }
+
+    // Routed launch/wait uses a separate schedule. Exercise the normal
+    // graph entry point with the expert ABI and check each layer joins once.
+    struct RoutedCalls {
+        int launched = 0;
+        int joined = 0;
+        bool valid = true;
+    } routed;
+    auto expert_cb = +[](const fg_expert_call * call, void * ud) {
+        auto & stats = *static_cast<RoutedCalls *>(ud);
+        if (call->ith == 0) {
+            if (call->kind == FG_EXP_VERIFY_LAUNCH) {
+                stats.valid &= stats.launched == stats.joined && call->n_tokens >= 4;
+                ++stats.launched;
+                *call->dst = 0.0f;
+            } else if (call->kind == FG_EXP_VERIFY_WAIT) {
+                stats.valid &= stats.launched == stats.joined + 1;
+                ++stats.joined;
+                memset(call->dst, 0, call->n_tokens * call->dst_nb2);
+            } else if (call->kind == FG_EXP_BATCH || call->kind == FG_EXP_GATE ||
+                       call->kind == FG_EXP_UP || call->kind == FG_EXP_DOWN) {
+                memset(call->dst, 0, call->n_tokens * call->dst_nb2);
+            }
+        }
+    };
+    fg_ctx_set_expert_fn(ctx, expert_cb, &routed);
+    fg_ctx_set_expert_async(ctx, 1);
+    for (int min_tokens : {4, 0}) {
+        ctr.reset();
+        routed = {};
+        fg_ctx_set_npu_verify_min_tokens(ctx, min_tokens, 1);
+        rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
+        crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
+        const int expected = min_tokens ? S.layers : 0;
+        if (rc != 0 || crc != 0 || !all_finite(4) || !routed.valid ||
+            routed.launched != expected || routed.joined != expected ||
+            ctr.shexp_gu_launch != 0 || ctr.shexp_dn_launch != 0 || ctx->npu_failed) {
+            std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL routed(%d) rc=%d crc=%d launch=%d wait=%d gu=%d dn=%d\n",
+                         min_tokens, rc, crc, routed.launched, routed.joined, ctr.shexp_gu_launch, ctr.shexp_dn_launch);
+            ok = false;
+        }
     }
 
     fg_ctx_free(ctx);

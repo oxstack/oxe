@@ -1,3 +1,10 @@
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX) && !defined(WAVE14_TRIAL) && !defined(WAVE14_VERIFY)
+#define OXE_DECODE_PAIR ldp
+#define OXE_DECODE_PREFETCH pldl1keep
+#else
+#define OXE_DECODE_PAIR ldnp
+#define OXE_DECODE_PREFETCH pldl1strm
+#endif
 // Native 8x8 panels. x0 gate, x1 up, x2 Q8_K, x3 dst,
 // w4 8-row groups, w5 256-column blocks. Reuse Wave 2's exact exp4.
 // Wave 10 passes a 256-float tile in x3, packed output in x4 and
@@ -145,8 +152,8 @@
 
 .macro gu4_step ptr,lo,hi,stream
 .if \stream
-    ldnp q16,q17,[\ptr]
-    ldnp q18,q19,[\ptr,32]
+    OXE_DECODE_PAIR q16,q17,[\ptr]
+    OXE_DECODE_PAIR q18,q19,[\ptr,32]
     add \ptr,\ptr,64
 .else
     ldp q16,q17,[\ptr],32
@@ -193,14 +200,14 @@
     // Four high stripes stay live. Reload the low stripes for up so
     // v8/v9 can retain signed extrema across all 32 panels.
 .if \stream
-    prfm pldl1strm,[\ptr,#2304]
+    prfm OXE_DECODE_PREFETCH,[\ptr,#2304]
 .endif
     ld1r {v10.2d},[x5],8
     ld1r {v11.2d},[x5],8
     gu4_step \ptr,10,12,\stream
     gu4_step \ptr,11,13,\stream
 .if \stream
-    prfm pldl1strm,[\ptr,#2304]
+    prfm OXE_DECODE_PREFETCH,[\ptr,#2304]
 .endif
     ld1r {v10.2d},[x5],8
     ld1r {v11.2d},[x5],8
@@ -248,8 +255,8 @@ entry \name
     adr x17,.Lgu4_table
     gu_start \pack,(\raw & \stream)
 .if \stream
-    prfm pldl1strm,[x0,#2304]
-    prfm pldl1strm,[x1,#2304]
+    prfm OXE_DECODE_PREFETCH,[x0,#2304]
+    prfm OXE_DECODE_PREFETCH,[x1,#2304]
 .endif
     add x10,x0,128
     add x11,x1,128
@@ -302,8 +309,8 @@ gu4_kernel oxe_q_gate_q4_base,0,0,1
 .macro gu6_dot l,h,off,a,b,x,y,shift
 .if gu6_stream
     .if (\off & 16) == 0
-    ldnp q16,q12,[\l,#\off]
-    ldnp q17,q13,[\h,#\off]
+    OXE_DECODE_PAIR q16,q12,[\l,#\off]
+    OXE_DECODE_PAIR q17,q13,[\h,#\off]
     .else
     mov v16.16b,v12.16b
     mov v17.16b,v13.16b
@@ -380,8 +387,8 @@ entry \name
 .if \stream
     .set hint,1680
     .rept 14
-    prfm pldl1strm,[x0,#hint]
-    prfm pldl1strm,[x1,#hint]
+    prfm OXE_DECODE_PREFETCH,[x0,#hint]
+    prfm OXE_DECODE_PREFETCH,[x1,#hint]
     .set hint,hint+128
     .endr
 .endif
@@ -643,3 +650,6 @@ entry oxe_w9_v2_pair4
     ldp d14,d15,[sp,48]
     ldp d8,d9,[sp],64
 finish oxe_w9_v2_pair4
+
+#undef OXE_DECODE_PAIR
+#undef OXE_DECODE_PREFETCH

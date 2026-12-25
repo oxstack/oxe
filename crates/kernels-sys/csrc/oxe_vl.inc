@@ -52,13 +52,16 @@ namespace {
     }
 }
 
-// Non-temporal streaming prefetch (AArch64 PRFM PLDL1STRM): streams cold weights into L1 without
-// evicting Oryon-1's shared 12 MiB L2 (KV cache, activations, hot experts).
+// Linux decode reuses packed weight panels across nearby tokens.
 template <int BYTES, int STEP>
-OXE_VL_INLINE void oxe_vl_prfm_block_strm(const void * p) {
+OXE_VL_INLINE void oxe_vl_prfm_weight_block(const void * p) {
     const uint8_t * b = (const uint8_t *) p;
     for (int off = 0; off < BYTES; off += STEP) {
+#if defined(__linux__) && defined(__ARM_FEATURE_MATMUL_INT8) && !defined(KERNELS_SYS_APPLE_LINUX)
+        __builtin_prefetch(b + off, 0, 3);
+#else
         __builtin_prefetch(b + off, 0, 0);
+#endif
     }
 }
 // X operand of lane pair (a, b) for one 8-weight step: [a: 8 codes | b: 8 codes]

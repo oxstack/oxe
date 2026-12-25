@@ -100,8 +100,37 @@ static void test_nemo_validation(void) {
     assert(check_rsp(0, rsp.op, 0, &rsp, NULL, 0) == -1);
 }
 
+#ifdef __aarch64__
+static void test_stream_mailbox(void) {
+    struct oxn_sess sess = {0};
+    assert(!posix_memalign((void **)&sess.ring, 4096, OXN_RING_BYTES));
+    memset(sess.ring, 0, OXN_RING_BYTES);
+    sess.running = 1;
+    const struct oxn_cmd cmd = {
+        .op = OXN_OP_MOE_FFN, .ver = OXN_PROTO_VER, .a = {[OXN_NARGS - 1] = 1234},
+    };
+    struct oxn_rsp rsp;
+    assert(!stream_submit_raw(&sess, &cmd, 2));
+    struct oxn_mail *mail = &sess.ring[1];
+    assert(mail->req == 1 && !memcmp(&mail->cmd, &cmd, sizeof cmd));
+    assert(stream_poll_raw(&sess, &rsp, NULL) == 0);
+    /* Simulate ordered completion with a value at the end of the payload. */
+    mail->rsp = (struct oxn_rsp) {.op = cmd.op, .magic = OXN_MAGIC,
+                                 .v = {[OXN_NVALS - 1] = 5678}};
+    cache_range(&mail->rsp, sizeof mail->rsp, 0);
+    mail->ack = 1;
+    cache_range(&mail->ack, sizeof mail->ack, 0);
+    assert(stream_poll_raw(&sess, &rsp, NULL) == 1);
+    assert(!sess.inflight && rsp.op == cmd.op && rsp.v[OXN_NVALS - 1] == 5678);
+    free(sess.ring);
+}
+#endif
+
 int main(void) {
     test_nemo_validation();
+#ifdef __aarch64__
+    test_stream_mailbox();
+#endif
     struct oxn_host *partial = NULL;
     assert(!setenv("FASTRPC_LIB", "/dev/null", 1));
     assert(!setenv("OXN_ATTENDED", "1", 1));
