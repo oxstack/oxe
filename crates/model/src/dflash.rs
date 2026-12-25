@@ -11412,6 +11412,10 @@ impl DsparkDriver {
         self.sam.rewind(pos);
         self.episodic.truncate(pos);
         let ctx_drop = prev > pos.saturating_add(256);
+        if pos < prev {
+            self.copy_survivals.reset();
+            self.guard.reset();
+        }
         if ctx_drop || pos < 64 {
             self.recycler.reset();
             self.ouroboros.reset();
@@ -11469,6 +11473,8 @@ impl DsparkDriver {
         self.episodic.observe_prefill(0, &snap.sam_tokens);
         self.copyro_bandit.reset();
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
+        self.copy_survivals.reset();
+        self.guard.reset();
         if ctx_drop || snap.kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
             self.tree_budget = Default::default();
@@ -11915,8 +11921,13 @@ impl DsparkDriver {
         let mut surv = [1.0f32; MAX_LANES];
         vt[0] = x;
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
-        self.copy_survivals
-            .fill_survivals(source, match_len, k, &mut surv[..n]);
+        if !self
+            .copy_survivals
+            .is_high_confidence_exact(source, match_len)
+        {
+            self.copy_survivals
+                .fill_survivals(source, match_len, k, &mut surv[..n]);
+        }
         let vpool = eng.select_verify_team_for(pool, verify_pool, n);
         let (g, active) = eng.verify_copy(vpool, &vt[..n], &surv[..n]);
         self.recycler.observe_verify(&vt[..active], &g[..active]);
@@ -20753,6 +20764,10 @@ impl DFlash2Driver {
         self.sam.rewind(pos);
         self.episodic.truncate(pos);
         let ctx_drop = prev > pos.saturating_add(256);
+        if pos < prev {
+            self.copy_survivals.reset();
+            self.guard.reset();
+        }
         if ctx_drop || pos < 64 {
             self.recycler.reset();
             self.ouroboros.reset();
@@ -20806,6 +20821,8 @@ impl DFlash2Driver {
         self.episodic.observe_prefill(0, &snap.sam_tokens);
         self.copyro_bandit.reset();
         let ctx_drop = prev_len > snap.kv_len.saturating_add(256);
+        self.copy_survivals.reset();
+        self.guard.reset();
         if ctx_drop || snap.kv_len < 64 {
             self.cost_model.reset_session(ctx_drop);
             self.npu_cost_model.reset_session(ctx_drop);
@@ -21417,8 +21434,13 @@ impl DFlash2Driver {
         let mut surv = [1.0f32; MAX_LANES];
         vt[0] = x;
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
-        self.copy_survivals
-            .fill_survivals(source, match_len, k, &mut surv[..n]);
+        if !self
+            .copy_survivals
+            .is_high_confidence_exact(source, match_len)
+        {
+            self.copy_survivals
+                .fill_survivals(source, match_len, k, &mut surv[..n]);
+        }
         // Looped SAM copies always use the exact CPU target, even with
         // explicit dense NPU verification enabled for other workloads.
         let npu_active = eng.plan.desc.num_loops < 2 && eng.npu_dense_verify_active(n);

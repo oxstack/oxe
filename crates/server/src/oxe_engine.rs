@@ -1335,8 +1335,8 @@ fn dspark_defer_prefill() -> bool {
 }
 
 /// Cap on lazily queued prompt taps before flushing older chunks so multi-10K prompts stay
-/// bounded in RAM while keeping the final prompt tail deferred past Token #1.
-const DSPARK_DEFER_MAX_TOKENS: usize = 2048;
+/// bounded in RAM while keeping chunked 2K–4K prompts deferred past Token #1.
+const DSPARK_DEFER_MAX_TOKENS: usize = 4096;
 
 // Device routing can depend on either pool width. Preserve both in the key.
 #[cfg(feature = "npu-prefill")]
@@ -1573,14 +1573,22 @@ fn dflash2_prefill_batched(
     let defer_cap = DSPARK_DEFER_MAX_TOKENS.min(max_ctx);
     if tokens.len() > max_ctx {
         let skip = tokens.len() - max_ctx;
-        d.model
-            .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+        if dspark_defer_prefill() && d.model.kv_len() == p0 {
+            d.model
+                .queue_target_features(&tapped[skip * tap_dim..], p0 + skip, max_ctx);
+        } else {
+            d.model
+                .push_target_features(team, &tapped[skip * tap_dim..], p0 + skip, max_ctx);
+        }
     } else if dspark_defer_prefill() && d.model.kv_len() == p0 {
         let cur_pending = d
             .model
             .kv_len()
             .saturating_sub(d.model.materialized_kv_len());
-        if cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
+        // When defer_cap == max_ctx, queue_target_features already drops
+        // out-of-window prefix taps in O(1); flushing them before dropping
+        // wasted ~1s on prompts > 2048 tokens (chunked ubatch prefill).
+        if defer_cap < max_ctx && cur_pending > 0 && cur_pending + tokens.len() > defer_cap {
             d.model.flush_pending(team);
         }
         d.model.queue_target_features(tapped, p0, tokens.len());
@@ -1870,8 +1878,9 @@ impl OxeEngine {
             return false;
         }
         let prefer_wide = self.fixed_dspark_target()
-            && self.eng.is_fast_mode()
-            && (self.eng.relax_delta() == 0. || self.eng.pruned_copy_active());
+            && (!self.eng.is_fast_mode()
+                || self.eng.relax_delta() == 0.
+                || self.eng.pruned_copy_active());
         if let Some(d) = &mut self.dspark {
             if !d.sam_enabled || d.model.kv_len() != p {
                 return false;
@@ -1917,8 +1926,10 @@ impl OxeEngine {
             }) else {
                 return false;
             };
-            if match_len < 8 && d.neural_round() {
-                // Keep the buffer alive through this round's neural forward.
+            if match_len < 6 && d.neural_round() {
+                // Keep tiny probes (< 6 tokens) alive through this round's neural forward;
+                // standard WorkspaceSam matches (>= 6 tokens) bypass immediately so warm
+                // edit replay does not burn two neural rounds before locking on.
                 *deferred = Some((copy_src, match_len));
                 return false;
             }
@@ -1942,8 +1953,13 @@ impl OxeEngine {
             let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
-            d.copy_survivals
-                .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
+            if !d
+                .copy_survivals
+                .is_high_confidence_exact(copy_src, match_len)
+            {
+                d.copy_survivals
+                    .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
+            }
             let t1 = std::time::Instant::now();
             let vteam =
                 self.eng
@@ -2100,7 +2116,21 @@ impl OxeEngine {
                 && d.sam.len() == p
                 && rows > 16
                 && cfg!(target_os = "linux");
-            let live = if ramp && live_turbo && d.sam.len() == p {
+            // Prefer a wide WorkspaceSam verbatim continuation before LiveSam
+            // on turbo edit replay so shorter live occurrences cannot trigger
+            // false rejections on warm edits (including the initial unlock step).
+            let burst_cap = if wide { rows - 1 } else { sam_k_max };
+            let burst = ramp
+                && d.sam.len() == p
+                && wide_workspace_copy(
+                    d.sam.tokens(),
+                    self.sam_scope.as_ref(),
+                    token,
+                    burst_cap,
+                    &mut self.ws_sam_draft_buf,
+                )
+                && self.ws_sam_draft_buf.len() >= if wide { 16 } else { 4 };
+            let live = if !burst && ramp && live_turbo && d.sam.len() == p {
                 // An adjacent live match can point at a different occurrence.
                 // Require evidence for the wider continuation on short edits.
                 let min_match = if locked && p < 256 && is_linux_m2() {
@@ -2108,30 +2138,27 @@ impl OxeEngine {
                 } else {
                     live_min_match
                 };
+                let live_k_max = if wide {
+                    rows - 1
+                } else if !locked && sched::is_snapdragon() {
+                    sam_k_max.min(7)
+                } else {
+                    sam_k_max
+                };
                 d.sam.try_draft_with_match_len(
                     token,
                     min_match,
                     4,
-                    if wide { rows - 1 } else { sam_k_max },
+                    live_k_max,
                     &mut self.ws_sam_draft_buf,
                 )
             } else {
                 None
             };
-            let burst = live.is_none()
-                && wide
-                && wide_workspace_copy(
-                    d.sam.tokens(),
-                    self.sam_scope.as_ref(),
-                    token,
-                    rows - 1,
-                    &mut self.ws_sam_draft_buf,
-                )
-                && self.ws_sam_draft_buf.len() >= 16;
-            let Some((copy_src, match_len)) = (if let Some(len) = live {
-                Some((model::dflash::LinearCopySource::LiveSam, len))
-            } else if burst {
+            let Some((copy_src, match_len)) = (if burst {
                 Some((model::dflash::LinearCopySource::WorkspaceSam, 32))
+            } else if let Some(len) = live {
+                Some((model::dflash::LinearCopySource::LiveSam, len))
             } else if let Some(block) = triple {
                 if sam_k_max < block.len() - 1 {
                     return false;
@@ -2206,8 +2233,13 @@ impl OxeEngine {
                 // verifier. Truncate the proposal before indexing lane arrays.
                 k = k.min(sam_k_max);
                 n = k + 1;
-                d.copy_survivals
-                    .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
+                if !d
+                    .copy_survivals
+                    .is_high_confidence_exact(copy_src, match_len)
+                {
+                    d.copy_survivals
+                        .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
+                }
                 let (ids, active) = self.eng.verify_copy(vteam, &vt[..n], &surv[..n]);
                 g[..active].copy_from_slice(&ids[..active]);
                 active
@@ -5084,7 +5116,7 @@ impl Engine for OxeEngine {
         short_draft_budget(
             n.saturating_sub(offered),
             a.saturating_sub(accepted),
-            self.turbo_copy.is_some(),
+            self.turbo_copy.is_some() && !sched::is_snapdragon(),
         )
     }
     fn spec_max_depth(&self) -> usize {
@@ -6151,7 +6183,22 @@ impl OxeEngine {
             FastMode::NearLossless(cfg) => {
                 let caller_moe_min_k = cfg.moe_min_k;
                 let mut cfg = cfg.for_router(self.eng.plan.desc.n_expert_used);
-                let fixed = !cfg.turbo && self.fixed_dspark_target();
+                let fixed = !cfg.turbo
+                    && self.fixed_dspark_target()
+                    && !(sched::is_snapdragon() && !crate::cpu_pools::x1_elite());
+                if self.fixed_dspark_target()
+                    && sched::is_snapdragon()
+                    && !crate::cpu_pools::x1_elite()
+                {
+                    // Preserve full mid-attention chunks on 2k prompts across :fast and :turbo,
+                    // and moderate :turbo pruning/relaxation so acceptance stays high on X Plus.
+                    cfg.fattn_mid_chunks = 0;
+                    if cfg.turbo {
+                        cfg.moe_prune_tau = cfg.moe_prune_tau.min(0.06);
+                        cfg.moe_prune_tau_solo = cfg.moe_prune_tau_solo.min(0.08);
+                        cfg.relax_delta = cfg.relax_delta.min(0.85);
+                    }
+                }
                 // Preserve the router tail on eight-worker device DSpark.
                 // Aggressive pruning loses edit proposals and can exceed
                 // the per-row shadow KL budget even with matching winners.

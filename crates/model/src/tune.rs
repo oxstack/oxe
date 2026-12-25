@@ -408,10 +408,10 @@ pub fn pools(path: &Path, decode: &[usize], prefill: &[usize]) -> Result<[usize;
         .collect::<Option<Vec<_>>>()
         .and_then(|v| v.into_iter().max())
         .or_else(|| {
-            // Some X Elite kernels omit all cache indices. Use a conservative
-            // rotation budget covering all clusters, only on a known SoC.
+            // Some Snapdragon X1 Linux kernels omit sysfs cache size files.
+            // Use a conservative rotation budget covering all clusters on known X1 SoCs.
             let dt = fs::read("/sys/firmware/devicetree/base/compatible").ok()?;
-            crate::weights::is_x1_elite(&dt).then_some(48 << 20)
+            x1_fallback_llc(&dt)
         })
         .ok_or("unknown LLC")?;
     let bytes = rotation(max_llc).ok_or("rotation exceeds tuning budget")?;
@@ -648,4 +648,38 @@ pub fn overlay_eligible(path: &Path, folder: &fitq::container_v2::Folder) -> Res
         }
     }
     Ok(candidate < baseline)
+}
+
+fn x1_fallback_llc(compatible: &[u8]) -> Option<usize> {
+    if crate::weights::is_x1_elite(compatible)
+        || compatible.split(|&b| b == 0).any(|s| s == b"qcom,x1p64100")
+    {
+        Some(48 << 20)
+    } else if compatible.split(|&b| b == 0).any(|s| s == b"qcom,x1p42100") {
+        Some(32 << 20)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod x1_llc_tests {
+    use super::x1_fallback_llc;
+
+    #[test]
+    fn x1_fallback_llc_covers_elite_and_plus() {
+        assert_eq!(
+            x1_fallback_llc(b"vendor,board\0qcom,x1e80100\0"),
+            Some(48 << 20)
+        );
+        assert_eq!(
+            x1_fallback_llc(b"vendor,board\0qcom,x1p64100\0"),
+            Some(48 << 20)
+        );
+        assert_eq!(
+            x1_fallback_llc(b"vendor,board\0qcom,x1p42100\0"),
+            Some(32 << 20)
+        );
+        assert_eq!(x1_fallback_llc(b"vendor,other\0"), None);
+    }
 }

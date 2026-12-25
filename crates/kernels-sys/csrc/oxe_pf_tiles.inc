@@ -347,9 +347,10 @@ extern "C" {
 // Drop-in for ggml_gemm_q4_K_8x8_q8_K (same arguments, same bits).
 void oxe_pf_gemm_q4_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 #ifdef KERNELS_SYS_WAVE11
-    // Keep the original cutovers for short reductions. Wider projections
-    // can amortize the alternate tile across more blocks.
-    if (nr == 64 || (n > 2048 && nr >= 8 && nr % 8 == 0)) {
+    // Keep the original cutovers for short reductions and large prefill batches.
+    // On Snapdragon Oryon, the alternate Wave 11 tile wins +1.5..+11.3% for
+    // nr <= 192 at n > 2048, while the original tile wins +1.7..+2.1% at nr = 2048.
+    if (nr == 64 || (n > 2048 && nr >= 8 && nr <= 192 && nr % 8 == 0)) {
         oxe_pf_gemm_q45_run<false, true>(n, s, bs, vx, vy, nr, nc);
         return;
     }
