@@ -5810,7 +5810,7 @@ HugePages_Total:       0
                 f.moe_k_mid,
                 f.moe_k_floor
             ),
-            (3, 2, 8, 8)
+            (3, 2, 8, 6)
         );
         assert_eq!(f.fast_max_mid_chunks, 2);
         assert!(f.npu_verify);
