@@ -116,11 +116,6 @@ def run(args, arm, resident_arms=None):
 
     def request(case, prompt, *, cool=True, completion=False):
         long_prompt = case == "4K" or case.startswith("screen-")
-        deadline = time.monotonic() + 180
-        while cool and temperature() > (args.launch_mc if long_prompt else args.decode_mc):
-            if time.monotonic() > deadline:
-                raise TimeoutError("cooldown")
-            time.sleep(0.1)
         alias = "lab" if case == "prime" or arm in ("plain", "strict") else "lab:" + arm
         body = dict(messages=[dict(role="user", content=prompt)], model=alias,
                     cache_prompt=case == "warm", max_tokens=96, temperature=0.,
@@ -132,7 +127,15 @@ def run(args, arm, resident_arms=None):
                                      {"Content-Type": "application/json", "X-Oxe-Session": session})
         before = metrics()
         start_vm = swap_snapshot()
+        # Use the same sample for the launch gate and the recorded
+        # temperature. Preparing the request can cross a sensor update.
+        deadline = time.monotonic() + 180
         peak = start_mc = temperature()
+        while cool and start_mc > (args.launch_mc if long_prompt else args.decode_mc):
+            if time.monotonic() > deadline:
+                raise TimeoutError("cooldown")
+            time.sleep(0.1)
+            peak = start_mc = temperature()
         done = threading.Event()
 
         # Record busy efficiency CPUs from per-thread execution time. Ignore

@@ -77,7 +77,7 @@ pub(crate) struct Controller {
     curves: [[Curve; 2]; 2],
     copy: bool,
     short_dspark: bool,
-    relaxed: bool,
+    fixed_fast: bool,
     full_hit: bool,
     planner: crate::spec_cost::Planner,
 }
@@ -103,14 +103,10 @@ impl Controller {
             && engine.neural_copy_rounds().is_some())
         .then(|| {
             Box::new(Self {
-                // On the short Linux M2 DSpark path, fast uses a fixed
-                // router and requires exact token matches. Price its
-                // proposals like strict. Only turbo relaxes acceptance.
-                relaxed: if short_dspark && sched::is_linux_m2() {
-                    params.fast_mode.is_turbo()
-                } else {
-                    params.fast_mode.is_fast()
-                },
+                fixed_fast: short_dspark
+                    && params.fast_mode.is_fast()
+                    && !params.fast_mode.is_turbo()
+                    && sched::is_linux_m2(),
                 short_dspark,
                 ..Self::default()
             })
@@ -136,10 +132,12 @@ impl Controller {
         if cap == 0 {
             return 0;
         }
-        // Keep productive relaxed blocks below the wide tree threshold.
+        // Keep a productive fixed-router fast continuation within one
+        // four-row tile (anchor + three). With relaxed turbo acceptance,
+        // the measured curve handles changes in proposal survival better.
         // A miss immediately returns control to the measured cost curve.
-        if self.short_dspark && self.relaxed && self.full_hit && past < 256 {
-            return cap.min(4);
+        if self.fixed_fast && self.full_hit && past < 256 {
+            return cap.min(3);
         }
         if self.planner.probe() {
             self.planner.rounds += 1;
@@ -204,14 +202,14 @@ mod tests {
     #[test]
     fn short_dspark_copy_bounds_the_next_probe() {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
-        for (relaxed, copy, past, expected) in [
+        for (short_dspark, copy, past, expected) in [
             (true, true, 255, 5),
             (true, false, 255, 7),
             (false, true, 255, 7),
             (true, true, 256, 7),
         ] {
             let mut c = Controller {
-                short_dspark: relaxed,
+                short_dspark,
                 ..Controller::default()
             };
             c.plain(10.);
@@ -220,16 +218,16 @@ mod tests {
         }
     }
     #[test]
-    fn short_relaxed_retains_productive_depth_until_a_miss() {
+    fn short_fixed_fast_retains_productive_depth_until_a_miss() {
         let engine = crate::engine::StubEngine::new(4096, 32, 1, vec![2, 3]);
         let mut c = Controller {
             short_dspark: true,
-            relaxed: true,
+            fixed_fast: true,
             ..Controller::default()
         };
         c.plain(10.);
         c.observe(50, false, 3, 3, 3, 10.);
-        assert_eq!(c.priced(7, 54, &engine), 4);
+        assert_eq!(c.priced(7, 54, &engine), 3);
         assert_eq!(c.priced(2, 54, &engine), 2);
         c.observe(54, false, 5, 5, 4, 10.);
         // A neural miss reopens the unobserved full-width probe.
