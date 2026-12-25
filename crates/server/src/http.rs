@@ -854,8 +854,9 @@ async fn try_handle_json_schema_request<E: Engine>(
     }
     let snapshot_keep = snapshot_keep && !gp.ephemeral;
     if !gp.ephemeral {
-        gp.session = session;
+        gp.session.clone_from(&session);
     }
+    let ephemeral = gp.ephemeral;
     gp.snap_keep = snapshot_keep;
     gp.turn_kind = turn_kind
         .map(crate::service::ledger_label)
@@ -919,21 +920,26 @@ async fn try_handle_json_schema_request<E: Engine>(
             fingerprint,
         };
         let probs = gp.n_probs > 0;
-        return Some(
-            crate::service::run_choices(&st, prompt, gp, choices, |r| {
-                let msg = chat::ChatMsg {
-                    content: r.text.clone(),
-                    ..Default::default()
-                };
-                Ok(crate::api::chat_response(&meta, &msg, r, probs, post))
-            })
-            .await,
-        );
+        let reply = crate::service::run_choices(&st, prompt, gp, choices, |r| {
+            let msg = chat::ChatMsg {
+                content: r.text.clone(),
+                ..Default::default()
+            };
+            Ok(crate::api::chat_response(&meta, &msg, r, probs, post))
+        })
+        .await;
+        if !ephemeral && matches!(reply, Reply::Json(200, _)) {
+            crate::service::spawn_persist(&st, session, req_no);
+        }
+        return Some(reply);
     }
     if !stream {
         let res = crate::service::run_final(&st, prompt, gp.clone(), digest).await;
         return Some(match res {
             Ok(r) => {
+                if !ephemeral && r.timings.resume_src != "memo" {
+                    crate::service::spawn_persist(&st, session, req_no);
+                }
                 if is_chat {
                     let meta = crate::api::ChatMeta {
                         id: format!("chatcmpl-{}", crate::api::random_hex()),
@@ -984,23 +990,10 @@ async fn try_handle_json_schema_request<E: Engine>(
 
     let work = Arc::new(st.begin_work());
     let (tx, rx) = mpsc::channel::<String>(256);
-    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    gp.cancel = Some(cancel_flag.clone());
-    let done_notify = Arc::new(tokio::sync::Notify::new());
-    {
-        let done_bg = done_notify.clone();
-        let tx_bg = tx.clone();
-        let flag_bg = cancel_flag.clone();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = done_bg.notified() => {}
-                _ = tx_bg.closed() => {
-                    flag_bg.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-        });
-    }
+    let cancel_guard = crate::service::cancel_on_close(&mut gp, &tx);
+    let progress = Arc::new(crate::generate::Progress::default());
+    gp.progress = Some(progress.clone());
+    crate::service::spawn_keepalive(&tx, progress.clone(), st.sse_keepalive);
 
     let meta = crate::api::ChatMeta {
         id: format!("chatcmpl-{}", crate::api::random_hex()),
@@ -1012,13 +1005,7 @@ async fn try_handle_json_schema_request<E: Engine>(
     let n_prompt = prompt.len();
     let stall = st.stream_stall;
     tokio::spawn(async move {
-        struct NotifyOnDrop(Arc<tokio::sync::Notify>);
-        impl Drop for NotifyOnDrop {
-            fn drop(&mut self) {
-                self.0.notify_one();
-            }
-        }
-        let _cancel_guard = NotifyOnDrop(done_notify);
+        let _cancel_guard = cancel_guard;
         if is_chat
             && !matches!(
                 tokio::time::timeout(stall, tx.send(fast_sse.sse_role_chunk())).await,
@@ -1040,39 +1027,46 @@ async fn try_handle_json_schema_request<E: Engine>(
         let probs_sent2 = probs_sent.clone();
         let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let bytes = sent.clone();
-        let res = run_structured_blocking(st, work.clone(), prompt, gp.clone(), move |part| {
-            if part.text.is_empty() && part.probs.is_empty() {
-                return true;
-            }
-            bytes.fetch_add(part.text.len(), std::sync::atomic::Ordering::Relaxed);
-            probs_sent2.fetch_add(part.probs.len(), std::sync::atomic::Ordering::Relaxed);
-            let frame = if is_chat {
-                if want_logprobs && !part.probs.is_empty() {
-                    let mut chunk = crate::api::chat_chunk(
-                        &meta_cb,
-                        serde_json::json!({"content": part.text}),
-                        None,
-                    );
-                    attach_chat_logprobs(&mut chunk, &part.probs, post);
-                    format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap())
-                } else {
-                    fast_sse2.sse_text_delta("", &part.text)
+        let res =
+            run_structured_blocking(st.clone(), work.clone(), prompt, gp.clone(), move |part| {
+                progress
+                    .decoding
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                if part.text.is_empty() && part.probs.is_empty() {
+                    return true;
                 }
-            } else {
-                let j = crate::api::completion_partial(
-                    &part.text,
-                    part.n_decoded,
-                    n_prompt,
-                    &part.probs,
-                    post,
-                );
-                format!("data: {}\n\n", serde_json::to_string(&j).unwrap())
-            };
-            crate::service::send_frame(&tx2, frame, stall)
-        })
-        .await;
+                bytes.fetch_add(part.text.len(), std::sync::atomic::Ordering::Relaxed);
+                probs_sent2.fetch_add(part.probs.len(), std::sync::atomic::Ordering::Relaxed);
+                let frame = if is_chat {
+                    if want_logprobs && !part.probs.is_empty() {
+                        let mut chunk = crate::api::chat_chunk(
+                            &meta_cb,
+                            serde_json::json!({"content": part.text}),
+                            None,
+                        );
+                        attach_chat_logprobs(&mut chunk, &part.probs, post);
+                        format!("data: {}\n\n", serde_json::to_string(&chunk).unwrap())
+                    } else {
+                        fast_sse2.sse_text_delta("", &part.text)
+                    }
+                } else {
+                    let j = crate::api::completion_partial(
+                        &part.text,
+                        part.n_decoded,
+                        n_prompt,
+                        &part.probs,
+                        post,
+                    );
+                    format!("data: {}\n\n", serde_json::to_string(&j).unwrap())
+                };
+                crate::service::send_frame(&tx2, frame, stall)
+            })
+            .await;
         match res {
             Ok(r) => {
+                if !ephemeral && r.timings.resume_src != "memo" {
+                    crate::service::spawn_persist(&st, session, req_no);
+                }
                 let sent_n = probs_sent
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .min(r.probs.len());
@@ -1173,9 +1167,11 @@ fn hibernate_requires_configured_bearer_even_on_open_listener() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn structured_stream_registers_work_before_first_poll() {
+async fn structured_stream_registers_work_and_sends_prefill_keepalives() {
+    use std::time::Duration;
     let st =
-        crate::tests_long_append::slow_state(std::time::Duration::ZERO, std::time::Duration::ZERO);
+        crate::tests_long_append::slow_state(Duration::from_millis(2), Duration::from_millis(1));
+    st.lock_worker().engine.decode_sleep = Duration::from_millis(10);
     let body = serde_json::json!({
         "messages": [{"role":"user","content":"hi"}],
         "stream": true, "max_tokens": 8,
@@ -1198,8 +1194,64 @@ async fn structured_stream_registers_work_before_first_poll() {
         panic!("expected a structured stream")
     };
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 1);
-    while rx.recv().await.is_some() {}
+    let mut keepalive = false;
+    let mut decoded = false;
+    while let Some(frame) = rx.recv().await {
+        if frame.starts_with(": ") {
+            assert!(
+                !decoded,
+                "structured stream sent a keepalive after decode: {frame}"
+            );
+            keepalive = true;
+        } else if let Some(json) = frame.strip_prefix("data: ") {
+            decoded |= serde_json::from_str::<serde_json::Value>(json).is_ok_and(|value| {
+                value
+                    .pointer("/choices/0/delta/content")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+            });
+        }
+    }
+    assert!(keepalive, "structured stream sent no prefill keepalive");
+    assert!(decoded, "structured stream sent no decoded content");
     assert_eq!(st.work.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn structured_requests_schedule_persistence_only_for_live_sessions() {
+    use std::time::Duration;
+    for (stream, ephemeral) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut st = crate::tests_long_append::slow_state(Duration::ZERO, Duration::ZERO);
+        Arc::get_mut(&mut st).unwrap().state_cache = true;
+        let body = serde_json::json!({
+            "prompt": "hello",
+            "max_tokens": 8,
+            "stream": stream,
+            "response_format": {"type":"json_schema","json_schema":{"schema":{"type":"string"}}}
+        });
+        let reply = try_handle_json_schema_request(
+            st.clone(),
+            "/v1/completions",
+            &serde_json::to_vec(&body).unwrap(),
+            Some("structured-test".into()),
+            ephemeral,
+            None,
+            Tenant::KeyHash(1),
+            false,
+            None,
+            None,
+        )
+        .await;
+        match reply {
+            Some(Reply::Json(200, _)) if !stream => {}
+            Some(Reply::Stream(mut rx)) if stream => while rx.recv().await.is_some() {},
+            Some(Reply::Json(status, body)) => {
+                panic!("structured request failed ({status}): {body}")
+            }
+            _ => panic!("unexpected structured response"),
+        }
+        assert_eq!(st.persist.lock().unwrap().is_some(), !ephemeral);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

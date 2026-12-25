@@ -65,7 +65,6 @@ SDK_NAME = re.compile(
 # Directory components that only a vendored SDK creates.
 SDK_DIRS = {'ggml-hexagon', 'hexagon-sdk', 'hexagon_sdk', 'qairt'}
 
-TEXT_SNIFF = 8000  # bytes read from a candidate before the text checks
 
 
 def tracked_files(root: Path) -> list[Path]:
@@ -92,7 +91,7 @@ def secret_hits(root: Path, files: list[Path]) -> list[str]:
         if rel in SECRET_ALLOWLIST:
             continue
         try:
-            data = path.read_bytes()[:TEXT_SNIFF]
+            data = path.read_bytes()
         except OSError as error:
             hits.append(f'{rel}: unreadable ({error})')
             continue

@@ -7023,14 +7023,37 @@ mod imp {
     // SAFETY: External callers hold `&mut VkGqaAttn` (or synchronize via the global `Mutex`).
     unsafe impl Send for VkGqaAttn {}
 
+    const VK_TIMEOUT: i32 = 2;
+    const VK_ERROR_DEVICE_LOST: i32 = -4;
+
+    unsafe fn wait_for_dispatch(f: &VkFns, dev: VkDevice, fence: VkFence) -> i32 {
+        let rc = (f.vkWaitForFences)(dev, 1, &fence, 1, 10_000_000_000);
+        if rc == VK_TIMEOUT {
+            eprintln!(
+                "vk-attn: dispatch fence timed out, waiting for GPU before releasing resources"
+            );
+            (f.vkWaitForFences)(dev, 1, &fence, 1, u64::MAX)
+        } else {
+            rc
+        }
+    }
+
     impl Drop for VkGqaAttn {
         fn drop(&mut self) {
             unsafe {
                 for s in &mut self.slots {
                     if s.in_flight {
-                        let _ = (self.f.vkWaitForFences)(self.dev, 1, &s.fence, 1, 10_000_000_000);
+                        let rc = wait_for_dispatch(&self.f, self.dev, s.fence);
+                        if !matches!(rc, 0 | VK_ERROR_DEVICE_LOST) {
+                            eprintln!(
+                                "vk-attn: retaining resources after failed fence wait ({rc})"
+                            );
+                            return;
+                        }
                         s.in_flight = false;
                     }
+                }
+                for s in &mut self.slots {
                     for hb in s.mt_zc_bufs.drain(..) {
                         hb.destroy(&self.f, self.dev);
                     }
@@ -8174,7 +8197,10 @@ mod imp {
                 return Ok(());
             }
             let fence = self.slots[slot].fence;
-            let rc = (self.f.vkWaitForFences)(self.dev, 1, &fence, 1, 10_000_000_000);
+            let rc = wait_for_dispatch(&self.f, self.dev, fence);
+            if !matches!(rc, 0 | VK_ERROR_DEVICE_LOST) {
+                return Err(format!("vk-attn: vkWaitForFences failed ({rc})"));
+            }
             self.slots[slot].in_flight = false;
             self.destroy_slot_zc_bufs(slot);
             if rc != 0 {

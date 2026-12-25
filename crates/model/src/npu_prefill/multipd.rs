@@ -255,6 +255,44 @@ pub(super) fn session_attempts(
 }
 
 #[cfg(any(feature = "npu-device", test))]
+pub(super) fn snap_mini_attempts(
+    budget: Option<usize>,
+    w4a8: bool,
+    full_hot: Option<bool>,
+    mirror_bytes: Option<usize>,
+) -> impl Iterator<Item = usize> {
+    let (pd_cap, max_sessions) = match (w4a8, full_hot) {
+        (true, Some(false)) => (2000 << 20, 3),
+        (true, _) => (2000 << 20, 4),
+        (false, Some(true)) => (3200 << 20, 4),
+        (false, _) => (3200 << 20, 2),
+    };
+    session_attempts_with_pd_cap(budget, max_sessions, mirror_bytes, pd_cap)
+}
+
+#[test]
+fn snap_mini_full_hot_override_respects_budget_and_defaults() {
+    let budget = Some(12800 << 20);
+    for (w4a8, full_hot, expected) in [
+        (true, None, 4),
+        (true, Some(false), 3),
+        (true, Some(true), 4),
+        (false, None, 2),
+        (false, Some(false), 2),
+        (false, Some(true), 4),
+    ] {
+        assert_eq!(
+            snap_mini_attempts(budget, w4a8, full_hot, None).next(),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        snap_mini_attempts(Some(6500 << 20), false, Some(true), None).next(),
+        Some(2)
+    );
+}
+
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn session_attempts_with_pd_cap(
     budget: Option<usize>,
     max_sessions: usize,

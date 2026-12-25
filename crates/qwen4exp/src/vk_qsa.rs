@@ -4502,11 +4502,30 @@ mod imp {
     unsafe impl Send for Qwen4VkQsa {}
     unsafe impl Sync for Qwen4VkQsa {}
 
+    const VK_TIMEOUT: i32 = 2;
+    const VK_ERROR_DEVICE_LOST: i32 = -4;
+
+    unsafe fn wait_for_dispatch(f: &VkFns, dev: VkDevice, fence: VkFence) -> i32 {
+        let rc = (f.vkWaitForFences)(dev, 1, &fence, 1, 10_000_000_000);
+        if rc == VK_TIMEOUT {
+            eprintln!(
+                "vk-qsa: dispatch fence timed out, waiting for GPU before releasing resources"
+            );
+            (f.vkWaitForFences)(dev, 1, &fence, 1, u64::MAX)
+        } else {
+            rc
+        }
+    }
+
     impl Drop for Qwen4VkQsa {
         fn drop(&mut self) {
             unsafe {
                 if self.in_flight.load(Ordering::Acquire) {
-                    let _ = (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 10_000_000_000);
+                    let rc = wait_for_dispatch(&self.f, self.dev, self.fence);
+                    if !matches!(rc, 0 | VK_ERROR_DEVICE_LOST) {
+                        eprintln!("vk-qsa: retaining resources after failed fence wait ({rc})");
+                        return;
+                    }
                     self.in_flight.store(false, Ordering::Release);
                 }
                 for hb in (*self.in_flight_zc.get()).drain(..) {
@@ -5768,7 +5787,10 @@ mod imp {
         }
 
         unsafe fn wait_fence(&self) -> Result<(), String> {
-            let rc = (self.f.vkWaitForFences)(self.dev, 1, &self.fence, 1, 10_000_000_000);
+            let rc = wait_for_dispatch(&self.f, self.dev, self.fence);
+            if !matches!(rc, 0 | VK_ERROR_DEVICE_LOST) {
+                return Err(format!("vk-qsa: vkWaitForFences failed ({rc})"));
+            }
             self.in_flight.store(false, Ordering::Release);
             self.destroy_in_flight_zc();
             if rc != 0 {

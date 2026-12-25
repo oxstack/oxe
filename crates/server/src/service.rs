@@ -2602,7 +2602,7 @@ fn flush_staged<E: Engine>(
 /// CACHE-PERFECT P2: write the live state to the state store after the reply (off the request
 /// path, in the client's idle gap). A newer request preempts it between blocks; what was written
 /// stays valid, the next reply writes the rest.
-fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no: u64) {
+pub(crate) fn spawn_persist<E: Engine>(st: &Arc<State<E>>, session: Option<String>, req_no: u64) {
     if !st.state_cache {
         return;
     }
@@ -2893,7 +2893,11 @@ pub fn keepalive_comment(pr: &Progress, elapsed: std::time::Duration) -> String 
 /// need a generous setting (the lab's client overlay sets 3600 s). Stops at the first decoded token (`decoding`), when the response
 /// ends (a weak sender: it never keeps the stream open) or when the client is gone; never blocks
 /// the generation (a full channel just skips a tick).
-fn spawn_keepalive(tx: &mpsc::Sender<String>, pr: Arc<Progress>, every: std::time::Duration) {
+pub(crate) fn spawn_keepalive(
+    tx: &mpsc::Sender<String>,
+    pr: Arc<Progress>,
+    every: std::time::Duration,
+) {
     if every.is_zero() {
         return;
     }
@@ -2926,7 +2930,7 @@ fn spawn_keepalive(tx: &mpsc::Sender<String>, pr: Arc<Progress>, every: std::tim
 
 /// Guard that stops [`cancel_on_close`]'s event-driven watcher as soon as the stream task ends,
 /// ensuring its cloned `Sender` is dropped immediately so the client observes EOF.
-struct CancelGuard(Arc<tokio::sync::Notify>);
+pub(crate) struct CancelGuard(Arc<tokio::sync::Notify>);
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
@@ -2936,7 +2940,7 @@ impl Drop for CancelGuard {
 
 /// Streams: cancel immediately (event-driven via `tx.closed()`, zero 100 ms polling!) when the
 /// client's end of the SSE channel is dropped, including while the prompt is still prefilling.
-fn cancel_on_close(gp: &mut GenParams, tx: &mpsc::Sender<String>) -> CancelGuard {
+pub(crate) fn cancel_on_close(gp: &mut GenParams, tx: &mpsc::Sender<String>) -> CancelGuard {
     let flag = Arc::new(AtomicBool::new(false));
     gp.cancel = Some(flag.clone());
     let done = Arc::new(tokio::sync::Notify::new());
