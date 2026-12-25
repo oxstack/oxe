@@ -50,8 +50,16 @@ six oxe_cpm5_down_q6k_k512_1,1
     add x7,x7,#128
 .endm
 
-OXE_FUNC_BEGIN(oxe_cpm5_down_q6k_k512_2)
-OXE_SYM(oxe_cpm5_down_q6k_k512_2):
+.macro scale6 a,b,c
+    fmul v\a\().4s,v\a\().4s,v1.4s
+    scvtf v\b\().4s,v\b\().4s,#2
+    fmul v\b\().4s,v\b\().4s,v\a\().4s
+    fadd v\c\().4s,v\c\().4s,v\b\().4s
+.endm
+
+.macro down6_2 name
+OXE_FUNC_BEGIN(\name)
+OXE_SYM(\name):
     stp d8,d9,[sp,#-64]!
     stp d10,d11,[sp,#16]
     stp d12,d13,[sp,#32]
@@ -95,12 +103,6 @@ OXE_SYM(oxe_cpm5_down_q6k_k512_2):
     zip2 v5.4s,v2.4s,v2.4s
     zip1 v6.4s,v3.4s,v3.4s
     zip2 v7.4s,v3.4s,v3.4s
-.macro scale6 a,b,c
-    fmul v\a\().4s,v\a\().4s,v1.4s
-    scvtf v\b\().4s,v\b\().4s,#2
-    fmul v\b\().4s,v\b\().4s,v\a\().4s
-    fadd v\c\().4s,v\c\().4s,v\b\().4s
-.endm
     scale6 4,12,8
     scale6 5,13,9
     scale6 6,14,10
@@ -122,7 +124,9 @@ OXE_SYM(oxe_cpm5_down_q6k_k512_2):
     ldp d14,d15,[sp,#48]
     ldp d8,d9,[sp],#64
     ret
-OXE_FUNC_END(oxe_cpm5_down_q6k_k512_2)
+OXE_FUNC_END(\name)
+.endm
+down6_2 oxe_cpm5_down_q6k_k512_2
 
 // More than one pair: amortize the unpack across independent SMMLAs.
 // Process two rows at a time, retaining the first block's FP32 results
@@ -747,5 +751,10 @@ asymmetric oxe_cpm5_down_q4k_k512_1_keep,4,1
 six oxe_cpm5_down_q6k_k512_1_keep,1
 whole oxe_cpm5_exp_q444_1_keep,oxe_cpm5_down_q4k_k512_1_keep,1,0,oxe_w10_gu4
 whole oxe_cpm5_exp_q446_1_keep,oxe_cpm5_down_q6k_k512_1_keep,1,0,oxe_w10_gu4
+down6_2 oxe_cpm5_down_q6k_k512_2_keep
+multi oxe_cpm5_down_q4k_k512_np_keep,CPM5_PAIR4,oxe_cpm5_down_q4k_k512_1_keep,1152,4
+multi oxe_cpm5_down_q6k_k512_np_keep,oxe_cpm5_down_q6k_k512_2_keep,oxe_cpm5_down_q6k_k512_1_keep,1680,6
+whole oxe_cpm5_exp_q444_2_keep,oxe_cpm5_down_q4k_k512_np_keep,2,CPM5_PAIR4,oxe_w10_gu4
+whole oxe_cpm5_exp_q446_2_keep,oxe_cpm5_down_q6k_k512_np_keep,2,oxe_cpm5_down_q6k_k512_2_keep,oxe_w10_gu4
 #endif
 OXE_STACK_NOTE

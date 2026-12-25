@@ -4211,6 +4211,29 @@ impl Qwen4Engine {
         } else {
             None
         };
+        // Drop clean single-use GGUF shard & draft read cache from pre-admission
+        // dense/MTP/DFlash2/NPU loading before sizing the expert arena so cgroup
+        // `memory.current` and `VmRSS` reflect live working set rather than stale
+        // page cache (unlocks full 256/256 residency under MemoryMax=26G / 0 B swap).
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            model.release_all_mmap_pages();
+            for shard in &weights.files {
+                // SAFETY: advisory read-only cache eviction on open shard FD.
+                unsafe {
+                    libc::posix_fadvise(shard.file().as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                }
+            }
+            if let Some(dp) = draft_model.filter(|_| use_dflash2) {
+                if let Ok(f) = std::fs::File::open(dp) {
+                    // SAFETY: advisory read-only cache eviction on draft file FD.
+                    unsafe {
+                        libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+                    }
+                }
+            }
+        }
         // On X Plus the seventh prefill worker would displace the second NVMe reader.
         let streamed_width = (sched::is_snapdragon()
             && sched::online_allowed_cpus().len() == 8
@@ -4255,13 +4278,24 @@ impl Qwen4Engine {
         } else {
             threads_batch
         };
-        let threads_prompt = prompt_width(
-            matches!(effective_npu_mode, Some("device" | "auto"))
-                && std::env::var("OXE_QWEN4_QUIET_PREFILL").as_deref() == Ok("1"),
-            threads,
-            threads_batch,
-            ctx.executor_cpus(),
-        );
+        let threads_prompt = if matches!(effective_npu_mode, Some("device" | "auto"))
+            && crate::cpu_pools::x1_elite()
+            && threads == 8
+            && (10..=11).contains(&threads_batch)
+            && std::env::var("OXE_QWEN4_QUIET_PREFILL").as_deref() != Ok("0")
+        {
+            // Keep 4K Hexagon device prefill on the optimal 8-core quiet team while
+            // letting `threads_verify = 10` accelerate wide `T >= 12` SAM/Burst-24 verify.
+            threads
+        } else {
+            prompt_width(
+                matches!(effective_npu_mode, Some("device" | "auto"))
+                    && std::env::var("OXE_QWEN4_QUIET_PREFILL").as_deref() == Ok("1"),
+                threads,
+                threads_batch,
+                ctx.executor_cpus(),
+            )
+        };
         let threads_verify = if matches!(effective_npu_mode, Some("device" | "auto"))
             && std::env::var("OXE_QWEN4_VERIFY_DECODE_TEAM").as_deref() == Ok("1")
         {
@@ -6377,7 +6411,11 @@ impl Qwen4Engine {
             self.ctx.set_verify_survival(&[]);
         }
 
-        let v_threads = active_threads(n, self.threads, self.threads_verify);
+        let v_threads = if n >= 16 && crate::cpu_pools::x1_elite() {
+            self.threads_verify
+        } else {
+            active_threads(n, self.threads, self.threads_verify)
+        };
         if let Some(ref exp) = self._experts {
             exp.reset_verify_expert_stats();
         }
@@ -7780,7 +7818,11 @@ impl Qwen4Engine {
         let mut prepared = None;
         let mut pruned = false;
 
-        let v_threads = active_threads(n, self.threads, self.threads_verify);
+        let v_threads = if n >= 16 && crate::cpu_pools::x1_elite() {
+            self.threads_verify
+        } else {
+            active_threads(n, self.threads, self.threads_verify)
+        };
         if let Some(ref exp) = self._experts {
             exp.reset_verify_expert_stats();
         }
@@ -8228,19 +8270,32 @@ impl Qwen4Engine {
                     && self.npu_active()
                     && self.threads == 8
                     && crate::cpu_pools::x1_elite();
-                let tau_solo = if xplus {
-                    cfg.moe_prune_tau_solo
-                        .min(if cfg.turbo { 0.055 } else { 0.045 })
-                } else if native_elite
-                    || self
-                        ._experts
-                        .as_ref()
-                        .is_some_and(|e| e.is_fully_resident())
-                {
-                    0.
+                let dflash2_elite =
+                    self.dflash2.is_some() && self.npu_active() && crate::cpu_pools::x1_elite();
+                let defaults = if cfg.turbo {
+                    crate::engine::FastConfig::default_turbo()
                 } else {
-                    cfg.moe_prune_tau_solo
+                    crate::engine::FastConfig::default_near_lossless()
                 };
+                let tau_solo =
+                    if dflash2_elite && cfg.moe_prune_tau_solo != defaults.moe_prune_tau_solo {
+                        cfg.moe_prune_tau_solo
+                    } else if dflash2_elite && cfg.turbo {
+                        0.075
+                    } else if xplus {
+                        cfg.moe_prune_tau_solo
+                            .min(if cfg.turbo { 0.055 } else { 0.045 })
+                    } else if native_elite
+                        || self
+                            ._experts
+                            .as_ref()
+                            .is_some_and(|e| e.is_fully_resident())
+                    {
+                        0.
+                    } else {
+                        cfg.moe_prune_tau_solo
+                    };
+                let draft_cap = if dflash2_elite { 0 } else { draft_cap };
                 // On 8-worker X Elite native MTP, keep `relax_delta = 0.0` (preserving
                 // instant exact-threshold `linear` LM-head early rejection across 248K
                 // vocab rows and 100% deterministic fresh-process outputs) and separate
@@ -8259,6 +8314,53 @@ impl Qwen4Engine {
                         (0.145f32, min_k.max(4), 2usize, 3usize, 0.0f32, base_lock)
                     } else {
                         (0.055f32, min_k.max(6), 4usize, 4usize, 0.0f32, base_lock)
+                    }
+                } else if dflash2_elite {
+                    // Preserve high DFlash2 acceptance on X Elite (v0.7.0-calibrated profile):
+                    // excessive pruning (`min_k=4, tau=0.10`) drifts target logits away from
+                    // the unpruned DFlash2 drafter and halves prose/code throughput.
+                    let base_lock = qwen4_gap_lock(
+                        cfg,
+                        std::env::var("OXE_QWEN4_TURBO_GAP_LOCK").ok().as_deref(),
+                    );
+                    if cfg.turbo {
+                        (
+                            if cfg.moe_prune_tau == defaults.moe_prune_tau {
+                                0.05
+                            } else {
+                                cfg.moe_prune_tau
+                            },
+                            if cfg.moe_min_k == defaults.moe_min_k {
+                                5
+                            } else {
+                                min_k
+                            },
+                            2,
+                            1,
+                            if cfg.relax_delta == defaults.relax_delta {
+                                1.40
+                            } else {
+                                cfg.relax_delta
+                            },
+                            base_lock,
+                        )
+                    } else {
+                        (
+                            cfg.moe_prune_tau,
+                            if cfg.moe_min_k == defaults.moe_min_k {
+                                min_k.max(6)
+                            } else {
+                                min_k
+                            },
+                            cfg.moe_edge_first,
+                            cfg.moe_edge_last,
+                            if cfg.relax_delta == defaults.relax_delta {
+                                1.05
+                            } else {
+                                cfg.relax_delta
+                            },
+                            base_lock,
+                        )
                     }
                 } else if xplus {
                     let min_k = if cfg.turbo

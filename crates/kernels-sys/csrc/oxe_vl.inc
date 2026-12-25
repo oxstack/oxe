@@ -312,16 +312,174 @@ static __attribute__((noinline)) int oxe_vl_panel(int n, float * const * s, cons
     return 1;
 }
 
+#if defined(__linux__) && defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR) && defined(OXE_VL_HAVE_Q4K)
+// Pre-pack up to 4 x 8-lane Q4_K activation tiles ONCE before walking the 512 KiB
+// weight panels across r = 0..nc (eliminates 46-92x redundant B-panel repacks at nl=17..32
+// on Oryon while keeping each 8-lane tile <= 16 KiB inside Oryon's 64 KiB L1D).
+static __attribute__((noinline)) int oxe_vl_panel_q4k_oryon(
+    int n, float * const * s, const void * vx, const void * const * y, int nl, int nc
+) {
+    const int nb = n / 256;
+    if (nl <= OXE_VL_TILE || nl > 32 || nb <= 0 || nb > 8 || (n % 256) || nc <= 0 || (nc % 8))
+        return 0;
+    if (!oxe_w6_split_quant()) return 0;
+    constexpr int MAX_TILES = 4;
+    constexpr int TILE_LANES = 8;
+    constexpr int NP = 4;
+    struct Q4Tile {
+        alignas(64) int8_t      x[8 * 4 * NP * 8 * 16];
+        alignas(64) int32_t     bsz[8 * NP * 8];
+        alignas(64) float32x4_t xd[8 * NP];
+        int m;
+    };
+    Q4Tile tiles[MAX_TILES];
+    const int ntiles = (nl + TILE_LANES - 1) / TILE_LANES;
+    for (int t = 0; t < ntiles; ++t) {
+        const int l0 = t * TILE_LANES;
+        const int m = nl - l0 < TILE_LANES ? nl - l0 : TILE_LANES;
+        tiles[t].m = m;
+        if (m == 1) continue;
+        const int np = (m + 1) / 2;
+        for (int b = 0; b < nb; ++b) {
+            for (int p = 0; p < np; ++p) {
+                const int la = l0 + 2 * p;
+                const int lb = l0 + 2 * p + 1;
+                const auto * ya = (const block_q8_K *) y[la];
+                const auto * yb = (const block_q8_K *) y[lb < nl ? lb : la];
+                const float32x2_t dab = vset_lane_f32(yb[b].d, vdup_n_f32(ya[b].d), 1);
+                tiles[t].xd[b * np + p] = vcombine_f32(dab, dab);
+                const int16x8_t ba = vpaddq_s16(vld1q_s16(ya[b].bsums), vld1q_s16(ya[b].bsums + 8));
+                const int16x8_t bb = vpaddq_s16(vld1q_s16(yb[b].bsums), vld1q_s16(yb[b].bsums + 8));
+                const int8x16_t a8 = vreinterpretq_s8_s16(ba), b8 = vreinterpretq_s8_s16(bb);
+                int32_t * bsz_dst = tiles[t].bsz + (b * np + p) * 8;
+                vst1q_s32(bsz_dst,     vreinterpretq_s32_s8(vuzp1q_s8(a8, b8)));
+                vst1q_s32(bsz_dst + 4, vreinterpretq_s32_s8(vuzp2q_s8(a8, b8)));
+                for (int sb = 0; sb < 4; ++sb) {
+                    const int8_t * qa = ya[b].qs + sb * 64;
+                    const int8_t * qb = yb[b].qs + sb * 64;
+                    int8_t * x_sb = tiles[t].x + (size_t) (b * 4 + sb) * (np * 8 * 16);
+                    for (int k = 0; k < 8; ++k) {
+                        const int idx = ((k % 4) * np + p) * 2 + k / 4;
+                        vst1q_s8(x_sb + idx * 16, oxe_vl_x(qa + 8 * k, qb + 8 * k));
+                    }
+                }
+            }
+        }
+    }
+    const size_t groups = (512 * 1024) / ((size_t) nb * sizeof(block_q4_Kx8));
+    const int step = int(groups ? groups : 1) * 8;
+    for (int r = 0; r < nc; ) {
+        const int rows = nc - r < step ? nc - r : step;
+        const auto * w = static_cast<const block_q4_Kx8 *>(vx) + (size_t) (r / 8) * nb;
+        for (int t = 0; t < ntiles; ++t) {
+            const int l0 = t * TILE_LANES;
+            const int m = tiles[t].m;
+            if (m == 1) {
+                oxe_vl_q4k_1lane_impl(n, s[l0] + r, w, y[l0], rows);
+                continue;
+            }
+            float * out[TILE_LANES];
+            for (int j = 0; j < m; ++j) out[j] = s[l0 + j] + r;
+            oxe_wide4[m - 2](w, tiles[t].x, tiles[t].xd, tiles[t].bsz, nb, rows / 8, out, m);
+        }
+        r += rows;
+    }
+    return 1;
+}
+#endif
+
+#if defined(__linux__) && defined(KERNELS_SYS_WIDE) && defined(OXE_VL_HAVE_Q6K)
+// Pre-pack up to 2 x 16-lane Q6_K activation tiles ONCE before walking the 512 KiB
+// weight panels across r = 0..nc (eliminates redundant B-panel repacks at nl=17..32).
+static __attribute__((noinline)) int oxe_vl_panel_q6k_oryon(
+    int n, float * const * s, const void * vx, const void * const * y, int nl, int nc
+) {
+    const int nb = n / 256;
+    if (nl <= OXE_VL_TILE || nl > 32 || nb <= 0 || nb > 8 || (n % 256) || nc <= 0 || (nc % 8))
+        return 0;
+    if (!oxe_w6_split_quant()) return 0;
+    constexpr int MAX_TILES = 2;
+    constexpr int NP = 8;
+    struct Q6Tile {
+        alignas(64) int8_t      x[8 * 2 * 4 * NP * 64];
+        alignas(64) float32x4_t xd[8 * NP];
+        int m;
+    };
+    Q6Tile tiles[MAX_TILES];
+    const int ntiles = (nl + OXE_VL_TILE - 1) / OXE_VL_TILE;
+    for (int t = 0; t < ntiles; ++t) {
+        const int l0 = t * OXE_VL_TILE;
+        const int m = nl - l0 < OXE_VL_TILE ? nl - l0 : OXE_VL_TILE;
+        tiles[t].m = m;
+        if (m == 1) continue;
+        const int np = (m + 1) / 2;
+        for (int b = 0; b < nb; ++b) {
+            for (int p = 0; p < np; ++p) {
+                const int la = l0 + 2 * p;
+                const int lb = l0 + 2 * p + 1;
+                const auto * ya = (const block_q8_K *) y[la];
+                const auto * yb = (const block_q8_K *) y[lb < nl ? lb : la];
+                const float32x2_t dab = vset_lane_f32(yb[b].d, vdup_n_f32(ya[b].d), 1);
+                tiles[t].xd[b * np + p] = vcombine_f32(dab, dab);
+            }
+            for (int half = 0; half < 2; ++half) {
+                for (int sb = 0; sb < 4; ++sb) {
+                    const int st0 = half * 16 + sb * 2;
+                    for (int p = 0; p < np; ++p) {
+                        const int la = l0 + 2 * p;
+                        const int lb = l0 + 2 * p + 1;
+                        const int8_t * qa = ((const block_q8_K *) y[la])[b].qs;
+                        const int8_t * qb = ((const block_q8_K *) y[lb < nl ? lb : la])[b].qs;
+                        int8_t * dst = tiles[t].x + (size_t) (((b * 2 + half) * 4 + sb) * np + p) * 64;
+                        vst1q_s8(dst +  0, oxe_vl_x(qa + 8 * st0,       qb + 8 * st0));
+                        vst1q_s8(dst + 16, oxe_vl_x(qa + 8 * (st0 + 1), qb + 8 * (st0 + 1)));
+                        vst1q_s8(dst + 32, oxe_vl_x(qa + 8 * (st0 + 8), qb + 8 * (st0 + 8)));
+                        vst1q_s8(dst + 48, oxe_vl_x(qa + 8 * (st0 + 9), qb + 8 * (st0 + 9)));
+                    }
+                }
+            }
+        }
+    }
+    const size_t groups = (512 * 1024) / ((size_t) nb * sizeof(block_q6_Kx8));
+    const int step = int(groups ? groups : 1) * 8;
+    for (int r = 0; r < nc; ) {
+        const int rows = nc - r < step ? nc - r : step;
+        const auto * w = static_cast<const block_q6_Kx8 *>(vx) + (size_t) (r / 8) * nb;
+        for (int t = 0; t < ntiles; ++t) {
+            const int l0 = t * OXE_VL_TILE;
+            const int m = tiles[t].m;
+            if (m == 1) {
+                oxe_vl_q6k_1lane_impl(n, s[l0] + r, w, y[l0], rows);
+                continue;
+            }
+            float * out[OXE_VL_TILE];
+            for (int j = 0; j < m; ++j) out[j] = s[l0 + j] + r;
+            oxe_wide6[m - 2](w, tiles[t].x, tiles[t].xd, nullptr, nb, rows / 8, out, m);
+        }
+        r += rows;
+    }
+    return 1;
+}
+#endif
+
 static int oxe_vl_wide(int type, int n, float * const * s, const void * vx, const void * const * y, int nl, int nc) {
     switch (type) {
 #ifdef OXE_VL_HAVE_Q4K
-        case 4: return oxe_vl_panel<block_q4_Kx8, 8, 256, oxe_vl_gemv_q4_K>(n, s, vx, y, nl, nc);
+        case 4:
+#if defined(__linux__) && defined(KERNELS_SYS_WIDE) && defined(KERNELS_SYS_Q4K_PAIR)
+            if (oxe_snapdragon_oryon() && oxe_vl_panel_q4k_oryon(n, s, vx, y, nl, nc)) return 1;
+#endif
+            return oxe_vl_panel<block_q4_Kx8, 8, 256, oxe_vl_gemv_q4_K>(n, s, vx, y, nl, nc);
 #endif
 #ifdef OXE_VL_HAVE_Q5K
         case 5: return oxe_vl_panel<block_q5_Kx8, 8, 256, oxe_vl_gemv_q5_K>(n, s, vx, y, nl, nc);
 #endif
 #ifdef OXE_VL_HAVE_Q6K
-        case 6: return oxe_vl_panel<block_q6_Kx8, 8, 256, oxe_vl_gemv_q6_K>(n, s, vx, y, nl, nc);
+        case 6:
+#if defined(__linux__) && defined(KERNELS_SYS_WIDE)
+            if (oxe_snapdragon_oryon() && oxe_vl_panel_q6k_oryon(n, s, vx, y, nl, nc)) return 1;
+#endif
+            return oxe_vl_panel<block_q6_Kx8, 8, 256, oxe_vl_gemv_q6_K>(n, s, vx, y, nl, nc);
 #endif
 #ifdef OXE_VL_HAVE_Q80
         case 80: return oxe_vl_panel<block_q8_0x4, 4, 32, oxe_vl_gemv_q8_0>(n, s, vx, y, nl, nc);

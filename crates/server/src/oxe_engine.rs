@@ -1919,7 +1919,7 @@ impl OxeEngine {
         {
             self.npu_prefill_identity.is_some()
                 && self.fixed_dspark_target()
-                && self.pool.nthreads() == 8
+                && self.pool.nthreads() >= 8
                 && crate::cpu_pools::x1_elite()
         }
         #[cfg(not(feature = "npu-prefill"))]
@@ -1992,6 +1992,9 @@ impl OxeEngine {
             } else {
                 d.depth.min(max_verify.saturating_sub(1))
             };
+            let relaxed_copy =
+                greedy && crate::cpu_pools::x1_elite() && self.eng.relaxed_copy_verify_active();
+            let query_k_max = sam_k_max + usize::from(relaxed_copy);
             let live_min_match = model::dflash::SAM_MIN_MATCH;
             let Some((copy_src, match_len)) = (if let Some(block) = triple {
                 if sam_k_max < block.len() - 1 {
@@ -2006,7 +2009,7 @@ impl OxeEngine {
                     d.sam.tokens(),
                     self.sam_scope.as_ref(),
                     token,
-                    sam_k_max,
+                    query_k_max,
                     &mut self.ws_sam_draft_buf,
                 )
             {
@@ -2021,7 +2024,7 @@ impl OxeEngine {
                     self.sam_scope.as_ref(),
                     &self.indent_table,
                     token,
-                    sam_k_max,
+                    query_k_max,
                     &mut self.ws_sam_draft_buf,
                 )
             }) else {
@@ -2031,14 +2034,16 @@ impl OxeEngine {
                 // Keep tiny probes (< 6 tokens) alive through this round's neural forward;
                 // standard WorkspaceSam matches (>= 6 tokens) bypass immediately so warm
                 // edit replay does not burn two neural rounds before locking on.
+                self.ws_sam_draft_buf.truncate(sam_k_max);
                 *deferred = Some((copy_src, match_len));
                 return false;
             }
-            let limit = d.copy_survivals.dspark_copy_limit(
-                copy_src,
-                match_len,
-                self.ws_sam_draft_buf.len(),
-            );
+            let avail_k = self.ws_sam_draft_buf.len().min(sam_k_max);
+            let limit = d
+                .copy_survivals
+                .dspark_copy_limit(copy_src, match_len, avail_k);
+            let bonus_cand = (relaxed_copy && self.ws_sam_draft_buf.len() > limit)
+                .then(|| self.ws_sam_draft_buf[limit]);
             self.ws_sam_draft_buf.truncate(limit);
             if adaptive {
                 d.episodic
@@ -2049,15 +2054,12 @@ impl OxeEngine {
             }
             d.guard.reset_plain_backoff_for_match(match_len);
             let k = self.ws_sam_draft_buf.len();
+            let bonus_cand = bonus_cand.filter(|_| k == limit);
             let n = k + 1;
             let mut vt = [0u32; model::engine::MAX_LANES];
             let mut surv = [1.0f32; model::engine::MAX_LANES];
             vt[0] = token;
             vt[1..=k].copy_from_slice(&self.ws_sam_draft_buf[..k]);
-            let t1 = std::time::Instant::now();
-            let vteam =
-                self.eng
-                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             if !d
                 .copy_survivals
                 .is_high_confidence_exact(copy_src, match_len)
@@ -2065,13 +2067,15 @@ impl OxeEngine {
                 d.copy_survivals
                     .fill_survivals(copy_src, match_len, k, &mut surv[..n]);
             }
+            let t1 = std::time::Instant::now();
+            let vteam =
+                self.eng
+                    .select_verify_team_for(&self.pool, verify_pool(&self.prefill_pool), n);
             let xplus_fast_copy = greedy
                 && sched::is_snapdragon()
                 && !crate::cpu_pools::x1_elite()
                 && self.eng.is_fast_mode()
                 && self.eng.relax_delta() > 0.0;
-            let relaxed_copy =
-                greedy && crate::cpu_pools::x1_elite() && self.eng.relaxed_copy_verify_active();
             let (g, active) = if relaxed_copy {
                 self.eng.verify_copy_relaxed(vteam, &vt[..n], &surv[..n])
             } else if xplus_fast_copy {
@@ -2161,6 +2165,24 @@ impl OxeEngine {
             }
             d.model
                 .queue_target_features(&self.ws_commit_taps, p, a + 1);
+            let bonus_tok = if relaxed_copy && a == k {
+                if let Some(next_tok) = bonus_cand {
+                    let (_, pred_val) = self.eng.gather_argmax_val(a);
+                    if self
+                        .eng
+                        .accepts_bonus_token(a, next_tok, g[a], pred_val)
+                        .is_some()
+                    {
+                        next_tok
+                    } else {
+                        g[a]
+                    }
+                } else {
+                    g[a]
+                }
+            } else {
+                g[a]
+            };
             if d.sam.len() == p {
                 if adaptive {
                     let hist = d.sam.tokens();
@@ -2168,7 +2190,7 @@ impl OxeEngine {
                         &hist[hist.len().saturating_sub(2)..],
                         &vt[..active],
                         a,
-                        g[a],
+                        bonus_tok,
                         p,
                         None,
                     );
@@ -2183,7 +2205,7 @@ impl OxeEngine {
             }
             out.clear();
             out.extend_from_slice(&self.ws_sam_draft_buf[..a]);
-            out.push(g[a]);
+            out.push(bonus_tok);
             d.model.observe_tokens(&[token]);
             d.model.observe_tokens(out);
             let t3 = std::time::Instant::now();
@@ -6547,7 +6569,7 @@ impl OxeEngine {
                     v2.relaxed_copy_verify = true;
                     elite_vocab_cap = Some(0);
                 } else if elite_dspark && cfg.turbo {
-                    let floor = caller_moe_min_k.max(11);
+                    let floor = caller_moe_min_k.max(10);
                     v2.moe_min_k = floor;
                     v2.moe_k_mid = floor;
                     v2.moe_k_floor = floor;

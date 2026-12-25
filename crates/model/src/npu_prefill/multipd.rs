@@ -239,6 +239,9 @@ pub(super) fn live_dma_budget() -> Option<usize> {
     )
 }
 
+#[cfg(any(feature = "npu-device", test))]
+pub(super) const W4A8_PD_CAP: usize = 2560 << 20;
+
 // A full W4A8 mirror needs the actual packed bytes, not four maximum
 // per-PD virtual address windows. Keep the native-weight budget rule, and
 // let the live allocators enforce the window, slots and pressure per mapping.
@@ -516,6 +519,15 @@ mod tests {
             session_attempts(Some(4 * HOT_TIER_PD_CAP), 4, None).next(),
             Some(4)
         );
+        assert_eq!(
+            session_attempts_with_pd_cap(Some(4 * W4A8_PD_CAP - 1), 4, None, W4A8_PD_CAP).next(),
+            Some(3)
+        );
+        assert_eq!(
+            session_attempts_with_pd_cap(Some(12999 << 20), 4, None, W4A8_PD_CAP)
+                .collect::<Vec<_>>(),
+            [4, 3, 2, 1]
+        );
         let mut layers = [0; 4];
         for layer in 1..28 {
             layers[contiguous_session_for_block(layer, 28, 4)] += 1;
@@ -534,15 +546,38 @@ mod tests {
                 Ok,
             );
             assert!(pool.len() <= slots);
-            assert_eq!(pool[0], 128 << 20);
+            assert_eq!(
+                pool[0],
+                if calibrated_x_plus() {
+                    128 << 20
+                } else {
+                    oxn::MAX_SLOT_BYTES
+                }
+            );
             assert_eq!(pack_hot_slabs_multi_slice(&sizes, 161, &pool).0, 161);
+            // Compact mode retains 128 MiB cap for fragmented/constrained PDs.
+            let compact_pool = allocate_hot_pool(
+                4,
+                true,
+                &sizes,
+                161,
+                slots,
+                HOT_TIER_PD_CAP - (512 << 20),
+                Ok,
+            );
+            assert!(compact_pool.len() <= slots);
+            assert_eq!(compact_pool[0], 128 << 20);
+            assert_eq!(
+                pack_hot_slabs_multi_slice(&sizes, 161, &compact_pool).0,
+                161
+            );
         }
     }
 
     #[test]
     fn failed_mapping_preserves_previous_slabs_and_retries_smaller() {
         let mut attempts = Vec::new();
-        let pool = allocate_hot_pool(4, false, &[2 << 20], 161, 5, 384 << 20, |bytes| {
+        let pool = allocate_hot_pool(4, true, &[2 << 20], 161, 5, 384 << 20, |bytes| {
             attempts.push(bytes >> 20);
             if attempts.len() == 2 {
                 Err("fragmented".to_string())

@@ -201,6 +201,44 @@ fn collapse_x1_elite_prefill(
     all_len == 12 && decode_len == 8 && avoid_irq0 && elite
 }
 
+fn elite_x1_pools(
+    arch: Option<model::desc::Arch>,
+    decode: Vec<usize>,
+    prefill: Option<Vec<usize>>,
+) -> (Vec<usize>, Option<Vec<usize>>) {
+    if matches!(arch, Some(model::desc::Arch::MiniCpm5Moe)) {
+        if let Some(wide) = prefill {
+            if wide.len() == 11 && wide.starts_with(&decode) && !wide.contains(&0) {
+                // Use 10 quiet cores for decode/verify so BOTH CPU 0 (IRQs/OS) and
+                // the remaining spare core (dedicated `oxe-npu-rpc` service thread)
+                // stay completely free of spin-barrier contention.
+                return (wide[..10].to_vec(), Some(decode));
+            }
+        }
+    }
+    (decode, None)
+}
+
+#[test]
+fn elite_x1_mini_uses_10_decode_and_8_prefill() {
+    use model::desc::Arch;
+    let dec8 = vec![11, 1, 5, 9, 2, 6, 10, 3];
+    let wide11 = vec![11, 1, 5, 9, 2, 6, 10, 3, 7, 8, 4];
+    let dec10 = vec![11, 1, 5, 9, 2, 6, 10, 3, 7, 8];
+    assert_eq!(
+        elite_x1_pools(Some(Arch::MiniCpm5Moe), dec8.clone(), Some(wide11.clone())),
+        (dec10, Some(dec8.clone()))
+    );
+    assert_eq!(
+        elite_x1_pools(None, dec8.clone(), Some(wide11.clone())),
+        (dec8.clone(), None)
+    );
+    assert_eq!(
+        elite_x1_pools(Some(Arch::Nanbeige), dec8.clone(), Some(wide11)),
+        (dec8, None)
+    );
+}
+
 /// Resolve the same default pools for server launch and CLI memory planning.
 pub fn default_oxe_cpu_pools() -> (Vec<usize>, Option<Vec<usize>>) {
     default_oxe_cpu_pools_for(None)
@@ -249,10 +287,14 @@ pub fn default_oxe_cpu_pools_for(
         None
     };
     let (decode, prefill) = select_pools(&all, root, stride, apple, interrupts.as_deref());
-    // The 12-core X Elite sustains higher device prefill on the decode team
-    // unless the caller opted out of CPU 0 avoidance / automatic quiet placement.
+    // On 12-core X Elite:
+    // - MiniCPM5 decode & verify scale +15%..+29% across all 10 quiet cores while
+    //   Hexagon NPU prefill runs fastest on the 8-core quiet team (avoiding cross-cluster
+    //   contention with the DMA pack/RPC cores).
+    // - Other models sustain higher device prefill on the shared 8-core team unless
+    //   the caller opted out of CPU 0 avoidance / automatic quiet placement.
     if collapse_x1_elite_prefill(all.len(), decode.len(), interrupts.is_some(), x1_elite()) {
-        return (decode, None);
+        return elite_x1_pools(arch, decode, prefill);
     }
     // Keep the wider team for dynamic prefill only. An explicit static
     // kernel mask reuses the high-capacity decode team.

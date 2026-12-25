@@ -56,6 +56,36 @@ unsafe extern "C" {
         a: *const *const u8,
         y: *const *mut f32,
     );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q4k_k512_np_keep(
+        w: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+        m: usize,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_down_q6k_k512_np_keep(
+        w: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+        m: usize,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q444_2_keep(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
+    #[cfg(target_os = "linux")]
+    fn oxe_cpm5_exp_q446_2_keep(
+        g: *const u8,
+        u: *const u8,
+        d: *const u8,
+        a: *const *const u8,
+        y: *const *mut f32,
+    );
     fn oxe_cpm5_res_rms_q8k_1(
         x: *const f32,
         r: *const f32,
@@ -160,6 +190,14 @@ pub unsafe fn down(ty: QType, w: *const u8, a: &[*const u8], y: &[*mut f32]) -> 
                 (QType::Q6K, 1) if sched::is_snapdragon() => {
                     oxe_cpm5_down_q6k_k512_1_keep(w, a[0], y[0], 256)
                 }
+                #[cfg(target_os = "linux")]
+                (QType::Q4K, m) if sched::is_snapdragon() => {
+                    oxe_cpm5_down_q4k_k512_np_keep(w, a.as_ptr(), y.as_ptr(), m)
+                }
+                #[cfg(target_os = "linux")]
+                (QType::Q6K, m) if sched::is_snapdragon() => {
+                    oxe_cpm5_down_q6k_k512_np_keep(w, a.as_ptr(), y.as_ptr(), m)
+                }
                 (QType::Q4K, 1) => oxe_cpm5_down_q4k_k512_1(w, a[0], y[0], 256),
                 (QType::Q6K, 1) => oxe_cpm5_down_q6k_k512_1(w, a[0], y[0], 256),
                 (QType::Q4K, m) => oxe_cpm5_down_q4k_k512_np(w, a.as_ptr(), y.as_ptr(), m),
@@ -190,6 +228,10 @@ pub unsafe fn expert(
             (QType::Q4K, 1) if sched::is_snapdragon() => oxe_cpm5_exp_q444_1_keep,
             #[cfg(target_os = "linux")]
             (QType::Q6K, 1) if sched::is_snapdragon() => oxe_cpm5_exp_q446_1_keep,
+            #[cfg(target_os = "linux")]
+            (QType::Q4K, 2) if sched::is_snapdragon() => oxe_cpm5_exp_q444_2_keep,
+            #[cfg(target_os = "linux")]
+            (QType::Q6K, 2) if sched::is_snapdragon() => oxe_cpm5_exp_q446_2_keep,
             (QType::Q4K, 1) => oxe_cpm5_exp_q444_1,
             (QType::Q6K, 1) => oxe_cpm5_exp_q446_1,
             (QType::Q4K, 2) => oxe_cpm5_exp_q444_2,

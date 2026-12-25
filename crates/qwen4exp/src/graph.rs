@@ -1367,6 +1367,28 @@ impl GraphModel {
         }
     }
 
+    /// Release all faulted read-only GGUF shard mmap pages before expert arena admission so
+    /// single-use startup reads (dense/MTP/NPU loading) do not reduce admitted expert residency.
+    /// Any live read-only page refaults cleanly from the backing file.
+    pub fn release_all_mmap_pages(&self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: advisory MADV_DONTNEED on read-only file-backed mappings we own.
+        unsafe {
+            let ps = usize::try_from(libc::sysconf(libc::_SC_PAGESIZE))
+                .ok()
+                .filter(|ps| ps.is_power_of_two())
+                .unwrap_or(4096);
+            for mp in &self.maps {
+                let addr = mp.ptr as usize;
+                let a0 = addr.saturating_add(ps - 1) & !(ps - 1);
+                let a1 = addr.saturating_add(mp.len) & !(ps - 1);
+                if a1 > a0 {
+                    libc::madvise(a0 as *mut c_void, a1 - a0, libc::MADV_DONTNEED);
+                }
+            }
+        }
+    }
+
     /// Look up and dequantize one `token_embd.weight` row via `fg_tok_cache` (zero mmap faults).
     pub fn embed_token(&self, tok: u32, out: &mut [f32]) -> Result<(), String> {
         // SAFETY: valid model and output slice.

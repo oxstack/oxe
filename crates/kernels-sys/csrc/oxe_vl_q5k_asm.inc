@@ -79,6 +79,9 @@ static void oxe_vl_q5_decode(int n, float *s, const void *vx, const void *vy, in
 
 #ifdef KERNELS_SYS_WAVE13
 extern "C" void oxe_w13_q5_4(int, float *, const void *, const void *, int);
+#ifdef __linux__
+extern "C" void oxe_w13_q5_keep(int, float *, const void *, const void *, int);
+#endif
 #endif
 
 static void oxe_vl_q5k_1lane_impl(int n, float *s, const void *vx, const void *vy, int nc) {
@@ -87,8 +90,12 @@ static void oxe_vl_q5k_1lane_impl(int n, float *s, const void *vx, const void *v
     // The leaf rounds the minimum through FMUL before FSUB. Keep the
     // existing fused implementation on compilers contracting vmlsq_f32.
     if (!oxe_q5_fused_min() && (n == 2048 || n == 2560 || n == 3072 || n == 4096)
-        && (nc == 64 || nc == 256 || nc == 2048))
+        && (nc == 64 || nc == 256 || nc == 2048)) {
+#ifdef __linux__
+        if (oxe_snapdragon_oryon()) return oxe_w13_q5_keep(n, s, vx, vy, nc);
+#endif
         return oxe_w13_q5_4(n, s, vx, vy, nc);
+    }
 #endif
     if (oxe_q5_fused_min()) oxe_vl_q5_decode<true>(n, s, vx, vy, nc);
     else oxe_vl_q5_decode<false>(n, s, vx, vy, nc);

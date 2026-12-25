@@ -597,6 +597,9 @@ struct PfThread {
     /// weighted residual accumulation (eliminating `64 MiB` `pf.dn` DRAM writes & reads).
     #[cfg(feature = "npu-prefill")]
     moe_acc: Vec<f32>,
+    /// Exclusive local-token upper bound saved to `pf.g` during sparse MoE rollback unpack.
+    #[cfg(feature = "npu-prefill")]
+    moe_rollback_end: usize,
     step: usize,
     m2_weight: usize,
 }
@@ -734,6 +737,9 @@ pub(super) struct Pf {
 }
 // SAFETY: PfThread cells are used only by their worker; shared buffers follow the step rules.
 unsafe impl Sync for Pf {}
+
+#[cfg(feature = "npu-prefill")]
+type DualOverlapFn<'a> = &'a dyn Fn(&mut Ctx, &mut PfThread);
 
 impl Drop for Pf {
     fn drop(&mut self) {
@@ -1287,6 +1293,8 @@ impl Pf {
                         } else {
                             Vec::new()
                         },
+                        #[cfg(feature = "npu-prefill")]
+                        moe_rollback_end: 0,
                         step: 0,
                         m2_weight: 0,
                     })
@@ -2218,6 +2226,12 @@ struct CrossLayerDualState {
     /// Wave 10: True when layer `l`'s `uA att_prep` already populated `attn_kv[0..p0+n_a)` and
     /// (when `ua_q_gpu < n_a`) staged FP16 `Q/(Gate)[ua_q_gpu..n_a)` into `act[0]`.
     ua_npu_staged: bool,
+    /// True when layer `l`'s `uA` (`0..n_a`) QKV was pre-packed into `act[0]` (plus CPU K/V if
+    /// `!use_batch_qkv`) during layer `l - 1`'s `uB` MoE waves in `pf_layer_dual_npu_only`.
+    ua_npu_only_qkv_packed: bool,
+    /// Worker-0 status of the cross-layer `qkv_uA(l)` submission launched immediately upon
+    /// `uB` MoE last-wave HMX completion in `pf_layer_dual_npu_only`.
+    ua_npu_only_qkv_sub: bool,
 }
 
 /// Zero-extra-pass Wave 10 `OXN_OP_ATTN` staging parameters passed into `pf_att_prep_range`.
@@ -3255,12 +3269,23 @@ impl<'a> Engine<'a> {
                 );
                 true
             } else {
-                // If layer `l-1` pre-launched layer `l`'s Adreno `uA` slot 0 before an NPU fault,
-                // cleanly drain slot 0 before falling back to single-batch CPU execution.
+                // If layer `l-1` pre-launched layer `l`'s Adreno `uA` slot 0 or NPU-only `qkv_uA`
+                // before an NPU fault, cleanly drain it before falling back to single-batch CPU.
                 if cross_dual.ua_prelaunched {
                     if tid == 0 && cross_dual.ua_vk_submitted && crate::vk_attn::mt_slot_ok(0) {
                         unsafe {
                             crate::vk_attn::mt_wait(0);
+                        }
+                    }
+                    ctx.barrier();
+                    cross_dual = CrossLayerDualState::default();
+                } else if cross_dual.ua_npu_only_qkv_packed {
+                    if tid == 0 && cross_dual.ua_npu_only_qkv_sub {
+                        if let Some(npu) = self.npu_prefill.as_ref() {
+                            unsafe {
+                                npu.wait_dense_begin_unpack();
+                            }
+                            let _ = unsafe { npu.finish_unpack_dense(0) };
                         }
                     }
                     ctx.barrier();
@@ -9716,6 +9741,7 @@ impl<'a> Engine<'a> {
         ku: usize,
         x_inited: bool,
         is_last_wave: bool,
+        rollback: bool,
         tid: usize,
     ) {
         let lt = self.plan.layers[l].moe();
@@ -9728,6 +9754,7 @@ impl<'a> Engine<'a> {
         };
         let shexp_acc = pf.npu_moe_shexp_acc[slot_idx].load(Acquire);
         let tok_iter = split(n_sub, tid, pf.nth);
+        ts.moe_rollback_end = tok_iter.start;
         let acc_buf = &mut ts.moe_acc[..de];
         for tl in tok_iter {
             let t = t_off + tl;
@@ -9872,7 +9899,28 @@ impl<'a> Engine<'a> {
                     }
                 } else if !is_last_wave {
                     // Middle wave (`x_inited == true`):
-                    // skip tokens untouched by this wave completely!
+                    // skip tokens untouched by this wave completely (zero `pf.x` read and zero
+                    // `pf.g` rollback copy)! For touched tokens, save `pf.x[t]` -> `pf.g[t]`
+                    // right before mutating `pf.x[t]` so `pf.x[t]` stays L1D-hot for unpack.
+                    let mut touched = shexp_y_off.is_some();
+                    if !touched && !tok_skipped {
+                        for &e_raw in &ids[..ku] {
+                            if e_raw >= 0
+                                && (e_raw as usize) < ne
+                                && wave_yoff[e_raw as usize].0 != u32::MAX
+                            {
+                                touched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !touched {
+                        continue;
+                    }
+                    if rollback {
+                        pf.g.s(t * de..(t + 1) * de).copy_from_slice(x);
+                        ts.moe_rollback_end = tl + 1;
+                    }
                     let x_ptr = x.as_mut_ptr();
                     if !tok_skipped {
                         for j in 0..ku {
@@ -9907,6 +9955,10 @@ impl<'a> Engine<'a> {
                 } else {
                     // Final wave of a multi-wave pass (`x_inited == true`):
                     // fuse final HMX wave + CPU tail experts (`hmx_exp[e] == 0`) + CPU `sdn` + `x1`!
+                    if rollback {
+                        pf.g.s(t * de..(t + 1) * de).copy_from_slice(x);
+                        ts.moe_rollback_end = tl + 1;
+                    }
                     let x_ptr = x.as_mut_ptr();
                     if !tok_skipped {
                         for j in 0..ku {
@@ -10192,6 +10244,47 @@ impl<'a> Engine<'a> {
         launch: WaveLaunch,
         is_last_wave: bool,
     ) {
+        let _ = self.pf_moe_finish_wave_impl(
+            ctx,
+            pf,
+            ts,
+            l,
+            npu,
+            view,
+            wave,
+            slot_idx,
+            t_off,
+            n_sub,
+            de,
+            ne,
+            launch,
+            is_last_wave,
+            None,
+            None,
+        );
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[allow(clippy::too_many_arguments)]
+    fn pf_moe_finish_wave_impl(
+        &self,
+        ctx: &mut Ctx,
+        pf: &Pf,
+        ts: &mut PfThread,
+        l: usize,
+        npu: &crate::npu_prefill::Prefill,
+        view: crate::npu_prefill::MoeStagingView,
+        wave: &crate::npu_prefill::MoeBatchPlan,
+        slot_idx: usize,
+        t_off: usize,
+        n_sub: usize,
+        de: usize,
+        ne: usize,
+        launch: WaveLaunch,
+        is_last_wave: bool,
+        next_qkv_l: Option<usize>,
+        next_moe_wave: Option<(usize, &crate::npu_prefill::MoeBatchPlan)>,
+    ) -> (bool, WaveLaunch) {
         let tid = ctx.tid;
         let ku = self.plan.desc.n_expert_used;
         let ycol = wave.args_a.flags & oxn::MOE_F_YCOL != 0;
@@ -10202,6 +10295,8 @@ impl<'a> Engine<'a> {
         } else {
             None
         };
+        let mut sub_next_qkv = false;
+        let mut next_moe_launch = WaveLaunch::default();
         if tid == 0 {
             pf.npu_moe_unpack_err[slot_idx].store(false, Relaxed);
             let mut ok = launch.complete;
@@ -10235,6 +10330,24 @@ impl<'a> Engine<'a> {
                     wb.invalidate();
                 }
             } else {
+                // Immediately kick off pre-packed `qkv_uA(next_l)` OR pre-packed `uB` Wave 0
+                // on HMX BEFORE CPU unpacks this final wave!
+                if let Some(next_l) = next_qkv_l.filter(|_| is_last_wave && !npu.is_failed()) {
+                    let dsp0 = npu.dsp_us_total();
+                    let ok_next = unsafe { npu.submit_active_dense(0) };
+                    if ok_next {
+                        if let Some(tr) = pf_tracer_mut(pf, tid) {
+                            tr.mark_hmx_dense_submit(next_l, "qkv_uA", dsp0);
+                        }
+                    }
+                    sub_next_qkv = ok_next;
+                } else if let Some((sess, w0)) =
+                    next_moe_wave.filter(|_| is_last_wave && !npu.is_failed())
+                {
+                    if !pf.npu_moe_pack_err[1].load(Acquire) {
+                        next_moe_launch = npu.launch_staged_wave(sess, w0);
+                    }
+                }
                 // Populate per-expert `y_off_rel` lookup for token-centric fused unpack (`O(ne)`).
                 unsafe {
                     let wave_yoff = pf.npu_moe_wave_yoff[slot_idx].s(0..ne);
@@ -10275,19 +10388,16 @@ impl<'a> Engine<'a> {
         ctx.barrier();
         let unp_t0 = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
         let x_inited = pf.npu_moe_x_inited[slot_idx].load(Acquire);
-        // Gate scratch is dead after CPU SwiGLU. Save this worker's previous
-        // partial sums there before the checked unpack. Only live lanes are
-        // consumed. A fault rolls the entire wave back before CPU fallback.
+        // Gate scratch is dead after CPU SwiGLU. Save only touched rows there
+        // right before mutating `pf.x[t]` inside `pf_moe_unpack_fused_range`
+        // (skipping untouched tokens with zero `pf.x` read and zero `pf.g` write).
+        // A fault rolls back only saved touched rows before CPU fallback.
         let rollback = x_inited && ku.saturating_mul(self.plan.desc.ff_exp) >= de;
         let owned = split(n_sub, tid, pf.nth);
-        let range = (t_off + owned.start) * de..(t_off + owned.end) * de;
+        ts.moe_rollback_end = owned.start;
         let launched = pf.npu_moe_ok[slot_idx].load(Acquire);
         if launched {
-            if rollback {
-                // SAFETY: disjoint token ranges, same partition as unpack. No
-                // gate worker runs between the launch barrier and the join.
-                unsafe { pf.g.s(range.clone()).copy_from_slice(pf.x.s(range.clone())) };
-            } else if x_inited {
+            if !rollback && x_inited {
                 let r_tile_bytes = (de / 32) * 2048;
                 let y_end_u16 = wave.entries.last().map_or(0, |&(_, _, _, r_e, y_off_rel)| {
                     (y_off_rel as usize + r_e * r_tile_bytes) / 2
@@ -10327,6 +10437,7 @@ impl<'a> Engine<'a> {
                     ku,
                     x_inited,
                     is_last_wave,
+                    rollback,
                     tid,
                 );
             }
@@ -10370,8 +10481,34 @@ impl<'a> Engine<'a> {
                 npu.record_moe_cpu_retry();
             }
             if launched && rollback {
-                // SAFETY: same ownership as the snapshot. Join before reusing g.
-                unsafe { pf.x.s(range.clone()).copy_from_slice(pf.g.s(range)) };
+                // SAFETY: restore only rows whose `pf.g[t]` snapshot was written in this wave.
+                for tl in owned.start..ts.moe_rollback_end {
+                    let t = t_off + tl;
+                    // SAFETY: this token owns one complete row of routing IDs.
+                    let ids = unsafe { pf.ids.s(t * ku..(t + 1) * ku) };
+                    let tok_skipped = ids[0] < 0 || (ids[0] as usize) >= ne;
+                    let mut saved = is_last_wave || shexp_y_off.is_some();
+                    if !saved && !tok_skipped {
+                        unsafe {
+                            let wave_yoff = pf.npu_moe_wave_yoff[slot_idx].s(0..ne);
+                            for &e_raw in &ids[..ku] {
+                                if e_raw >= 0
+                                    && (e_raw as usize) < ne
+                                    && wave_yoff[e_raw as usize].0 != u32::MAX
+                                {
+                                    saved = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if saved {
+                        unsafe {
+                            pf.x.s(t * de..(t + 1) * de)
+                                .copy_from_slice(pf.g.s(t * de..(t + 1) * de));
+                        }
+                    }
+                }
                 ctx.barrier();
             }
             let off_sb = if slot_idx == 0 { &pf.off } else { &pf.off_b };
@@ -10393,6 +10530,7 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
             }
         }
+        (sub_next_qkv, next_moe_launch)
     }
 
     /// Run CPU routed MoE (gate/up -> SwiGLU + quant -> down) ONLY for the specified `experts`
@@ -11853,7 +11991,13 @@ impl<'a> Engine<'a> {
         p0: usize,
         run_full_ffn: bool,
         last: bool,
+        vk_dual: bool,
+        cross: &mut CrossLayerDualState,
     ) {
+        let ua_prepacked = cross.ua_npu_only_qkv_packed;
+        let ua_presubmitted = cross.ua_npu_only_qkv_sub;
+        cross.ua_npu_only_qkv_packed = false;
+        cross.ua_npu_only_qkv_sub = false;
         let d = &self.plan.desc;
         let lt = &self.plan.layers[l];
         let Mixer::Attention {
@@ -11883,6 +12027,13 @@ impl<'a> Engine<'a> {
         let Some(st_a) =
             npu.attn_staging_for(wout.ptr, 0, n_a, p0 + n, nh, nkv, hd, gated, use_kv_q8)
         else {
+            if ua_prepacked && ua_presubmitted && tid == 0 {
+                unsafe { npu.wait_dense_begin_unpack() };
+                let _ = unsafe { npu.finish_unpack_dense(0) };
+            }
+            if ua_prepacked {
+                ctx.barrier();
+            }
             self.pf_attention(ctx, pf, ts, l, n, p0);
             if run_full_ffn {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
@@ -11894,6 +12045,13 @@ impl<'a> Engine<'a> {
         let Some(st_b) =
             npu.attn_staging_for(wout.ptr, 1, n_b, p0 + n, nh, nkv, hd, gated, use_kv_q8)
         else {
+            if ua_prepacked && ua_presubmitted && tid == 0 {
+                unsafe { npu.wait_dense_begin_unpack() };
+                let _ = unsafe { npu.finish_unpack_dense(0) };
+            }
+            if ua_prepacked {
+                ctx.barrier();
+            }
             self.pf_attention(ctx, pf, ts, l, n, p0);
             if run_full_ffn {
                 self.pf_ffn(ctx, pf, ts, l, Rows { r0: 0, n });
@@ -11920,46 +12078,65 @@ impl<'a> Engine<'a> {
         let fa2_b = pf.fa2 && padded_n_kv(p0 + n - 1, n_ctx) > pf.cap;
 
         // ---- Step 0: uA attn_norm + pack & submit HMX uA QKV (`act[0]`) ----
-        self.pf_norm_act_sub(
-            pf,
-            ts,
-            &pf.x,
-            0,
-            0,
-            n_a,
-            lt.attn_norm,
-            &ats_kv,
-            0,
-            None,
-            tid,
-        );
-        if tid == 0 {
-            if let Some(wg) = wg_ptr {
-                unsafe { npu.fused_begin_pack(wq_ptr, wg, 0, n_a) };
-            } else if use_batch_qkv {
-                unsafe { npu.batch_qkv_begin_pack(wq_ptr, wk_ptr, wv_ptr, 0, n_a) };
+        // Skipped when layer `l - 1`'s `uB` MoE waves already pre-packed `act[0]` (+ CPU uA K/V)
+        // and launched `qkv_uA(l)` on HMX immediately upon `uB` last-wave completion!
+        let sub_a_qg = if ua_prepacked {
+            if ua_presubmitted {
+                true
+            } else if tid == 0 {
+                let dsp0 = npu.dsp_us_total();
+                let ok = unsafe { npu.submit_active_dense(0) };
+                if ok {
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_submit(l, "qkv_uA", dsp0);
+                    }
+                }
+                ok
             } else {
-                unsafe { npu.dense_begin_pack(wq_ptr, 0, n_a) };
+                false
             }
-        }
-        ctx.barrier();
-        unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
-        ctx.barrier();
-        let sub_a_qg = if tid == 0 {
-            let dsp0 = npu.dsp_us_total();
-            let ok = unsafe { npu.submit_active_dense(0) };
-            if ok {
-                if let Some(tr) = pf_tracer_mut(pf, tid) {
-                    tr.mark_hmx_dense_submit(l, "qkv_uA", dsp0);
+        } else {
+            self.pf_norm_act_sub(
+                pf,
+                ts,
+                &pf.x,
+                0,
+                0,
+                n_a,
+                lt.attn_norm,
+                &ats_kv,
+                0,
+                None,
+                tid,
+            );
+            if tid == 0 {
+                if let Some(wg) = wg_ptr {
+                    unsafe { npu.fused_begin_pack(wq_ptr, wg, 0, n_a) };
+                } else if use_batch_qkv {
+                    unsafe { npu.batch_qkv_begin_pack(wq_ptr, wk_ptr, wv_ptr, 0, n_a) };
+                } else {
+                    unsafe { npu.dense_begin_pack(wq_ptr, 0, n_a) };
                 }
             }
-            ok
-        } else {
-            false
+            ctx.barrier();
+            unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
+            ctx.barrier();
+            if tid == 0 {
+                let dsp0 = npu.dsp_us_total();
+                let ok = unsafe { npu.submit_active_dense(0) };
+                if ok {
+                    if let Some(tr) = pf_tracer_mut(pf, tid) {
+                        tr.mark_hmx_dense_submit(l, "qkv_uA", dsp0);
+                    }
+                }
+                ok
+            } else {
+                false
+            }
         };
 
-        // ---- Overlap 1: HMX qkv_uA || CPU (uA K,V if !batch_qkv) + uB attn_norm + pack qkv_uB (`act[1]`) ----
-        if !use_batch_qkv {
+        // ---- Overlap 1: HMX qkv_uA || CPU (uA K,V if !batch_qkv && !ua_prepacked) + uB attn_norm + pack qkv_uB (`act[1]`) ----
+        if !use_batch_qkv && !ua_prepacked {
             let op_ka = self.dense_cpu_at(
                 pf,
                 k,
@@ -12471,17 +12648,53 @@ impl<'a> Engine<'a> {
                 let wfg_ptr = self.ws.get(f.gate).ptr;
                 let wfu_ptr = self.ws.get(f.up).ptr;
                 let wfd = *self.ws.get(f.down);
-                let use_swiglu_down = npu.swiglu_down_fits_static(wfg_ptr, wfu_ptr, wfd.ptr, n_a)
-                    && npu.swiglu_down_fits_static(wfg_ptr, wfu_ptr, wfd.ptr, n_b);
-                if use_swiglu_down {
-                    // CONCURRENT with HMX `npu_attn_out_uB`: uA post_norm + pack `ffn_swiglu_uA` into `act[0]`!
+                // Build balanced HMX `swiglu_down` sub-chunks across `uA` (`0..n_a`) and `uB`
+                // (`n_a..n`). At `n_a = n_b = 2048` on MiniCPM5 Layer 0 (`ff = 8192`), single
+                // 2048-row `swiglu_down` exceeds `32 MiB` staging (previously falling back to CPU
+                // `gate+up` for ~118 ms!), whereas two balanced 1024-row chunks per half fit
+                // cleanly in 20 MiB and run fully fused on HMX in ~20 ms!
+                let swiglu_cap = npu.swiglu_down_chunk_n(wfg_ptr, wfu_ptr, wfd.ptr, n_a.max(n_b));
+                let mut swiglu_chunks = [(0usize, 0usize); 16];
+                let mut n_sw_chunks = 0usize;
+                let mut swiglu_plan_ok = swiglu_cap >= npu.min_rows();
+                if swiglu_plan_ok {
+                    for &(base, total) in &[(0usize, n_a), (n_a, n_b)] {
+                        let k = total.div_ceil(swiglu_cap);
+                        if n_sw_chunks + k > swiglu_chunks.len() {
+                            swiglu_plan_ok = false;
+                            break;
+                        }
+                        let step = if k <= 1 {
+                            total
+                        } else {
+                            ((total.div_ceil(k) + 31) & !31).min(swiglu_cap)
+                        };
+                        let mut off = 0usize;
+                        while off < total {
+                            let len = (total - off).min(step);
+                            if len < npu.min_rows() || n_sw_chunks >= swiglu_chunks.len() {
+                                swiglu_plan_ok = false;
+                                break;
+                            }
+                            swiglu_chunks[n_sw_chunks] = (base + off, len);
+                            n_sw_chunks += 1;
+                            off += len;
+                        }
+                        if !swiglu_plan_ok {
+                            break;
+                        }
+                    }
+                }
+                if swiglu_plan_ok && n_sw_chunks > 0 {
+                    // CONCURRENT with HMX `npu_attn_out_uB`: pack chunk 0 (`uA`) into `act[0]`!
+                    let (c0_off, c0_len) = swiglu_chunks[0];
                     self.pf_norm_act_sub(
                         pf,
                         ts,
                         &pf.x1,
-                        0,
-                        0,
-                        n_a,
+                        c0_off,
+                        c0_off,
+                        c0_len,
                         lt.post_norm,
                         &[],
                         0,
@@ -12489,14 +12702,16 @@ impl<'a> Engine<'a> {
                         tid,
                     );
                     if tid == 0 {
-                        unsafe { npu.swiglu_down_begin_pack(wfg_ptr, wfu_ptr, wfd.ptr, 0, n_a) };
+                        unsafe {
+                            npu.swiglu_down_begin_pack(wfg_ptr, wfu_ptr, wfd.ptr, 0, c0_len);
+                        }
                     }
                     ctx.barrier();
-                    unsafe { npu.pack_active_slice(0, pf.xn.p(0), tid, nth) };
+                    unsafe { npu.pack_active_slice(0, pf.xn.p(c0_off * de), tid, nth) };
                     // Finish `npu_attn_out_uB` (barrier syncs `act[0]` too!)
                     finish_b_attn_out(ctx, ts, sub_b_attn_out);
-                    // Launch `ffn_swiglu_uA` (`act[0]`)!
-                    let sub_a_ffn = if tid == 0 {
+                    // Ping-pong all `swiglu_down` sub-chunks across `act[0]` / `act[1]`!
+                    let mut sub_prev = if tid == 0 {
                         let dsp0 = npu.dsp_us_total();
                         let ok = unsafe { npu.submit_active_dense(0) };
                         if ok {
@@ -12508,40 +12723,58 @@ impl<'a> Engine<'a> {
                     } else {
                         false
                     };
-                    // CONCURRENT with HMX `ffn_swiglu_uA`: uB post_norm + pack `ffn_swiglu_uB` into `act[1]`!
-                    self.pf_norm_act_sub(
-                        pf,
-                        ts,
-                        &pf.x1,
-                        n_a,
-                        n_a,
-                        n_b,
-                        lt.post_norm,
-                        &[],
-                        0,
-                        None,
-                        tid,
-                    );
-                    if tid == 0 {
-                        unsafe { npu.swiglu_down_begin_pack(wfg_ptr, wfu_ptr, wfd.ptr, 1, n_b) };
-                    }
-                    ctx.barrier();
-                    unsafe { npu.pack_active_slice(1, pf.xn.p(n_a * de), tid, nth) };
-                    // Finish `ffn_swiglu_uA` (barrier syncs `act[1]`!) -> launch & finish `ffn_swiglu_uB`!
-                    self.pf_dual_dense_swiglu_down_finish(ctx, pf, ts, npu, f, 0, n_a, sub_a_ffn);
-                    let sub_b_ffn = if tid == 0 {
-                        let dsp0 = npu.dsp_us_total();
-                        let ok = unsafe { npu.submit_active_dense(1) };
-                        if ok {
-                            if let Some(tr) = pf_tracer_mut(pf, tid) {
-                                tr.mark_hmx_dense_submit(l, "ffn_swiglu_uB", dsp0);
+                    for ci in 1..n_sw_chunks {
+                        let (off, len) = swiglu_chunks[ci];
+                        let bank = ci % 2;
+                        self.pf_norm_act_sub(
+                            pf,
+                            ts,
+                            &pf.x1,
+                            off,
+                            off,
+                            len,
+                            lt.post_norm,
+                            &[],
+                            0,
+                            None,
+                            tid,
+                        );
+                        if tid == 0 {
+                            unsafe {
+                                npu.swiglu_down_begin_pack(wfg_ptr, wfu_ptr, wfd.ptr, bank, len);
                             }
                         }
-                        ok
-                    } else {
-                        false
-                    };
-                    self.pf_dual_dense_swiglu_down_finish(ctx, pf, ts, npu, f, n_a, n_b, sub_b_ffn);
+                        ctx.barrier();
+                        unsafe { npu.pack_active_slice(bank, pf.xn.p(off * de), tid, nth) };
+                        let (p_off, p_len) = swiglu_chunks[ci - 1];
+                        self.pf_dual_dense_swiglu_down_finish(
+                            ctx, pf, ts, npu, f, p_off, p_len, sub_prev,
+                        );
+                        sub_prev = if tid == 0 {
+                            let dsp0 = npu.dsp_us_total();
+                            let ok = unsafe { npu.submit_active_dense(bank) };
+                            if ok {
+                                if let Some(tr) = pf_tracer_mut(pf, tid) {
+                                    tr.mark_hmx_dense_submit(
+                                        l,
+                                        if off < n_a {
+                                            "ffn_swiglu_uA"
+                                        } else {
+                                            "ffn_swiglu_uB"
+                                        },
+                                        dsp0,
+                                    );
+                                }
+                            }
+                            ok
+                        } else {
+                            false
+                        };
+                    }
+                    let (l_off, l_len) = swiglu_chunks[n_sw_chunks - 1];
+                    self.pf_dual_dense_swiglu_down_finish(
+                        ctx, pf, ts, npu, f, l_off, l_len, sub_prev,
+                    );
                 } else {
                     // Unfused Dense FFN fallback: overlap `uA gate+up` pack with `npu_attn_out_uB`.
                     self.pf_norm_act_sub(
@@ -12856,10 +13089,63 @@ impl<'a> Engine<'a> {
                 } else {
                     WaveLaunch::default()
                 };
+                let tails = moe_tail_ranges(n_a, n_b, npu.triple_moe, npu.min_rows());
+                let ub_routed_in_ua = std::cell::Cell::new(false);
+                let ub_x_prepacked = std::cell::Cell::new(false);
+                let ub_x_prepacked_ok = std::cell::Cell::new(true);
+                let can_overlap_ub_x =
+                    dual_gather_ok && plan_a_use.is_some_and(|pa| pa.waves[0].gather_rows);
+                let run_route_ub = |ctx: &mut Ctx, ts: &mut PfThread| {
+                    let rt_tail = pf_tracer_mut(pf, ctx.tid).map(|tr| tr.now_us());
+                    self.pf_route_tail(ctx, pf, ts, l, tails[0]);
+                    if let (Some(tr), Some(r0)) = (pf_tracer_mut(pf, ctx.tid), rt_tail) {
+                        let dur = tr.now_us() - r0;
+                        tr.record_span("router_uB", "cpu", PF_TRACE_LANE_CPU, l, r0, dur, None);
+                    }
+                    ub_routed_in_ua.set(true);
+                    if can_overlap_ub_x && tails[0].n > 0 {
+                        let ok = self.pf_moe_pack_shared_x(
+                            ctx,
+                            pf,
+                            l,
+                            banks[1].x_ptr as *mut u16,
+                            1,
+                            tails[0].r0,
+                            tails[0].n,
+                            de,
+                        );
+                        if !ok && ctx.tid == 0 {
+                            npu.latch_fault("npu prefill: nonfinite/fp16-range MoE input".into());
+                            if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
+                                wb.invalidate();
+                            }
+                        }
+                        ub_x_prepacked.set(true);
+                        ub_x_prepacked_ok.set(ok);
+                    }
+                };
                 let last_a_rpc = if let Some(plan_a) = plan_a_use {
                     self.pf_moe_run_dual_waves(
-                        ctx, pf, ts, l, npu, banks, plan_a, 0, 0, n_a, wge, wue, wde, 1, ua_w0_rpc,
-                        None,
+                        ctx,
+                        pf,
+                        ts,
+                        l,
+                        npu,
+                        banks,
+                        plan_a,
+                        0,
+                        0,
+                        n_a,
+                        wge,
+                        wue,
+                        wde,
+                        1,
+                        ua_w0_rpc,
+                        if plan_a.waves.len() >= 2 && tails[0].n > 0 {
+                            Some(&run_route_ub)
+                        } else {
+                            None
+                        },
                     )
                 } else {
                     let fb_a: Vec<(u32, u32)> = unsafe {
@@ -12875,87 +13161,268 @@ impl<'a> Engine<'a> {
                     ctx.barrier();
                     WaveLaunch::default()
                 };
-                // CONCURRENT with HMX `uA`'s last MoE wave: `uB` post_norm + router + route!
-                let tails = moe_tail_ranges(n_a, n_b, npu.triple_moe, npu.min_rows());
-                let rt_tail = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
-                self.pf_route_tail(ctx, pf, ts, l, tails[0]);
-                if let (Some(tr), Some(r0)) = (pf_tracer_mut(pf, tid), rt_tail) {
-                    let dur = tr.now_us() - r0;
-                    tr.record_span("router_uB", "cpu", PF_TRACE_LANE_CPU, l, r0, dur, None);
+                // Fallback when `uA` had < 2 waves (or fell back to CPU): run `router_uB` now!
+                if !ub_routed_in_ua.get() && tails[0].n > 0 {
+                    let rt_tail = pf_tracer_mut(pf, tid).map(|tr| tr.now_us());
+                    self.pf_route_tail(ctx, pf, ts, l, tails[0]);
+                    if let (Some(tr), Some(r0)) = (pf_tracer_mut(pf, tid), rt_tail) {
+                        let dur = tr.now_us() - r0;
+                        tr.record_span("router_uB", "cpu", PF_TRACE_LANE_CPU, l, r0, dur, None);
+                    }
                 }
+                // Zero-gap `uA -> uB` handoff on 100% resident MoE (`window.is_none()`):
+                // While `uA`'s last wave runs on `banks[last_w % 2]`, plan `uB` and pack `uB`
+                // Wave 0 into the free bank `banks[1 - (last_w % 2)]`, then launch `uB` Wave 0
+                // immediately upon `uA` last-wave HMX completion BEFORE unpacking `uA`'s last wave!
+                let mut ub_prelaunched = false;
+                let mut ub_banks = banks;
+                let mut ub_w0_rpc = WaveLaunch::default();
                 if let Some(plan_a) = plan_a_use {
+                    let mut ua_finished = false;
                     let last_w = plan_a.waves.len() - 1;
-                    self.pf_moe_finish_wave(
-                        ctx,
-                        pf,
-                        ts,
-                        l,
-                        npu,
-                        banks[last_w % 2],
-                        &plan_a.waves[last_w],
-                        0,
-                        0,
-                        n_a,
-                        de,
-                        ne,
-                        last_a_rpc,
-                        true,
-                    );
+                    let can_prelaunch_ub = tails[0].n > 0
+                        && tails[1].n == 0
+                        && ub_routed_in_ua.get()
+                        && ub_x_prepacked.get()
+                        && ub_x_prepacked_ok.get()
+                        && unsafe { npu.layer_window_mut(l) }.is_none();
+                    if can_prelaunch_ub {
+                        let free_b = 1 - (last_w % 2);
+                        ub_banks = [banks[free_b], banks[1 - free_b]];
+                        if tid == 0 {
+                            pf.npu_moe_pack_err[1].store(false, Relaxed);
+                            pf.npu_moe_unpack_err[1].store(false, Relaxed);
+                            pf.npu_moe_ok[1].store(false, Relaxed);
+                            let active_b =
+                                self.pf_moe_build_order(pf, l, tails[0].r0, tails[0].n, 1, ku, ne);
+                            let hot_ref = unsafe { npu.hot_cache_ref(l) };
+                            let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
+                                tails[0].n,
+                                de,
+                                ffe,
+                                &active_b,
+                                meta,
+                                &ub_banks,
+                                hot_ref,
+                                None,
+                                npu.moe_slab_supported(),
+                                gather_x_b,
+                                nth,
+                                ctx_pos,
+                                true,
+                                MAX_MOE_WAVES,
+                            );
+                            unsafe { *pf.npu_moe_plans[1].get() = plan_b };
+                        }
+                        ctx.barrier();
+                        let plan_b_pre = unsafe { &*pf.npu_moe_plans[1].get() };
+                        if let Some(plan_b) = plan_b_pre.as_ref() {
+                            let w0 = &plan_b.waves[0];
+                            if w0.gather_rows {
+                                self.pf_moe_pack_range(
+                                    pf,
+                                    tid,
+                                    ub_banks[0],
+                                    w0,
+                                    1,
+                                    tails[0].r0,
+                                    de,
+                                    ku,
+                                    0..w0.tiles.len(),
+                                    0..w0.stage_list.len(),
+                                    0..w0.window_stage_list.len(),
+                                    wge,
+                                    wue,
+                                    wde,
+                                );
+                                if tid == 0 {
+                                    unsafe {
+                                        self.pf_moe_write_wave_descs(
+                                            pf,
+                                            ub_banks[0],
+                                            w0,
+                                            1,
+                                            tails[0].r0,
+                                            ku,
+                                            0..w0.da,
+                                            0,
+                                        );
+                                        if w0.args_b.is_some() {
+                                            self.pf_moe_write_wave_descs(
+                                                pf,
+                                                ub_banks[0],
+                                                w0,
+                                                1,
+                                                tails[0].r0,
+                                                ku,
+                                                w0.da..w0.descs.len(),
+                                                w0.d_off_b_rel as usize,
+                                            );
+                                        }
+                                    }
+                                }
+                                ctx.barrier();
+                                let (_, launched_b0) = self.pf_moe_finish_wave_impl(
+                                    ctx,
+                                    pf,
+                                    ts,
+                                    l,
+                                    npu,
+                                    banks[last_w % 2],
+                                    &plan_a.waves[last_w],
+                                    0,
+                                    0,
+                                    n_a,
+                                    de,
+                                    ne,
+                                    last_a_rpc,
+                                    true,
+                                    None,
+                                    Some((moe_sess, w0)),
+                                );
+                                ub_w0_rpc = launched_b0;
+                                ua_finished = true;
+                                ub_prelaunched = pf.npu_moe_ok[0].load(Acquire)
+                                    && !pf.npu_moe_pack_err[1].load(Acquire)
+                                    && !npu.is_failed();
+                            }
+                        }
+                    }
+                    if !ua_finished {
+                        self.pf_moe_finish_wave(
+                            ctx,
+                            pf,
+                            ts,
+                            l,
+                            npu,
+                            banks[last_w % 2],
+                            &plan_a.waves[last_w],
+                            0,
+                            0,
+                            n_a,
+                            de,
+                            ne,
+                            last_a_rpc,
+                            true,
+                        );
+                    }
                 }
                 self.pf_moe_sum_residual_range(pf, ts, l, 0, 0, n_a, tid);
+
+                // Check whether layer `l + 1` is also an NPU-only attention layer so we can
+                // overlap `pf_dual_prep_ua_qkv_pack(l + 1)` inside `uB` MoE waves (since `uA`
+                // `pf.x[0..n_a]` is already finalized and `act[0]` is idle during MoE!) and launch
+                // `qkv_uA(l + 1)` on HMX immediately upon `uB`'s final wave completion!
+                let can_prefetch_next_npu_only = run_full_ffn
+                    && l + 1 < self.plan.layers.len()
+                    && !d.inter_loop_norm_after(l)
+                    && tails[1].n == 0
+                    && matches!(
+                        self.plan.layers[l + 1].mixer,
+                        Mixer::Attention {
+                            gate: next_gate,
+                            out: next_out,
+                            ..
+                        } if !(next_gate.is_none() && d.has_attn_gate)
+                            && self.pf_dual_resolve_attn_plan(
+                                npu,
+                                l + 1,
+                                n,
+                                n_a,
+                                p0,
+                                nth,
+                                vk_dual,
+                            ) == DualAttnPlan::NpuOnly
+                            && npu
+                                .attn_staging_for(
+                                    self.ws.get(next_out).ptr,
+                                    0,
+                                    n_a,
+                                    p0 + n,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    next_gate.is_some(),
+                                    use_kv_q8,
+                                )
+                                .is_some()
+                            && npu
+                                .attn_staging_for(
+                                    self.ws.get(next_out).ptr,
+                                    1,
+                                    n_b,
+                                    p0 + n,
+                                    nh,
+                                    nkv,
+                                    hd,
+                                    next_gate.is_some(),
+                                    use_kv_q8,
+                                )
+                                .is_some()
+                    );
 
                 for (part, Rows { r0: offset, n: n_b }) in tails.into_iter().enumerate() {
                     if n_b == 0 {
                         break;
                     }
-                    if tid == 0 {
-                        pf.npu_moe_pack_err[1].store(false, Relaxed);
-                        pf.npu_moe_unpack_err[1].store(false, Relaxed);
-                        pf.npu_moe_ok[1].store(false, Relaxed);
-                        let active_b = self.pf_moe_build_order(pf, l, offset, n_b, 1, ku, ne);
-                        let hot_ref = unsafe { npu.hot_cache_ref(l) };
-                        let win_ref = unsafe { npu.layer_window_mut(l) };
-                        let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
-                            n_b,
-                            de,
-                            ffe,
-                            &active_b,
-                            meta,
-                            &banks,
-                            hot_ref,
-                            win_ref,
-                            npu.moe_slab_supported(),
-                            gather_x_b,
-                            nth,
-                            ctx_pos,
-                            true,
-                            MAX_MOE_WAVES,
-                        );
-                        unsafe { *pf.npu_moe_plans[1].get() = plan_b };
-                    }
-                    ctx.barrier();
-                    let plan_b_opt = unsafe { &*pf.npu_moe_plans[1].get() };
-                    let shared_x_b_ok = if let Some(plan_b) = plan_b_opt.as_ref() {
-                        if plan_b.waves[0].gather_rows {
-                            let ok = self.pf_moe_pack_shared_x(
-                                ctx,
-                                pf,
-                                l,
-                                banks[1].x_ptr as *mut u16,
-                                1,
-                                offset,
+                    let use_pre = part == 0 && ub_prelaunched;
+                    let b_views = if use_pre { ub_banks } else { banks };
+                    if !use_pre {
+                        if tid == 0 {
+                            pf.npu_moe_pack_err[1].store(false, Relaxed);
+                            pf.npu_moe_unpack_err[1].store(false, Relaxed);
+                            pf.npu_moe_ok[1].store(false, Relaxed);
+                            let active_b = self.pf_moe_build_order(pf, l, offset, n_b, 1, ku, ne);
+                            let hot_ref = unsafe { npu.hot_cache_ref(l) };
+                            let win_ref = unsafe { npu.layer_window_mut(l) };
+                            let plan_b = crate::npu_prefill::plan_moe_waves_with_window(
                                 n_b,
                                 de,
+                                ffe,
+                                &active_b,
+                                meta,
+                                &b_views,
+                                hot_ref,
+                                win_ref,
+                                npu.moe_slab_supported(),
+                                gather_x_b,
+                                nth,
+                                ctx_pos,
+                                true,
+                                MAX_MOE_WAVES,
                             );
-                            if !ok && tid == 0 {
-                                npu.latch_fault(
-                                    "npu prefill: nonfinite/fp16-range MoE input".into(),
+                            unsafe { *pf.npu_moe_plans[1].get() = plan_b };
+                        }
+                        ctx.barrier();
+                    }
+                    let plan_b_opt = unsafe { &*pf.npu_moe_plans[1].get() };
+                    let shared_x_b_ok = if use_pre {
+                        true
+                    } else if let Some(plan_b) = plan_b_opt.as_ref() {
+                        if plan_b.waves[0].gather_rows {
+                            if part == 0 && ub_x_prepacked.get() {
+                                ub_x_prepacked_ok.get()
+                            } else {
+                                let ok = self.pf_moe_pack_shared_x(
+                                    ctx,
+                                    pf,
+                                    l,
+                                    banks[1].x_ptr as *mut u16,
+                                    1,
+                                    offset,
+                                    n_b,
+                                    de,
                                 );
-                                if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
-                                    wb.invalidate();
+                                if !ok && tid == 0 {
+                                    npu.latch_fault(
+                                        "npu prefill: nonfinite/fp16-range MoE input".into(),
+                                    );
+                                    if let Some(wb) = unsafe { npu.layer_window_mut(l) } {
+                                        wb.invalidate();
+                                    }
                                 }
+                                ok
                             }
-                            ok
                         } else {
                             true
                         }
@@ -12963,13 +13430,18 @@ impl<'a> Engine<'a> {
                         false
                     };
                     if let Some(plan_b) = plan_b_opt.as_ref().filter(|_| shared_x_b_ok) {
+                        let next_qkv_packed = std::cell::Cell::new(false);
+                        let run_prep_next_qkv = |ctx: &mut Ctx, ts: &mut PfThread| {
+                            self.pf_dual_prep_ua_qkv_pack(ctx, pf, ts, npu, l + 1, n, n_a);
+                            next_qkv_packed.set(true);
+                        };
                         let last_b_rpc = self.pf_moe_run_dual_waves(
                             ctx,
                             pf,
                             ts,
                             l,
                             npu,
-                            banks,
+                            b_views,
                             plan_b,
                             1,
                             offset,
@@ -12977,21 +13449,30 @@ impl<'a> Engine<'a> {
                             wge,
                             wue,
                             wde,
-                            0,
-                            WaveLaunch::default(),
-                            None,
+                            usize::from(use_pre),
+                            if use_pre {
+                                ub_w0_rpc
+                            } else {
+                                WaveLaunch::default()
+                            },
+                            if part == 0 && can_prefetch_next_npu_only {
+                                Some(&run_prep_next_qkv)
+                            } else {
+                                None
+                            },
                         );
                         if part == 0 && tails[1].n > 0 {
                             self.pf_route_tail(ctx, pf, ts, l, tails[1]);
                         }
                         let last_wb = plan_b.waves.len() - 1;
-                        self.pf_moe_finish_wave(
+                        let did_pack_next = next_qkv_packed.get();
+                        let (sub_next, _) = self.pf_moe_finish_wave_impl(
                             ctx,
                             pf,
                             ts,
                             l,
                             npu,
-                            banks[last_wb % 2],
+                            b_views[last_wb % 2],
                             &plan_b.waves[last_wb],
                             1,
                             offset,
@@ -13000,7 +13481,13 @@ impl<'a> Engine<'a> {
                             ne,
                             last_b_rpc,
                             true,
+                            did_pack_next.then_some(l + 1),
+                            None,
                         );
+                        if did_pack_next {
+                            cross.ua_npu_only_qkv_packed = true;
+                            cross.ua_npu_only_qkv_sub = sub_next;
+                        }
                     } else {
                         let fb_b: Vec<(u32, u32)> = unsafe {
                             let off = pf.off_b.s(0..ne + 1);
@@ -13132,8 +13619,29 @@ impl<'a> Engine<'a> {
                 ctx.barrier();
                 *cross = CrossLayerDualState::default();
             }
-            self.pf_layer_dual_npu_only(ctx, pf, ts, l, n, n_a, p0, run_full_ffn, last);
+            self.pf_layer_dual_npu_only(
+                ctx,
+                pf,
+                ts,
+                l,
+                n,
+                n_a,
+                p0,
+                run_full_ffn,
+                last,
+                vk_dual,
+                cross,
+            );
             return;
+        }
+        if cross.ua_npu_only_qkv_packed {
+            if tid == 0 && cross.ua_npu_only_qkv_sub {
+                unsafe { npu.wait_dense_begin_unpack() };
+                let _ = unsafe { npu.finish_unpack_dense(0) };
+            }
+            ctx.barrier();
+            cross.ua_npu_only_qkv_packed = false;
+            cross.ua_npu_only_qkv_sub = false;
         }
         let npu_hybrid_splits = match attn_plan {
             DualAttnPlan::NpuHybrid {
@@ -15071,6 +15579,7 @@ impl<'a> Engine<'a> {
                         false
                     };
                     let plan_a_use = plan_a_opt.as_ref().filter(|_| shared_x_a_ok);
+                    let run_cpu_mid_ov = |_ctx: &mut Ctx, ts: &mut PfThread| run_cpu_mid(ts);
                     let last_a_rpc = if let Some(plan_a) = plan_a_use {
                         self.pf_moe_run_dual_waves(
                             ctx,
@@ -15089,7 +15598,7 @@ impl<'a> Engine<'a> {
                             0,
                             WaveLaunch::default(),
                             if npu.triple_moe && is_npu_hybrid_b && q_cpu_b > 0 {
-                                Some(&run_cpu_mid)
+                                Some(&run_cpu_mid_ov)
                             } else {
                                 None
                             },
@@ -16385,7 +16894,7 @@ impl<'a> Engine<'a> {
         wde: WeightRef,
         start_w: usize,
         wave0_rpc: WaveLaunch,
-        mut overlap: Option<&dyn Fn(&mut PfThread)>,
+        mut overlap: Option<DualOverlapFn<'_>>,
     ) -> WaveLaunch {
         const MAX_MOE_WAVES: usize = 24;
         let d = &self.plan.desc;
@@ -16471,12 +16980,15 @@ impl<'a> Engine<'a> {
                 rpcs[first] = launch;
                 rpcs[w] = launch;
             }
-            // A staged pair has no RPC until its second bank is ready. Keep
-            // this branch independent of T0-only RPC success so all workers
-            // advance the same attention work counter, including on fallback.
-            if !pair || w != first {
+            // A staged pair has no RPC until its second bank is ready. For
+            // non-paired multi-wave passes starting at `w = 0`, wait until
+            // Wave 1 is also queued (`w == 1 || n_waves == 1`) so HMX has two
+            // full waves buffered while CPU executes `overlap`. Keep this
+            // branch independent of T0-only RPC success so all workers stay in
+            // lockstep on barriers and fallback counters.
+            if (!pair && (w >= 1 || n_waves == 1)) || (pair && w != first) {
                 if let Some(run) = overlap.take() {
-                    run(ts);
+                    run(ctx, ts);
                     ctx.barrier();
                 }
             }

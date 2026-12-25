@@ -882,7 +882,7 @@ static void oxe_vl_gemv_q4_K(int n, float * const * s, const void * vx, const vo
     // Keep the whole tile on Oryon. M2 benefits from two narrower
     // passes on short worker slices.
 #if defined(__linux__) && defined(KERNELS_SYS_Q4K_ASM)
-    const bool single = nl > 8 && (oxe_snapdragon() || (n >= 512 && n <= 4096 && nc >= 256 && oxe_m2_linux()));
+    const bool single = nl > 8 && (oxe_snapdragon_oryon() || (n >= 512 && n <= 4096 && nc >= 256 && oxe_m2_linux()));
 #else
     constexpr bool single = false;
 #endif

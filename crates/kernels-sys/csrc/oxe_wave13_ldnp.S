@@ -509,6 +509,7 @@ finish13 \name,\fixed
 #ifdef __linux__
 .set rows,1
     asymmetric oxe_w13_q4_keep,4
+asymmetric oxe_w13_q5_keep,5
     six oxe_w13_q6_keep
 #endif
 
