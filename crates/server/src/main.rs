@@ -131,7 +131,7 @@ fn default_qwen4_thread_tiers_from(
     sysfs_cpu_root: &std::path::Path,
 ) -> (usize, usize, usize) {
     let all: Vec<usize> = (0..total_cpus).collect();
-    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root)
+    qwen4_thread_tiers_for_mask(&all, total_cpus, sysfs_cpu_root, false)
 }
 
 #[cfg(any(test, feature = "flash"))]
@@ -139,6 +139,7 @@ fn qwen4_thread_tiers_for_mask(
     allowed: &[usize],
     total_cpus: usize,
     sysfs_cpu_root: &std::path::Path,
+    elite: bool,
 ) -> (usize, usize, usize) {
     if let Ok(data) = sched::placement::read_cpu_tree(sysfs_cpu_root) {
         if let Ok(placed) =
@@ -156,6 +157,7 @@ fn qwen4_thread_tiers_for_mask(
     match total_cpus {
         8 => return (6, 6, 7),
         10 => return (8, 8, 9),
+        12 if elite && allowed.len() == 12 => return (8, 8, 8),
         12 => return (8, 8, 11),
         _ => {}
     }
@@ -2352,6 +2354,7 @@ fn main() {
                 &sched::online_allowed_cpus(),
                 cpus,
                 std::path::Path::new("/sys/devices/system/cpu"),
+                server::cpu_pools::x1_elite(),
             );
             let qwen4_npu_auto = oxe_npu_prefill.is_some_and(|m| m.eq_ignore_ascii_case("auto"));
             let qwen4_npu_mode: Option<&str> = if qwen4_npu_auto {
@@ -3364,9 +3367,18 @@ mod default_pool_tests {
         let empty =
             std::env::temp_dir().join(format!("oxe-v0515-qwen4-tiers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&empty);
-        // Homogeneous X Plus and X Elite widen only for prefill.
+        // Preserve generic widths unless the full X Elite team is available.
         assert_eq!(default_qwen4_thread_tiers_from(8, &empty), (6, 6, 7));
         assert_eq!(default_qwen4_thread_tiers_from(12, &empty), (8, 8, 11));
+        let all: Vec<_> = (0..12).collect();
+        assert_eq!(
+            super::qwen4_thread_tiers_for_mask(&all, 12, &empty, true),
+            (8, 8, 8)
+        );
+        assert_eq!(
+            super::qwen4_thread_tiers_for_mask(&all[..8], 8, &empty, true),
+            (6, 6, 7)
+        );
         let defaults = super::default_qwen4_threads_from(12, &empty);
         let settings = |decode, batch, env: &[(&str, usize)]| {
             super::qwen4_thread_settings(defaults, None, decode, batch, |key| {

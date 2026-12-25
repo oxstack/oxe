@@ -12407,8 +12407,9 @@ mod tests {
         use crate::weights::{Backing, LoadOptions, Verify};
         use gguf::GgmlType;
 
-        // 1. Verify `dense_split_n`: 75% default on <=8c (65% on >8c), 90% when `w8a8` is active.
+        // 1. Verify `dense_split_n`: 75% default across widths, 90% when `w8a8` is active.
         assert_eq!(dense_split_n(2048, 8, false, false), 1536);
+        assert_eq!(dense_split_n(2048, 11, false, false), 1536);
         assert_eq!(dense_split_n(1024, 8, false, true), 896);
         assert_eq!(dense_split_n(256, 8, false, true), 224);
 

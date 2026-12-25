@@ -1455,6 +1455,7 @@ pub struct FastModel<'p> {
     doubles: Vec<Double>,
     singles: Vec<Single>,
     attention_store: Option<AttnStore>,
+    step_scratch: (Vec<f32>, Vec<f32>, Vec<f32>),
     txt_cache: Option<(Vec<f32>, Vec<f32>)>,
     first_block: Option<FirstBlock>,
     clk: StageClock,
@@ -1612,6 +1613,7 @@ impl FirstBlock {
 impl FastModel<'_> {
     /// Drop request-local activations without giving up the packed model.
     pub fn clear_prompt(&mut self) {
+        self.step_scratch = Default::default();
         self.txt_cache = None;
         self.first_block = None;
         self.attention_store = None;
@@ -1719,6 +1721,7 @@ impl PackedKlein {
             doubles: self.doubles,
             singles: self.singles,
             attention_store: self.attention_store,
+            step_scratch: Default::default(),
             txt_cache: None,
             first_block: None,
             clk: StageClock::default(),
@@ -2026,6 +2029,7 @@ impl<'p> FastModel<'p> {
             doubles,
             singles,
             attention_store: None,
+            step_scratch: Default::default(),
             txt_cache: None,
             first_block: None,
             clk: StageClock::default(),
@@ -3140,11 +3144,13 @@ impl FastModel<'_> {
             return Err("unsupported Metal Klein configuration");
         }
         self.attention_store = None;
+        self.step_scratch = Default::default();
         self.txt_cache = None;
         self.metal = true;
         let result = self.try_forward(input);
         self.metal = false;
         self.attention_store = None;
+        self.step_scratch = Default::default();
         self.txt_cache = None;
         result
     }
@@ -3199,7 +3205,19 @@ impl FastModel<'_> {
             let v = self.token_projection(&self.txt_in, &input.txt, n_txt)?;
             self.txt_cache = Some((input.txt.clone(), v));
         }
-        let mut txt = self.txt_cache.as_ref().expect("set above").1.clone();
+        // Only retain scratch for a matching shape. Failed and cancelled
+        // forwards drop their buffers instead of publishing partial rows.
+        let len = n.checked_mul(h).ok_or("activation size overflow")?;
+        let (mut txt, mut attn, mut gated) = std::mem::take(&mut self.step_scratch);
+        if attn.len() != len {
+            txt = Vec::with_capacity(len);
+            attn = vec![0.; len];
+            gated = Vec::new();
+        } else {
+            attn.fill(0.);
+            txt.clear();
+        }
+        txt.extend_from_slice(&self.txt_cache.as_ref().expect("set above").1);
         let emb = timestep_embedding(input.timestep, 256, 10000.0, 1000.0);
         let mut vec = self.time_in.apply(self.pool, &emb);
         vec.iter_mut().for_each(|v| *v = silu_exact(*v));
@@ -3242,8 +3260,7 @@ impl FastModel<'_> {
             let kv = if fp16 { 256 } else { 136 };
             store.hmx = Some(AlignedBytes::zeroed(24 * n * (256 + 2 * kv)));
         }
-        let mut attn = vec![0.; n * h];
-        let mut gated = Vec::new();
+
         // double blocks
         let t0 = Instant::now();
         // Dependent blocks must finish in order. Only offload QK for the
@@ -3336,12 +3353,13 @@ impl FastModel<'_> {
         times.single_blocks = t0.elapsed().as_secs_f64();
 
         self.attention_store = Some(store);
-        drop((attn, gated));
+
         // final layer on the image tokens (f32)
         let t0 = Instant::now();
         let ada = self.final_ada.apply(self.pool, &sv);
         let (shift, scale) = (&ada[..h], &ada[h..2 * h]);
-        let mut xm = vec![0.0f32; n_img * h];
+        // Attention is dead and the final norm overwrites every image row.
+        let xm = &mut attn[..n_img * h];
         let dst = SyncPtr(xm.as_mut_ptr());
         let plan = even_split(n_img, self.pool.nthreads());
         self.pool.run_job(&|ctx| {
@@ -3351,7 +3369,10 @@ impl FastModel<'_> {
                 layer_norm_modulate(&x[(n_txt + t) * h..(n_txt + t + 1) * h], shift, scale, row);
             }
         });
-        let out = self.token_projection(&self.final_lin, &xm, n_img)?;
+        let out = self.token_projection(&self.final_lin, xm, n_img)?;
+        if n <= 4608 && h <= 3072 && self.mlp <= 12288 && !self.cancelled() {
+            self.step_scratch = (x, attn, gated);
+        }
         times.final_layer = t0.elapsed().as_secs_f64();
         times.total = t_all.elapsed().as_secs_f64();
         let c = &self.clk;
@@ -3747,6 +3768,13 @@ mod tests {
         };
         let want = model.forward(&inp);
         assert!(model.attention_store.is_some());
+        let ptr = model.step_scratch.1.as_ptr();
+        assert_eq!(model.step_scratch.1.len(), 4 * model.hidden);
+        model.step_scratch.1.fill(f32::NAN);
+        assert_eq!(want, model.forward(&inp));
+        assert_eq!(ptr, model.step_scratch.1.as_ptr());
+        model.clear_prompt();
+        assert_eq!(model.step_scratch.1.capacity(), 0);
         assert_eq!(want, model.forward(&inp));
         assert!(want.iter().all(|x| x.is_finite()));
         let packed = model
