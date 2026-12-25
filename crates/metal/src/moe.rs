@@ -593,21 +593,44 @@ pub(super) fn prompt(
 
 pub const MAX_DECODE_CONTEXT: usize = 32_768;
 
+/// `OXE_MINI_METAL_DECODE=on|1` asks for resident Metal decode and makes a
+/// failed install fatal instead of falling back to the CPU path.
 pub fn decode_required() -> bool {
-    std::env::var_os("OXE_MINI_METAL_DECODE").is_some()
-        || std::env::var("OXE_FORBID_FALLBACK").as_deref() == Ok("1")
+    decode_requested(std::env::var("OXE_MINI_METAL_DECODE").ok().as_deref())
 }
 
-/// The native session checks unified memory and the working-set limit.
+fn decode_requested(value: Option<&str>) -> bool {
+    matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "on")
+    )
+}
+
+/// Resident Metal decode is opt-in. Single-token Metal decode runs at ~80
+/// tok/s on Apple M4 Pro against ~107 tok/s for the CPU SME2 path, so the
+/// default keeps decode on the CPU and leaves Metal to prefill. The native
+/// session checks unified memory and the working-set limit.
 pub fn decode_enabled() -> bool {
-    cfg!(feature = "mini-gemv")
-        && crate::resident_enabled()
-        && !matches!(
-            std::env::var("OXE_MINI_METAL_DECODE")
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Ok("0" | "off")
-        )
+    cfg!(feature = "mini-gemv") && crate::resident_enabled() && decode_required()
+}
+
+#[cfg(test)]
+mod decode_gate_tests {
+    use super::decode_requested;
+
+    #[test]
+    fn metal_decode_is_opt_in() {
+        assert!(!decode_requested(None));
+        assert!(!decode_requested(Some("")));
+        assert!(!decode_requested(Some("off")));
+        assert!(!decode_requested(Some("0")));
+        assert!(!decode_requested(Some("true")));
+        assert!(!decode_requested(Some("yes")));
+        assert!(!decode_requested(Some("auto")));
+        assert!(decode_requested(Some("on")));
+        assert!(decode_requested(Some(" 1 ")));
+        assert!(decode_requested(Some("ON")));
+    }
 }
 
 pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
@@ -621,13 +644,7 @@ pub fn attach(engine: &mut Engine<'_>) -> Result<(), String> {
             .as_deref(),
         Ok("0" | "off")
     );
-    match install(engine, batch) {
-        Err(reason) if !decode_required() => {
-            eprintln!("MiniCPM5 Metal unavailable ({reason}), using CPU");
-            Ok(())
-        }
-        result => result,
-    }
+    install(engine, batch)
 }
 
 fn install(engine: &mut Engine<'_>, batch: bool) -> Result<(), String> {

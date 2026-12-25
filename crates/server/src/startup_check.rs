@@ -349,7 +349,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_MLX_DIRECT_AUDIT", Kind::Bool01),
     ("OXE_QWEN4_METAL_SWARM", Kind::Bool01),
     ("OXE_QWEN4_MULTI_BATCH", Kind::Bool01),
-    ("OXE_MINI_METAL_DECODE", Kind::Word(&["on", "off", "0"])),
+    (
+        "OXE_MINI_METAL_DECODE",
+        Kind::Word(&["on", "off", "0", "1"]),
+    ),
     ("OXE_METAL_CHAIN", Kind::Word(&["off", "auto", "on"])),
     ("OXE_MINI_METAL_PRUNE", Kind::Word(&["on", "off"])),
     ("OXE_METAL_QWEN_FIXED_K", Kind::Word(&["on", "off"])),
@@ -1768,6 +1771,19 @@ fn known_environment_keys_are_unique() {
             .errors
             .is_empty());
     }
+    for value in ["on", "off", "0", "1"] {
+        assert!(
+            check_env(&[("OXE_MINI_METAL_DECODE".into(), value.into())])
+                .errors
+                .is_empty(),
+            "OXE_MINI_METAL_DECODE={value}"
+        );
+    }
+    assert!(
+        !check_env(&[("OXE_MINI_METAL_DECODE".into(), "invalid".into())])
+            .errors
+            .is_empty()
+    );
     let runtime: std::collections::HashSet<&str> = runtime_keys().collect();
     for key in ["OXE_QSA_UNION", "OXE_ADAPTIVE_MOE_SPEC"] {
         assert!(runtime.contains(key), "{key} missing from runtime_keys");
