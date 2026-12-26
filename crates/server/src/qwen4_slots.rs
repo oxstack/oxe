@@ -925,7 +925,7 @@ mod continuous {
             // The worker owns one device, including all RPC buffers. Peers
             // borrow its callbacks and are dropped before the worker unlocks.
             #[cfg(feature = "flash-npu")]
-            Self::attach_npu(&mut ctx, &self._npu, false, false);
+            Self::attach_npu(&mut ctx, &self._npu, false, 0);
             let parent = if init_mtp {
                 ctx.mtp_init().map_err(EngineError)?;
                 vec![0.; ctx.h_dim()]
