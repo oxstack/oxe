@@ -2994,43 +2994,30 @@ fn step_single_slot_fast<E: Engine>(
                 }
                 return Ok(false);
             }
-            Ok(None) => {
-                // No speculative drafter on this engine -> fast `decode_argmax`.
-                match w.engine.decode_argmax(t) {
-                    Ok(g) => {
-                        slot.all_tokens.push(t);
-                        let kv_after = pos0 + 1;
-                        match slot.accept_token(
-                            tok,
-                            g,
-                            None,
-                            kv_after,
-                            n_ctx,
-                            repeat_watchdog,
-                            false,
-                        ) {
-                            Ok(true) => {
-                                slot.pending_tok = Some(g);
-                                return Ok(true);
-                            }
-                            Ok(false) => return Ok(false),
-                            Err(e) => {
-                                slot.stop = StopType::None;
-                                return Err(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        slot.stop = StopType::None;
-                        return Err(GenError::Engine(e));
-                    }
-                }
-            }
+            Ok(None) => {}
             Err(e) => {
                 slot.stop = StopType::None;
                 return Err(GenError::Engine(e));
             }
         }
+    }
+
+    // Explicitly disabling speculation still permits the same top-one
+    // decode as a missing drafter. Avoid copying the full vocabulary for
+    // each solo step, including the tail after the last peer retires.
+    if slot.gp.sampling.temperature == 0.0 && !slot.needs_logits() && w.trace_logits.is_none() {
+        let g = w.engine.decode_argmax(t).map_err(|e| {
+            slot.stop = StopType::None;
+            GenError::Engine(e)
+        })?;
+        slot.all_tokens.push(t);
+        let more = slot
+            .accept_token(tok, g, None, pos0 + 1, n_ctx, repeat_watchdog, false)
+            .inspect_err(|_| slot.stop = StopType::None)?;
+        if more {
+            slot.pending_tok = Some(g);
+        }
+        return Ok(more);
     }
 
     // A solo HTTP slot can use the same sampled walk as Worker::gen_steps.

@@ -900,15 +900,20 @@ mod tests {
         let progress = Arc::new(AtomicUsize::new(0));
         let (tx, _unread) = tokio::sync::mpsc::channel(2);
         let mut replies = Vec::new();
-        for (i, n) in [24, 20, 16, 3, 8].into_iter().enumerate() {
+        for (i, n) in [24, 20, 16, 9, 3, 8].into_iter().enumerate() {
             let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
             let mut gp = GenParams {
                 n_predict: n,
                 cache_prompt: false,
+                // Exercise plain greedy steps before admission and after
+                // retirement. The cancelled serial request must not block
+                // the two short requests queued behind it.
+                spec_depth: Some(0),
+                session: (i == 3).then(|| "cancelled".into()),
                 cancel: Some(if i == 1 {
                     joining.clone()
                 } else {
-                    Default::default()
+                    Arc::new(AtomicBool::new(i == 3))
                 }),
                 ..Default::default()
             };
@@ -945,10 +950,10 @@ mod tests {
         assert_eq!(st.batch.peak_active.load(Ordering::Relaxed), 2);
         for (i, rx) in replies.into_iter().enumerate() {
             let result = rx.try_recv().unwrap();
-            if matches!(i, 1 | 2) {
+            if matches!(i, 1..=3) {
                 assert!(matches!(result, Err(GenError::Cancelled)));
             } else {
-                let n = [24, 0, 0, 3, 8][i];
+                let n = [24, 0, 0, 0, 3, 8][i];
                 let expected: Vec<_> = (0..n).map(|j| 8 + i as u32 * 7 + j % 7).collect();
                 assert_eq!(result.unwrap().tokens, expected);
             }
