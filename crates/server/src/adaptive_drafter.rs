@@ -172,8 +172,16 @@ impl Cascade {
         proposals == 0 || !confidence.is_finite() || confidence < floor.max(0.35)
     }
 
-    pub fn observe_dflash(&mut self, missed_vocab: bool, accepted: usize) {
-        self.remaining = if missed_vocab || accepted == 0 { 3 } else { 0 };
+    pub fn observe_dflash(&mut self, path: &[i32], active_parents: &[i32], missed_vocab: bool) {
+        // At a leaf the next token is a bonus anchor, not a failed prediction.
+        // Siblings can remain even when every edge on this path was accepted.
+        let rejected_child =
+            missed_vocab && path.last().is_some_and(|p| active_parents.contains(p));
+        self.remaining = if path.len() == 1 || rejected_child {
+            3
+        } else {
+            0
+        };
     }
 
     pub fn observe_mtp(&mut self, accepted: usize) {
@@ -196,8 +204,8 @@ fn cascade_abstention_miss_confidence_and_reprobe() {
     assert!(Cascade::fallback(2, 0.6, 0.7));
     assert!(!Cascade::fallback(1, 0.6, 0.));
     let mut c = Cascade::default();
-    for (miss, hits) in [(true, 2), (false, 0)] {
-        c.observe_dflash(miss, hits);
+    for (miss, path) in [(true, &[0, 1, 2][..]), (false, &[0][..])] {
+        c.observe_dflash(path, &[-1, 0, 1, 2], miss);
         for k in [3, 1, 2] {
             assert!(c.prefer_mtp());
             c.observe_mtp(k);
@@ -207,5 +215,20 @@ fn cascade_abstention_miss_confidence_and_reprobe() {
     c.observe_mtp(1);
     assert!(c.prefer_mtp());
     c.observe_mtp(0);
+    assert!(!c.prefer_mtp());
+}
+
+#[cfg(feature = "flash")]
+#[test]
+fn cascade_ignores_unseen_bonus_anchor_at_linear_and_tree_leaves() {
+    let mut c = Cascade::default();
+    c.observe_dflash(&[0, 1, 2], &[-1, 0, 1], true);
+    assert!(!c.prefer_mtp());
+    let tree = [-1, 0, 0, 2, 1];
+    c.observe_dflash(&[0, 2, 3], &tree, true);
+    assert!(!c.prefer_mtp());
+    c.observe_dflash(&[0, 2], &tree, true);
+    assert!(c.prefer_mtp());
+    c.observe_dflash(&[0, 2], &tree, false);
     assert!(!c.prefer_mtp());
 }

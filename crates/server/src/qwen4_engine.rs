@@ -5526,7 +5526,7 @@ impl Qwen4Engine {
         };
         let avail = end.saturating_sub(pos + 1);
         let df = self.dflash2.as_ref().unwrap();
-        let cascade = triple.is_none()
+        let mut cascade = triple.is_none()
             && self.extent.is_none()
             && self.mtp.as_ref().is_some_and(|m| m.synced);
         let prefer_mtp = cascade && df.cascade.prefer_mtp();
@@ -5930,6 +5930,8 @@ impl Qwen4Engine {
                 match guard_dec {
                     model::dflash::GuardDecision::CalibratePlain => {
                         // Arm 4: 1-token plain calibration step to anchor live `V(1)`.
+                        // This empty draft is deliberate. Keep the verifier at width one.
+                        cascade = false;
                         (
                             model::dflash::DraftArm::Plain,
                             0usize,
@@ -6916,7 +6918,8 @@ impl Qwen4Engine {
                 let missed = argmaxes
                     .last()
                     .is_some_and(|&id| !df.model.covers_token(id, external_rows));
-                df.cascade.observe_dflash(missed, accepted);
+                df.cascade
+                    .observe_dflash(&path[..commit_m], &pslice[..n_active], missed);
             }
             if let Some(src) = copy_source.filter(|_| !tiny_copy) {
                 df.copy_survivals.observe(src, n_draft, accepted);
@@ -13016,7 +13019,9 @@ mod tests {
                 df.ouroboros.reset();
                 let copies = df.sam_steps + df.cheap_tree_steps;
                 df.guard.reset();
-                df.cascade.observe_dflash(first_mtp ^ (step % 2 == 1), 1);
+                // Model one accepted edge followed by an optional vocabulary miss.
+                df.cascade
+                    .observe_dflash(&[0, 1], &[-1, 0, 1], first_mtp ^ (step % 2 == 1));
                 let before = e.n_past();
                 let drafted = e.spec_counters().0;
                 let (extra, winners) = e.decode_spec_argmax(ids[pos]).unwrap().unwrap();
@@ -13063,7 +13068,7 @@ mod tests {
             df.guard.reset();
             df.recycler.reset();
             df.ouroboros.reset();
-            df.cascade.observe_dflash(first_mtp, 1);
+            df.cascade.observe_dflash(&[0, 1], &[-1, 0, 1], first_mtp);
             e.set_cancel(Some(std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(true),
             )));
@@ -13075,6 +13080,25 @@ mod tests {
             assert_eq!(crate::sampling::argmax(e.prefill(&prompt).unwrap()), ids[0]);
             assert!(e.mtp.as_ref().unwrap().synced);
         }
+        // A scheduled V(1) probe must verify just the anchor, even with
+        // blk.40 available and no copy proposals.
+        e.horizon = false;
+        e.auto_horizon = false;
+        let df = e.dflash2.as_mut().unwrap();
+        df.guard = model::dflash::DsparkGuard::new();
+        for _ in 0..model::dflash::DsparkGuard::CAL_PLAIN_AFTER_OBS {
+            df.guard
+                .observe_neural_step_with_plain_obs(1, 35., 30., false);
+        }
+        assert_eq!(
+            df.guard.clone().decide(),
+            model::dflash::GuardDecision::CalibratePlain
+        );
+        let drafted = e.spec_counters().0;
+        let (extra, winners) = e.decode_spec_argmax(ids[0]).unwrap().unwrap();
+        assert_eq!(drafted, e.spec_counters().0);
+        assert!(extra.is_empty());
+        assert_eq!(winners, [ids[1]]);
     }
 
     #[test]

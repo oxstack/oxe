@@ -164,25 +164,39 @@ pub const DRAFT_ROWS: usize = 16_384;
 /// A ranking is a preference, never an override of EOS or caller-supplied control IDs.
 /// Only accept whole, bounded lists of distinct in-vocabulary IDs.
 pub fn startup_ids(model: &Path, specials: &[i32]) -> Vec<i32> {
-    let path = std::env::var_os("OXE_QWEN4_MTP_VOCAB")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let mut path = model.as_os_str().to_owned();
-            path.push(".mtp-vocab.bin");
-            PathBuf::from(path)
-        });
-    with_ranking(&path, specials)
+    if let Some(path) = std::env::var_os("OXE_QWEN4_MTP_VOCAB") {
+        return with_ranking(Path::new(&path), specials, true);
+    }
+    let mut path = model.as_os_str().to_owned();
+    path.push(".mtp-vocab.bin");
+    with_ranking(Path::new(&path), specials, false)
 }
 
-fn with_ranking(path: &Path, specials: &[i32]) -> Vec<i32> {
+// Only a missing auto-discovered file is expected. A dangling symlink is
+// itself present and should produce the same diagnostic as a broken override.
+fn missing_optional(path: &Path, explicit: bool) -> bool {
+    !explicit
+        && matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn with_ranking(path: &Path, specials: &[i32], explicit: bool) -> Vec<i32> {
     let mut ids = specials.to_vec();
     match read_ids(path) {
         Ok(ranking) if valid_ranking(&ranking) => {
             eprintln!("qwen4-mtp: MTPV1 ranking ({} IDs)", ranking.len());
             ids.extend(ranking);
         }
-        _ if path.exists() => eprintln!("qwen4-mtp: ignoring invalid MTPV1 sidecar"),
-        _ => {}
+        Err(_) if missing_optional(path, explicit) => {}
+        _ => {
+            let source = if explicit {
+                "OXE_QWEN4_MTP_VOCAB"
+            } else {
+                "MTPV1 sidecar"
+            };
+            eprintln!(
+                "qwen4-mtp: cannot read a valid ranking from {source}, using built-in vocabulary"
+            );
+        }
     }
     ids
 }
@@ -294,23 +308,40 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("model.gguf.mtp-vocab.bin");
         let specials = [248046, 248044];
-        assert_eq!(with_ranking(&path, &specials), specials);
+        assert_eq!(with_ranking(&path, &specials, false), specials);
         write_ids(&path, &[91_333, 1, 0]).unwrap();
         assert_eq!(
-            with_ranking(&path, &specials),
+            with_ranking(&path, &specials, false),
             [248046, 248044, 91_333, 1, 0]
         );
         write_ids(&path, &[91_333, -1]).unwrap();
-        assert_eq!(with_ranking(&path, &specials), specials);
+        assert_eq!(with_ranking(&path, &specials, false), specials);
         let mut bad = MAGIC.to_vec();
         bad.extend_from_slice(&u64::MAX.to_le_bytes());
         fs::write(&path, bad).unwrap();
-        assert_eq!(with_ranking(&path, &specials), specials);
+        assert_eq!(with_ranking(&path, &specials, false), specials);
         fs::File::create(&path)
             .unwrap()
             .set_len(17 + 4 * crate::model::N_VOCAB as u64)
             .unwrap();
-        assert_eq!(with_ranking(&path, &specials), specials);
+        assert_eq!(with_ranking(&path, &specials, false), specials);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_absent_implicit_sidecars_are_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.bin");
+        assert!(missing_optional(&path, false));
+        assert!(!missing_optional(&path, true));
+        assert_eq!(with_ranking(&path, &[7], true), [7]);
+        std::os::unix::fs::symlink("no-target", &path).unwrap();
+        for explicit in [true, false] {
+            assert!(!missing_optional(&path, explicit));
+            assert_eq!(with_ranking(&path, &[7], explicit), [7]);
+            assert!(!missing_optional(dir.path(), explicit));
+            assert_eq!(with_ranking(dir.path(), &[7], explicit), [7]);
+        }
     }
 
     #[test]
