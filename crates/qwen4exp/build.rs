@@ -194,10 +194,17 @@ fn main() {
             .expect("embed Metal chain");
         let planes = std::fs::read_to_string(csrc.join("planes.metal")).expect("read Metal planes");
         let step = std::fs::read_to_string(csrc.join("step.metal")).expect("read Metal step");
-        std::fs::write(out.join("step_source.h"),
-            format!("R\"metal(#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n#define QWEN_STEP 1\n{panels}\n{grouped}\n{source}\n{qsa}\n{chain}\n{step}\n{planes})metal\""))
-            .expect("embed Metal step");
-        cc::Build::new()
+        let shader = format!("#include <metal_stdlib>\nusing namespace metal;\n#define RESIDENT_PANEL 1\n#define QWEN_GROUPED 1\n#define QWEN_STEP 1\n{panels}\n{grouped}\n{source}\n{qsa}\n{chain}\n{step}\n{planes}");
+        std::fs::write(
+            out.join("step_source.h"),
+            format!("R\"metal({shader})metal\""),
+        )
+        .expect("embed Metal step");
+        let mut metal = cc::Build::new();
+        if precompile_step(&out, &shader) {
+            metal.define("QWEN_EMBED_STEP", None);
+        }
+        metal
             .cpp(true)
             .flag("-std=c++17")
             .flag("-fobjc-arc")
@@ -237,6 +244,41 @@ fn main() {
     println!("cargo:rustc-env=OXF_GGML_PROD_CPU_SHA={cpu_sha}");
     println!("cargo:rerun-if-changed={}", v.display());
     println!("cargo:rustc-env=OXF_KERNEL_CFLAGS=-O3 -DNDEBUG -std=gnu11 {actual}");
+}
+
+// Keep source compilation available without the optional Metal toolchain.
+fn precompile_step(out: &std::path::Path, source: &str) -> bool {
+    use std::fmt::Write;
+    std::fs::write(out.join("step.metal"), source).expect("stage Metal step");
+    let status = Command::new("xcrun")
+        .current_dir(out)
+        .args([
+            "metal",
+            "-std=metal3.2",
+            "-mmacosx-version-min=15.0",
+            "-fmetal-math-mode=safe",
+            "-fmetal-math-fp32-functions=precise",
+            "-fmodules-cache-path=metal-modules",
+            "-DQWEN_STEP_TILES=1",
+            "step.metal",
+            "-o",
+            "step.metallib",
+        ])
+        .output();
+    if !status.is_ok_and(|o| o.status.success()) {
+        return false;
+    }
+    let bytes = std::fs::read(out.join("step.metallib")).expect("read compiled Metal step");
+    let mut data = String::new();
+    for line in bytes.chunks(64) {
+        data.push('"');
+        for byte in line {
+            write!(data, "\\x{byte:02x}").unwrap();
+        }
+        data.push_str("\"\n");
+    }
+    std::fs::write(out.join("step_binary.h"), data).unwrap();
+    true
 }
 
 /// Record the engine commit (plus "-dirty") in the M0 report; runs on every target, so a

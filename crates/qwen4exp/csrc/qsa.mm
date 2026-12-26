@@ -69,18 +69,24 @@ extern "C" bool fg_metal_qsa(ggml_tensor *dst) {
             for (unsigned i=1;i<=*m;++i) if (m[i]>=keys) return false;
             if (!directMask) memcpy(static_cast<unsigned *>(buf[3].contents)+t*width,m,(*m+1)*4);
         }
-        const char *src =
+        // The scratch lock also serializes first use and retries after a
+        // transient compilation failure. Never submit on a different device.
+        static id<MTLComputePipelineState> pipeline=nil;
+        if (!pipeline) {
+            const char *src =
 #include "qsa_source.h"
-        ;
-        auto opt=[MTLCompileOptions new];
-        opt.mathMode=MTLMathModeSafe;
-        static id<MTLLibrary> lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:nil];
-        auto fn=[lib newFunctionWithName:@"qsa"];
-        if (!fn) return false;
-        auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
-        if (pipeline.threadExecutionWidth!=32) return false;
-        if (lib.device!=dev) return false;
-        static id<MTLCommandQueue> queue=[dev newCommandQueue];
+            ;
+            auto opt=[MTLCompileOptions new];
+            opt.mathMode=MTLMathModeSafe;
+            auto lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:src] options:opt error:nil];
+            auto fn=[lib newFunctionWithName:@"qsa"];
+            if (!fn) return false;
+            pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
+        }
+        if (pipeline.device!=dev || pipeline.threadExecutionWidth!=32) return false;
+        static id<MTLCommandQueue> queue=nil;
+        if (!queue) queue=[dev newCommandQueue];
+        if (!queue) return false;
         auto cmd=[queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
         if (!enc) return false;
