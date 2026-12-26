@@ -89,6 +89,11 @@ pub(crate) fn explicit_batch_from_env() -> bool {
             .is_ok_and(|v| v.trim().parse::<usize>().is_ok_and(|n| n > 1))
 }
 
+#[cfg(any(feature = "flash", test))]
+fn qwen4_multi_batch(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_none_or(|v| v == "1")
+}
+
 fn eligible(gp: &GenParams) -> bool {
     (gp.fast_mode == FastMode::Strict
         || (model::engine::batch_npu_enabled() && gp.sampling.temperature == 0.0))
@@ -210,8 +215,7 @@ pub struct BatchCoordinator {
     window: Duration,
     #[cfg(test)]
     pub(crate) peak_verified: AtomicUsize,
-    #[cfg(test)]
-    peak_active: AtomicUsize,
+    pub(crate) peak_active: AtomicUsize,
     #[cfg(test)]
     peak_rows: AtomicUsize,
     #[cfg(test)]
@@ -243,7 +247,6 @@ impl BatchCoordinator {
             window: Duration::ZERO,
             #[cfg(test)]
             peak_verified: AtomicUsize::new(0),
-            #[cfg(test)]
             peak_active: AtomicUsize::new(0),
             #[cfg(test)]
             peak_rows: AtomicUsize::new(0),
@@ -308,7 +311,7 @@ impl BatchCoordinator {
     }
 
     #[cfg(feature = "flash")]
-    pub(crate) fn enable_qwen4<E: Engine>(&mut self, engine: &E) {
+    pub(crate) fn enable_qwen4<E: Engine>(&mut self, worker: &Worker<E>) {
         use qwen4_driver::BatchEngine;
         #[cfg(all(
             feature = "flash",
@@ -317,7 +320,7 @@ impl BatchCoordinator {
         ))]
         if self.is_explicit()
             && self.max_seqs() > 1
-            && (engine as &dyn Any)
+            && (&worker.engine as &dyn Any)
                 .downcast_ref::<crate::fitq_engine::Native>()
                 .is_some_and(BatchEngine::continuous_http)
         {
@@ -325,10 +328,14 @@ impl BatchCoordinator {
             self.set_max_seqs(self.max_seqs().min(4));
         }
         if self.max_seqs() > 1
-            && std::env::var("OXE_QWEN4_MULTI_BATCH").as_deref() == Ok("1")
-            && (engine as &dyn Any)
+            && qwen4_multi_batch(std::env::var_os("OXE_QWEN4_MULTI_BATCH").as_deref())
+            && !qwen4_driver::requires_serial(worker)
+            && (&worker.engine as &dyn Any)
                 .downcast_ref::<crate::qwen4_engine::Qwen4Engine>()
-                .is_some_and(BatchEngine::continuous_http)
+                .is_some_and(|e| {
+                    e.continuous_http()
+                        && e.chat_fits(2, history_bytes(e.n_ctx(), 0).saturating_mul(2), 0)
+                })
         {
             self.qwen4 = true;
             self.set_max_seqs(self.max_seqs().min(
@@ -393,6 +400,20 @@ impl BatchCoordinator {
         let req = q.pending.pop_front()?;
         self.pending_count.store(q.pending.len(), Release);
         Some(req)
+    }
+
+    fn reap_cancelled(&self) -> bool {
+        let mut q = self.q.lock().unwrap_or_else(|p| p.into_inner());
+        let mut removed = false;
+        while q.pending.front().is_some_and(|req| req.gp.cancelled()) {
+            let req = q.pending.pop_front().unwrap();
+            let _ = req.done_tx.send(Err(GenError::Cancelled));
+            removed = true;
+        }
+        if removed {
+            self.pending_count.store(q.pending.len(), Release);
+        }
+        removed
     }
 
     // Only wait after a second request exists. Anchor the deadline to its
@@ -1235,6 +1256,26 @@ fn cold_splits(msg_split: bool, strict_tail: bool, req: &PendingReq) -> Vec<usiz
     splits
 }
 
+fn http_splits<E: Engine>(w: &Worker<E>, req: &PendingReq) -> Vec<usize> {
+    let splits = cold_splits(w.msg_split, w.strict_t1_tail, req);
+    // A peer starts at zero even when the primary is mid-decode. Apply
+    // the same resident anchor rule as Worker::generate to both graphs.
+    #[cfg(all(feature = "flash", target_os = "macos", target_arch = "aarch64"))]
+    if let Some(e) = (&w.engine as &dyn Any)
+        .downcast_ref::<crate::qwen4_engine::Qwen4Engine>()
+        .filter(|e| !w.strict_t1_tail && e.cold_resident_prompt(req.prompt.len()))
+    {
+        let mut splits = splits;
+        let anchor = req
+            .gp
+            .first_user
+            .filter(|&p| w.msg_split && e.cold_resident_prompt(p));
+        splits.retain(|&p| anchor.is_some_and(|start| p >= start));
+        return splits;
+    }
+    splits
+}
+
 #[derive(Default)]
 struct ForkGroup {
     serial: bool,
@@ -1529,7 +1570,7 @@ fn admit_primary_slot<E: Engine>(
 
     let fold_tail = !w.strict_t1_tail;
     let untainted = w.cache.strict_taint_pos().is_none();
-    let plan = cold_splits(w.msg_split, w.strict_t1_tail, &req);
+    let plan = http_splits(w, &req);
     let cow = (&w.engine as &dyn Any)
         .downcast_ref::<OxeEngine>()
         .and_then(|oxe| cow_request(oxe, &req, w.ubatch, w.strict_t1_tail, &plan));
@@ -2555,7 +2596,6 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
             }
         }
 
-        #[cfg(test)]
         st.batch.peak_active.fetch_max(total, Ordering::Relaxed);
         let sweeps = total.div_ceil(lanes.min(MAX_BATCH_SLOTS));
         let width = total.div_ceil(sweeps);
@@ -2961,43 +3001,30 @@ fn step_single_slot_fast<E: Engine>(
                 }
                 return Ok(false);
             }
-            Ok(None) => {
-                // No speculative drafter on this engine -> fast `decode_argmax`.
-                match w.engine.decode_argmax(t) {
-                    Ok(g) => {
-                        slot.all_tokens.push(t);
-                        let kv_after = pos0 + 1;
-                        match slot.accept_token(
-                            tok,
-                            g,
-                            None,
-                            kv_after,
-                            n_ctx,
-                            repeat_watchdog,
-                            false,
-                        ) {
-                            Ok(true) => {
-                                slot.pending_tok = Some(g);
-                                return Ok(true);
-                            }
-                            Ok(false) => return Ok(false),
-                            Err(e) => {
-                                slot.stop = StopType::None;
-                                return Err(e);
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        slot.stop = StopType::None;
-                        return Err(GenError::Engine(e));
-                    }
-                }
-            }
+            Ok(None) => {}
             Err(e) => {
                 slot.stop = StopType::None;
                 return Err(GenError::Engine(e));
             }
         }
+    }
+
+    // Explicitly disabling speculation still permits the same top-one
+    // decode as a missing drafter. Avoid copying the full vocabulary for
+    // each solo step, including the tail after the last peer retires.
+    if slot.gp.sampling.temperature == 0.0 && !slot.needs_logits() && w.trace_logits.is_none() {
+        let g = w.engine.decode_argmax(t).map_err(|e| {
+            slot.stop = StopType::None;
+            GenError::Engine(e)
+        })?;
+        slot.all_tokens.push(t);
+        let more = slot
+            .accept_token(tok, g, None, pos0 + 1, n_ctx, repeat_watchdog, false)
+            .inspect_err(|_| slot.stop = StopType::None)?;
+        if more {
+            slot.pending_tok = Some(g);
+        }
+        return Ok(more);
     }
 
     // A solo HTTP slot can use the same sampled walk as Worker::gen_steps.
@@ -4413,6 +4440,15 @@ mod tests {
         drop(worker);
         drop(st);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn qwen4_auto_and_explicit_opt_out() {
+        assert!(qwen4_multi_batch(None));
+        assert!(qwen4_multi_batch(Some("1".as_ref())));
+        for value in ["0", "", "true", "2"] {
+            assert!(!qwen4_multi_batch(Some(value.as_ref())));
+        }
     }
 
     #[test]

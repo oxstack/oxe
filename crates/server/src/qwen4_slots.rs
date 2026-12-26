@@ -788,6 +788,7 @@ fn live_independent_roots_match_isolated_logits() {
 mod continuous {
     use super::super::{Engine, Qwen4Engine};
     use crate::batch::qwen4_driver::{BatchEngine, ChatState};
+    use crate::qwen4_engine::graph_width;
     use crate::{
         cow_pool,
         engine::{EngineError, Result},
@@ -866,6 +867,15 @@ mod continuous {
     }
 
     impl ChatState for Chat {
+        fn set_prefill_cancel(
+            &mut self,
+            flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        ) {
+            // Only the private graph may observe a client abort between nodes.
+            // Packed steps retire cancelled clients at their commit boundary.
+            self.ctx.set_abort(flag);
+        }
+
         fn cohort_credit(&self) -> usize {
             self.ctx.cohort_credit()
         }
@@ -911,7 +921,11 @@ mod continuous {
                     std::ptr::from_ref(experts).cast_mut().cast(),
                 );
             }
-            ctx.set_expert_async(true);
+            ctx.set_expert_async(!experts.oxq2h_configured());
+            // The worker owns one device, including all RPC buffers. Peers
+            // borrow its callbacks and are dropped before the worker unlocks.
+            #[cfg(feature = "flash-npu")]
+            Self::attach_npu(&mut ctx, &self._npu, false, false);
             let parent = if init_mtp {
                 ctx.mtp_init().map_err(EngineError)?;
                 vec![0.; ctx.h_dim()]
@@ -926,48 +940,112 @@ mod continuous {
         }
     }
 
+    // At most one joining graph can own prompt scratch. Larger CPU or
+    // Metal calls keep their original grid on the serial path.
+    const MAX_JOIN_ROWS: usize = 4096;
+
+    struct ChatBudget {
+        state: usize,
+        pager: usize,
+        hidden: usize,
+        vocab: usize,
+        metal: bool,
+    }
+
+    impl ChatBudget {
+        fn bytes(&self, count: usize, shared: usize) -> Option<usize> {
+            // Count the retained primary even after its HTTP client retires.
+            let limit = if self.metal { 16 } else { 8 };
+            if !(1..=limit + 1).contains(&count) || self.state == 0 {
+                return None;
+            }
+            let state = self.state.checked_mul(count)?.checked_sub(shared)?;
+            // KV and GDN are in state. Charge graph workspace, index directory,
+            // pager staging and an optional MTP bank independently of sharing.
+            let workspace: usize = if self.metal { 768 << 20 } else { 192 << 20 };
+            let mtp = if self.hidden == 0 { 0 } else { 128 << 20 };
+            let lane = workspace
+                .checked_add(mtp)?
+                .checked_add(self.pager)?
+                .checked_add(self.vocab.checked_add(self.hidden)?.checked_mul(4)?)?;
+            let prompt = self
+                .hidden
+                .checked_mul(MAX_JOIN_ROWS + crate::qwen4_engine::MTP_CATCHUP_CHUNK)?
+                .checked_add(MAX_JOIN_ROWS)?
+                .checked_mul(4)?;
+            // Ragged verification holds flat and split rows during commit.
+            let verify = self
+                .vocab
+                .checked_mul(2)?
+                .checked_add(self.hidden)?
+                .checked_mul(25 * 4)?;
+            state
+                .checked_add(lane.checked_mul(count)?)?
+                .checked_add(512 << 20)?
+                .checked_add(prompt)?
+                .checked_add(verify)
+        }
+    }
+
     impl BatchEngine for Qwen4Engine {
         type Chat = Chat;
         fn continuous_cpu(&self) -> bool {
-            cfg!(all(target_os = "linux", target_arch = "aarch64")) && self.continuous_http()
+            // Quantum forks are a separate CPU-only API.
+            cfg!(all(target_os = "linux", target_arch = "aarch64"))
+                && !self.npu_active()
+                && self.continuous_http()
         }
 
         fn continuous_http(&self) -> bool {
             (cfg!(all(target_os = "linux", target_arch = "aarch64"))
                 || (cfg!(all(target_os = "macos", target_arch = "aarch64"))
                     && self.use_metal_steps()
+                    && !self.ctx.is_kv_paged()
+                    && self.context <= 65536
                     && std::env::var("OXE_QWEN4_METAL_SWARM").as_deref() == Ok("1")))
-                && !self.npu_active()
+                && !self.sleeping
                 && self._gpu.is_none()
                 && self.profile_graph.is_none()
                 && self._experts.is_some()
         }
 
         fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool {
-            // Account for untouched KV in every context, optional per-peer MTP
-            // state, the 32 MiB index directory, graph workspaces, and one
-            // joining prefill.
-            let overhead = if self.use_metal_steps() { 768 } else { 192 };
-            let mtp_bytes = if self.mtp.is_some() { 128 << 20 } else { 0 };
-            let bytes = self
-                .ctx
-                .state_bytes()
-                .saturating_add(overhead << 20)
-                .saturating_add(mtp_bytes)
-                .saturating_add(self.ctx.kv_pager_budget().map_or(0, |b| b.total_ram_bytes));
+            let pager = self.ctx.kv_pager_budget().map_or(0, |b| b.total_ram_bytes);
+            let budget = ChatBudget {
+                state: self.ctx.state_bytes(),
+                pager,
+                hidden: if self.mtp.is_some() {
+                    self.ctx.h_dim()
+                } else {
+                    0
+                },
+                vocab: self.n_vocab(),
+                metal: self.use_metal_steps(),
+            };
+            let Some(bytes) = budget.bytes(count, shared.saturating_add(self.ctx.cohort_credit()))
+            else {
+                return false;
+            };
+            let Some(experts) = self._experts.as_deref() else {
+                return false;
+            };
+            let pending = experts.pending_arena_bytes();
             cow_pool::require(
                 cow_pool::headroom(),
-                &[
-                    cow_pool::reserve(self.context),
-                    bytes
-                        .saturating_mul(count)
-                        .saturating_sub(shared)
-                        .saturating_sub(self.ctx.cohort_credit()),
-                    history,
-                    512 << 20,
-                ],
+                &[cow_pool::reserve(self.context), pending, bytes, history],
             )
             .is_ok()
+        }
+
+        fn chat_pass_width(&self) -> usize {
+            graph_width(self.npu_active(), self.w4a8_prepared())
+        }
+
+        fn chat_prefill_fits(&self, prompt: usize, step: usize) -> bool {
+            // A large cold Metal submission can cross the worker's normal
+            // cancellation grid. Keep that schedule on the resident path.
+            (!self.use_metal_steps() || prompt <= step)
+                && prompt.min(step).min(self.chat_pass_width()) <= MAX_JOIN_ROWS
         }
 
         fn fork_chats(&self, count: usize, _limit: usize) -> Result<Vec<Chat>> {
@@ -991,11 +1069,24 @@ mod continuous {
                 self._experts.as_deref().expect("chat admission"),
                 self.use_metal_steps(),
             )?;
+            if !(1..=MAX_JOIN_ROWS).contains(&tokens.len())
+                || tokens.len() > self.chat_pass_width()
+                || tokens.len() > self.context.saturating_sub(chat.pos())
+            {
+                return Err(EngineError("invalid Qwen4 joining pass".into()));
+            }
             let ids: Vec<_> = tokens.iter().map(|&t| t as i32).collect();
             let threads =
-                qwen4exp::graph::active_threads(ids.len(), self.threads, self.threads_batch);
+                qwen4exp::graph::active_threads(ids.len(), self.threads, self.threads_prompt);
+            #[cfg(feature = "flash-npu")]
+            let lease =
+                Self::prefill_lease(self._npu.as_deref(), self._experts.as_deref(), ids.len());
             if !chat.parent.is_empty() {
-                let mut hidden = vec![0.; ids.len() * chat.parent.len()];
+                let len = ids
+                    .len()
+                    .checked_mul(chat.parent.len())
+                    .ok_or_else(|| EngineError("Qwen4 MTP staging overflow".into()))?;
+                let mut hidden = vec![0.; len];
                 if last {
                     chat.ctx
                         .decode_h(&ids, threads, &mut chat.logits, &mut hidden)
@@ -1016,6 +1107,13 @@ mod continuous {
                 chat.ctx.release_prefill_scratch();
             } else {
                 chat.ctx.decode_quiet(&ids, threads).map_err(EngineError)?;
+            }
+            #[cfg(feature = "flash-npu")]
+            {
+                drop(lease);
+                if let Some(npu) = &self._npu {
+                    npu.check_moe_arithmetic().map_err(EngineError)?;
+                }
             }
             Ok(())
         }
@@ -1168,6 +1266,29 @@ mod continuous {
             )
     }
 
+    #[test]
+    fn private_graph_budget_checks_capacity_overflow_and_shared_credit() {
+        let mut budget = ChatBudget {
+            state: 64 << 20,
+            pager: 32 << 20,
+            hidden: 0,
+            vocab: 248320,
+            metal: false,
+        };
+        let two = budget.bytes(2, 0).unwrap();
+        let eight = budget.bytes(8, 0).unwrap();
+        assert!(eight - two >= 6 * (budget.state + budget.pager + (192 << 20)));
+        assert_eq!(budget.bytes(8, 1024), Some(eight - 1024));
+        assert_eq!(budget.bytes(2, usize::MAX), None);
+        assert_eq!(budget.bytes(10, 0), None);
+        budget.hidden = 8192;
+        assert!(budget.bytes(2, 0).unwrap() > two + (256 << 20));
+        budget.metal = true;
+        assert!(budget.bytes(16, 0).is_some());
+        budget.pager = usize::MAX;
+        assert_eq!(budget.bytes(2, 0), None);
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[test]
     #[ignore = "resident Qwen4, OXE_MODEL_QWEN4 and OXE_QWEN4_METAL_SWARM=1"]
@@ -1259,6 +1380,74 @@ mod continuous {
                 (8 * width) as f64 / elapsed.as_secs_f64()
             );
         }
+    }
+
+    #[cfg(feature = "flash-npu-device")]
+    #[test]
+    #[ignore = "dedicated device with OXE_MODEL_QWEN4 and Hexagon prefill"]
+    fn live_npu_chat_parity() {
+        use crate::{engine::FastMode, sampling::argmax};
+        let path = std::env::var("OXE_MODEL_QWEN4").unwrap();
+        let mut e = Qwen4Engine::open_with_mtp_and_npu(
+            std::path::Path::new(&path),
+            512,
+            8,
+            10,
+            0,
+            &[],
+            Some("device"),
+        )
+        .unwrap();
+        assert!(e.npu_active() && e.continuous_http() && !e.continuous_cpu());
+        e.set_decode_mode(FastMode::Strict);
+        let p: Vec<u32> = (1..=70).collect();
+        let q: Vec<u32> = (700..771).collect();
+        let mut mismatch = None;
+        let mut reference = Vec::new();
+        for prompt in [&p, &q] {
+            e.reset();
+            let mut rows = vec![e.prefill(prompt).unwrap().to_vec()];
+            for _ in 0..16 {
+                let tok = argmax(rows.last().unwrap());
+                rows.push(e.decode(tok).unwrap().to_vec());
+            }
+            reference.push(rows);
+        }
+        e.reset();
+        let a = e.prefill(&p).unwrap();
+        let mut first = argmax(a);
+        assert!(a == reference[0][0]);
+        assert!(e.chat_fits(2, 0, 0));
+        let mut chat = e.new_chat().unwrap();
+        e.chat_prefill(&mut chat, &q, true).unwrap();
+        assert!(chat.logits() == reference[1][0]);
+        for (t, (left, right)) in reference[0].iter().zip(&reference[1]).enumerate().skip(1) {
+            let second = argmax(chat.logits());
+            let actual = e
+                .chat_decode(Some(first), std::iter::once((&mut chat, second)))
+                .unwrap();
+            for (i, (row, target)) in [(actual, left), (chat.logits(), right)]
+                .into_iter()
+                .enumerate()
+            {
+                assert_eq!(row.len(), target.len());
+                if let Some(id) = row
+                    .iter()
+                    .zip(target)
+                    .position(|(a, b)| !a.is_finite() || a.to_bits() != b.to_bits())
+                {
+                    mismatch = Some((t, i, id));
+                    break;
+                }
+            }
+            if mismatch.is_some() {
+                break;
+            }
+            first = argmax(actual);
+        }
+        drop(chat);
+        e.release_accelerators().unwrap();
+        assert_eq!(mismatch, None, "first differing step, client and token");
     }
 
     #[test]

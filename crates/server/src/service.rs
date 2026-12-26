@@ -302,7 +302,7 @@ impl<E: Engine> State<E> {
         let mut batch = crate::batch::BatchCoordinator::from_env();
         batch.enable_nano::<E>()?;
         #[cfg(feature = "flash")]
-        batch.enable_qwen4(&worker.engine);
+        batch.enable_qwen4(&worker);
         // Explicit FIFO must not fall through to automatic multi-slot batching.
         // Keep explicit native batching available on engines that support it.
         if fair.quantum().is_none() {
@@ -1453,6 +1453,11 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
+                if st.uses_native_batch() {
+                    health["batch_max_seqs"] = json!(st.batch.max_seqs());
+                    health["batch_peak_active"] =
+                        json!(st.batch.peak_active.load(Ordering::Relaxed));
+                }
                 health["tuned_width"] = json!(crate::tune::installed_width());
                 health["shadow_strict"] = crate::shadow_strict::status();
                 health["elastic_memory"] = st.elastic_report.load().as_ref().clone();
