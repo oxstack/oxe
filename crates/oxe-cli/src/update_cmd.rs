@@ -22,10 +22,14 @@ A successful --channel switch is saved, even when switching to an older release.
 Provenance requires a release bundle and gh attestation verify by default.
 Stable macOS updates without gh verify Apple Developer ID signatures unless --require-attestation is set.
 Dev updates always require gh. Only stable Linux mirrors support --allow-unverified-provenance.
-Only use a trusted mirror. SHA256SUMS is always required.";
+Only use a trusted mirror. SHA256SUMS is always required.
+Stable Linux ARM64 updates also sync a writable Arcade bundle under the same prefix.
+Versioned CLI installs retain the active version and rollback targets.";
 
 #[path = "update_path.rs"]
 mod update_path;
+#[cfg(target_os = "linux")]
+use update_path::linux_arcade;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Channel {
@@ -757,6 +761,172 @@ fn install(
     Ok(())
 }
 
+fn prune_versions(prefix: &Path, tag: &str) -> Result<()> {
+    let lib = prefix.join("lib/oxe");
+    if !lib.symlink_metadata()?.is_dir() {
+        return Err("expected a real version directory".into());
+    }
+    let lib = lib.canonicalize()?;
+    let active = lib.join(tag);
+    let mut protected = vec![active.clone()];
+    for exe in ["oxe", "oxe-server"] {
+        let live = prefix.join("bin").join(exe);
+        // Manual flat installs have no updater-owned versions to prune.
+        if !live.is_symlink() || live.canonicalize()? != active.join(exe) {
+            return Ok(());
+        }
+        let prev = live.with_file_name(format!("{exe}.prev"));
+        if prev.is_symlink() {
+            let link = prev.parent().unwrap().join(fs::read_link(&prev)?);
+            for target in [link.parent().unwrap().canonicalize()?, prev.canonicalize()?] {
+                if let Ok(rel) = target.strip_prefix(&lib) {
+                    if let Some(Component::Normal(dir)) = rel.components().next() {
+                        protected.push(lib.join(dir));
+                    }
+                }
+            }
+        }
+    }
+    let active_version = version(tag.strip_prefix('v').ok_or("invalid active version tag")?)?;
+    for entry in fs::read_dir(lib)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(candidate) = name.to_str().and_then(|s| s.strip_prefix('v')) else {
+            continue;
+        };
+        let path = entry.path();
+        if version(candidate).is_ok_and(|v| v.precedence < active_version.precedence)
+            && entry.file_type()?.is_dir()
+            && !protected.contains(&path)
+        {
+            if let Err(e) = fs::remove_dir_all(&path) {
+                eprintln!("Cannot prune OXE {candidate}: {e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn prunes_only_older_unreferenced_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path();
+    let bin = prefix.join("bin");
+    let lib = prefix.join("lib/oxe");
+    fs::create_dir(&bin).unwrap();
+    let removed = ["v0.9.9", "v0.10.1-dev.10.abcdef1", "v0.1.0"];
+    let retained = [
+        "v0.10.1", "v0.10.0", "v0.9.8", "v0.9.7", "v0.11.0", "vbroken", "dsp",
+    ];
+    for tag in removed.into_iter().chain(retained) {
+        fs::create_dir_all(lib.join(tag)).unwrap();
+    }
+    for exe in ["oxe", "oxe-server"] {
+        let file = lib.join("v0.10.1").join(exe);
+        fs::write(&file, exe).unwrap();
+        symlink(file, bin.join(exe)).unwrap();
+    }
+    fs::write(lib.join("update-channel"), "stable").unwrap();
+    fs::write(lib.join("dsp/firmware"), "keep").unwrap();
+    fs::write(lib.join("v0.10.0/oxe"), "rollback CLI").unwrap();
+    fs::write(lib.join("v0.9.7/oxe-server"), "rollback server").unwrap();
+    symlink("../v0.9.7/oxe-server", lib.join("v0.9.8/oxe-server")).unwrap();
+    symlink(lib.join("v0.10.0/oxe"), bin.join("oxe.prev")).unwrap();
+    symlink("../lib/oxe/v0.9.8/oxe-server", bin.join("oxe-server.prev")).unwrap();
+    symlink(lib.join("dsp"), lib.join("v0.2.0")).unwrap();
+    symlink("../dsp/firmware", lib.join("v0.9.9/firmware")).unwrap();
+    fs::write(lib.join("v0.3.0"), "not a directory").unwrap();
+
+    prune_versions(prefix, "v0.10.1").unwrap();
+    assert!(removed.iter().all(|tag| !lib.join(tag).exists()));
+    assert!(retained.iter().all(|tag| lib.join(tag).is_dir()));
+    assert_eq!(
+        fs::read_to_string(bin.join("oxe.prev")).unwrap(),
+        "rollback CLI"
+    );
+    assert_eq!(
+        fs::read_to_string(bin.join("oxe-server.prev")).unwrap(),
+        "rollback server"
+    );
+    assert_eq!(
+        fs::read_to_string(lib.join("dsp/firmware")).unwrap(),
+        "keep"
+    );
+    assert_eq!(
+        fs::read_to_string(lib.join("update-channel")).unwrap(),
+        "stable"
+    );
+    assert!(lib.join("v0.2.0").is_symlink());
+    assert!(lib.join("v0.3.0").is_file());
+}
+
+#[test]
+fn pruning_requires_both_active_links_and_resolvable_rollback() {
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = dir.path();
+    let bin = prefix.join("bin");
+    let active = prefix.join("lib/oxe/v1.0.0");
+    let older = prefix.join("lib/oxe/v0.9.0");
+    for path in [&bin, &active, &older] {
+        fs::create_dir_all(path).unwrap();
+    }
+    for exe in ["oxe", "oxe-server"] {
+        fs::write(active.join(exe), exe).unwrap();
+    }
+    symlink(active.join("oxe"), bin.join("oxe")).unwrap();
+    fs::write(bin.join("oxe-server"), "flat install").unwrap();
+    prune_versions(prefix, "v1.0.0").unwrap();
+    assert!(older.exists());
+
+    fs::remove_file(bin.join("oxe-server")).unwrap();
+    symlink(active.join("oxe-server"), bin.join("oxe-server")).unwrap();
+    symlink("../lib/oxe/v0.9.0/oxe", bin.join("oxe.prev")).unwrap();
+    assert!(prune_versions(prefix, "v1.0.0").is_err());
+    assert!(older.exists());
+}
+
+#[cfg(target_os = "linux")]
+struct ArcadeUpdate {
+    installed: linux_arcade::Version,
+    target: linux_arcade::Version,
+}
+
+#[cfg(target_os = "linux")]
+impl ArcadeUpdate {
+    fn detect(prefix: &Path, channel: Channel, build: &str) -> Result<Option<Self>> {
+        if env::consts::ARCH != "aarch64"
+            || channel != Channel::Stable
+            || !linux_arcade::writable(prefix)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            installed: linux_arcade::installed(prefix)?,
+            target: linux_arcade::Version::parse(build)?,
+        }))
+    }
+
+    fn status(&self) -> &'static str {
+        use std::cmp::Ordering;
+        match self.installed.cmp(&self.target) {
+            Ordering::Less => "update available",
+            Ordering::Equal => "up to date",
+            Ordering::Greater => "installed version is newer",
+        }
+    }
+
+    fn stage(&self, prefix: &Path, root: &str) -> Result<Option<linux_arcade::Staged>> {
+        if self.installed >= self.target {
+            return Ok(None);
+        }
+        Ok(Some(linux_arcade::stage(
+            prefix,
+            self.target,
+            |name, dir| download(root, name, dir, false).map(|_| ()),
+        )?))
+    }
+}
+
 pub fn run(args: &[String]) -> Result<()> {
     let (mut check, mut force, mut if_idle, mut no_restart, mut require) =
         (false, false, false, false, false);
@@ -880,7 +1050,26 @@ pub fn run(args: &[String]) -> Result<()> {
             "installed version is newer"
         }
     );
-    if check || (!force && equal && selection.is_none()) {
+    #[cfg(target_os = "linux")]
+    let detect_arcade = || match ArcadeUpdate::detect(&prefix, channel, build) {
+        Ok(arcade) => arcade,
+        Err(e) => {
+            eprintln!("Cannot check installed OXE Arcade version: {e}");
+            None
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let arcade_work = detect_arcade().is_some_and(|arcade| {
+        println!(
+            "OXE Arcade v{}, target {tag}: {}",
+            arcade.installed,
+            arcade.status()
+        );
+        arcade.installed <= arcade.target
+    });
+    #[cfg(not(target_os = "linux"))]
+    let arcade_work = false;
+    if check || (!force && equal && selection.is_none() && !arcade_work) {
         return Ok(());
     }
     if !update && !equal && !force {
@@ -897,63 +1086,80 @@ pub fn run(args: &[String]) -> Result<()> {
     if if_idle && !idle(&url, !no_restart && service::active()?) {
         return Ok(());
     }
-    let lock = File::open(&prefix)?;
-    lock.try_lock()
-        .map_err(|e| format!("cannot lock install prefix: {e}"))?;
-    let path = prefix.join(format!(".oxe-update-staging-{}", std::process::id()));
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let stage = Stage(path);
-    if equal && !force {
-        return install(&prefix, &stage.0, &[], &tag, None, selection);
-    }
-    let stem = format!("oxe-{tag}-{platform}-aarch64");
-    let asset = format!("{stem}.tar.gz");
-    let bundle = format!("oxe-{tag}.provenance.jsonl");
+    #[cfg(target_os = "linux")]
+    let _lock = update_path::lock(&prefix)?;
+    #[cfg(not(target_os = "linux"))]
+    let _lock = {
+        let lock = File::open(&prefix)?;
+        lock.try_lock()
+            .map_err(|e| format!("cannot lock install prefix: {e}"))?;
+        lock
+    };
     let download_tag = if channel == Channel::Dev { "dev" } else { &tag };
     let root = format!(
         "{}/download/{download_tag}",
         base.as_deref().unwrap_or(GITHUB).trim_end_matches('/')
     );
-    download(&root, "SHA256SUMS", &stage.0, false)?;
-    download(&root, &asset, &stage.0, false)?;
-    let present = download(&root, &bundle, &stage.0, true)?;
-    let verification = verify(
-        channel,
-        &stage.0,
-        &asset,
-        present.then_some(bundle.as_str()),
-        require,
-        allow_unverified,
-    )?;
-    // CI uses '+' for build metadata and '.' in GitHub asset names.
-    let expected = match channel {
-        Channel::Stable => build.to_owned(),
-        Channel::Dev => {
-            let (pre, sha) = build.rsplit_once('.').ok_or("missing dev SHA")?;
-            format!("{pre}+{sha}")
-        }
+    let engine = !equal || force;
+    let stage = if engine {
+        let path = prefix.join(format!(".oxe-update-staging-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Some(Stage(path))
+    } else {
+        None
     };
-    let files = extract(&stage.0, &stem)?;
-    match verification {
-        Verification::Attested => {}
-        Verification::ChecksumOnly => {
-            eprintln!("release provenance unavailable, verified SHA-256 only")
-        }
-        Verification::Apple => {
-            let team = codesign(&exe, None).map_err(|e| format!(
+    let mut files = Vec::new();
+    if let Some(stage) = &stage {
+        let stem = format!("oxe-{tag}-{platform}-aarch64");
+        let asset = format!("{stem}.tar.gz");
+        let bundle = format!("oxe-{tag}.provenance.jsonl");
+        download(&root, "SHA256SUMS", &stage.0, false)?;
+        download(&root, &asset, &stage.0, false)?;
+        let present = download(&root, &bundle, &stage.0, true)?;
+        let verification = verify(
+            channel,
+            &stage.0,
+            &asset,
+            present.then_some(bundle.as_str()),
+            require,
+            allow_unverified,
+        )?;
+        // CI uses '+' for build metadata and '.' in GitHub asset names.
+        let expected = match channel {
+            Channel::Stable => build.to_owned(),
+            Channel::Dev => {
+                let (pre, sha) = build.rsplit_once('.').ok_or("missing dev SHA")?;
+                format!("{pre}+{sha}")
+            }
+        };
+        files = extract(&stage.0, &stem)?;
+        match verification {
+            Verification::Attested => {}
+            Verification::ChecksumOnly => {
+                eprintln!("release provenance unavailable, verified SHA-256 only")
+            }
+            Verification::Apple => {
+                let team = codesign(&exe, None).map_err(|e| format!(
                 "gh unavailable, updates require gh attestation verify or a Developer ID signed install ({e})"
             ))?;
-            for file in &files {
-                codesign(&stage.0.join(file), Some(&team))?;
+                for file in &files {
+                    codesign(&stage.0.join(file), Some(&team))?;
+                }
+                eprintln!(
+                    "gh unavailable, verified SHA-256 and matching Apple Developer ID signatures"
+                );
             }
-            eprintln!(
-                "gh unavailable, verified SHA-256 and matching Apple Developer ID signatures"
-            );
         }
+        // Both executables must be authenticated before either version probe runs.
+        check_versions(&stage.0, &expected)?;
     }
-    // Both executables must be authenticated before either version probe runs.
-    check_versions(&stage.0, &expected)?;
-    let restart = !no_restart && service::active()?;
+    // The desktop updater shares this lock. Re-read the bundle version after
+    // acquiring it so an earlier check can never cause a downgrade.
+    #[cfg(target_os = "linux")]
+    let arcade = if arcade_work { detect_arcade() } else { None };
+    #[cfg(target_os = "linux")]
+    let staged_arcade = arcade.as_ref().map(|arcade| arcade.stage(&prefix, &root));
+    let restart = (engine || if_idle) && !no_restart && service::active()?;
     let _admission = if if_idle {
         let bin = File::open(prefix.join("bin"))?;
         match bin.try_lock() {
@@ -971,15 +1177,35 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    install(
-        &prefix,
-        &stage.0,
-        &files,
-        &tag,
-        restart.then_some(url.as_str()),
-        selection,
-    )?;
-    println!("Installed {tag}");
+    if engine || selection.is_some() {
+        install(
+            &prefix,
+            stage
+                .as_ref()
+                .map_or(prefix.as_path(), |stage| stage.0.as_path()),
+            &files,
+            &tag,
+            (engine && restart).then_some(url.as_str()),
+            selection,
+        )?;
+        if engine {
+            println!("Installed {tag}");
+            if prefix.join("bin/oxe").is_symlink() {
+                if let Err(e) = prune_versions(&prefix, &tag) {
+                    eprintln!("Cannot prune old OXE versions: {e}");
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some((arcade, staged)) = arcade.zip(staged_arcade) {
+        if let Some(staged) = staged? {
+            staged.install(&prefix, arcade.target)?;
+            println!("Installed OXE Arcade v{}", arcade.target);
+        } else if arcade.installed == arcade.target {
+            linux_arcade::deduplicate(&prefix, &prefix, arcade.target);
+        }
+    }
     Ok(())
 }
 
@@ -1103,7 +1329,7 @@ fn arcade_terminal_link_resolves_to_bundle() {
     for other in [
         "/Applications/Other OXE Arcade.app/Contents/MacOS/oxe",
         "/Applications/OXE Arcade.app/Contents/MacOS/oxe-server",
-        "/Users/test/.local/lib/oxe/v0.9.2/oxe",
+        "/tmp/oxe/lib/oxe/v0.9.2/oxe",
     ] {
         assert!(!arcade_cli(Path::new(other)));
     }

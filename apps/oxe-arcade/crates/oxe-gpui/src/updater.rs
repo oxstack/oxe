@@ -1,10 +1,10 @@
-//! One-shot checks. Dev builds never replace a signed macOS bundle.
+//! One-shot checks for stable Arcade bundles and the standalone engine.
 use crate::client::Result;
 use std::process::Command;
 
 #[derive(Clone)]
 pub enum Offer {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     Desktop(stable::Release),
     #[cfg(not(target_os = "macos"))]
     Engine(bool),
@@ -32,25 +32,29 @@ pub fn check(dev: bool) -> Result<Check> {
     if !dev {
         return mac::check();
     }
+    #[cfg(target_os = "linux")]
+    if let Some(prefix) = linux::prefix()? {
+        if dev || !update_path::linux_arcade::writable(&prefix) {
+            return Ok(Check {
+                message: if dev {
+                    format!(
+                        "Linux Arcade bundle updates are available on Stable only. {}",
+                        update_path::BUNDLE_GUIDANCE
+                    )
+                } else {
+                    update_path::BUNDLE_GUIDANCE.into()
+                },
+                offer: None,
+            });
+        }
+        return linux::check(&prefix);
+    }
     let message = cli(dev, true)?;
     #[cfg(target_os = "macos")]
     return Ok(Check {
         message: format!("Engine · {message}. Signed Arcade DMGs are available on Stable only."),
         offer: None,
     });
-    #[cfg(target_os = "linux")]
-    if message.contains("update available") && {
-        let exe = crate::terminal::resolve_sibling_oxe();
-        exe.is_absolute()
-            && exe
-                .canonicalize()
-                .is_ok_and(|exe| update_path::linux_arcade_cli(&exe))
-    } {
-        return Ok(Check {
-            message: format!("{message}. {}", update_path::BUNDLE_GUIDANCE),
-            offer: None,
-        });
-    }
     #[cfg(not(target_os = "macos"))]
     Ok(Check {
         offer: message
@@ -64,26 +68,37 @@ pub fn install(offer: Offer) -> Result<String> {
     match offer {
         #[cfg(target_os = "macos")]
         Offer::Desktop(release) => mac::install(release),
+        #[cfg(target_os = "linux")]
+        Offer::Desktop(release) => linux::install(release),
         #[cfg(not(target_os = "macos"))]
         Offer::Engine(dev) => cli(dev, false),
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod stable {
+    #[cfg(target_os = "linux")]
+    use super::update_path::linux_arcade::Version;
     use super::*;
+    #[cfg(not(target_os = "linux"))]
     use semver::Version;
     use serde_json::Value;
+    #[cfg(any(target_os = "macos", test))]
     use sha2::{Digest, Sha256};
-    use std::io::Read;
+    use std::{io::Read, time::Duration};
 
     #[derive(Clone)]
     pub struct Release {
         pub version: Version,
     }
     impl Release {
+        #[cfg(any(target_os = "macos", test))]
         pub fn image(&self) -> String {
             format!("OXE-Arcade-v{}-darwin-aarch64.dmg", self.version)
+        }
+        #[cfg(target_os = "linux")]
+        pub fn archive(&self) -> String {
+            update_path::linux_arcade::archive(self.version)
         }
         pub fn url(&self, name: &str) -> String {
             format!(
@@ -92,17 +107,18 @@ mod stable {
             )
         }
     }
-    fn release(row: &Value) -> Option<Release> {
+    fn release(row: &Value, asset: fn(&Release) -> String) -> Option<Release> {
         if row["draft"] != false || row["prerelease"] != false {
             return None;
         }
         let version = Version::parse(row["tag_name"].as_str()?.strip_prefix('v')?).ok()?;
+        #[cfg(not(target_os = "linux"))]
         if !version.pre.is_empty() || !version.build.is_empty() {
             return None;
         }
         let release = Release { version };
         let assets = row["assets"].as_array()?;
-        for name in [&release.image()[..], "SHA256SUMS"] {
+        for name in [&asset(&release)[..], "SHA256SUMS"] {
             let mut matches = assets.iter().filter(|a| a["name"] == name);
             if matches.next()?["browser_download_url"] != release.url(name)
                 || matches.next().is_some()
@@ -112,11 +128,12 @@ mod stable {
         }
         Some(release)
     }
-    pub fn latest(rows: &[Value]) -> Option<Release> {
+    pub fn latest(rows: &[Value], asset: fn(&Release) -> String) -> Option<Release> {
         rows.iter()
-            .filter_map(release)
-            .max_by(|a, b| a.version.cmp_precedence(&b.version))
+            .filter_map(|row| release(row, asset))
+            .max_by(|a, b| a.version.cmp(&b.version))
     }
+    #[cfg(any(target_os = "macos", test))]
     pub fn verify(mut input: impl Read, manifest: &str, name: &str) -> Result<()> {
         let mut hashes = manifest.lines().filter_map(|line| {
             let (hash, file) = line.split_once("  ").or_else(|| line.split_once(" *"))?;
@@ -137,89 +154,7 @@ mod stable {
         Ok(())
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use serde_json::json;
-        #[test]
-        fn precedence() {
-            let versions = [
-                "0.8.0-dev.5",
-                "0.8.0-dev.10",
-                "0.8.0",
-                "0.8.1-dev.1",
-                "0.8.1",
-            ]
-            .map(|s| Version::parse(s).unwrap());
-            assert!(
-                versions
-                    .windows(2)
-                    .all(|w| w[0].cmp_precedence(&w[1]).is_lt())
-            );
-        }
-        #[test]
-        fn exact_assets_only_with_dmg_alias() {
-            let release = Release {
-                version: Version::new(0, 8, 1),
-            };
-            let assets = [
-                release.image(),
-                "SHA256SUMS".into(),
-                "OXE-Arcade-darwin-aarch64.dmg".into(),
-            ]
-            .map(|name| json!({"name":name,"browser_download_url":release.url(&name)}));
-            let good =
-                json!({"tag_name":"v0.8.1","draft":false,"prerelease":false,"assets":assets});
-            assert_eq!(
-                latest(std::slice::from_ref(&good)).unwrap().version,
-                release.version
-            );
-            for url in [
-                "http://github.com/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS",
-                "https://github.com.evil/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS",
-                "https://github.com/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS?redirect",
-            ] {
-                let mut bad = good.clone();
-                bad["assets"][1]["browser_download_url"] = json!(url);
-                assert!(latest(&[bad]).is_none());
-            }
-            let mut bad = good.clone();
-            bad["prerelease"] = json!(true);
-            let mut missing = good;
-            missing["assets"][0] = Value::Null;
-            assert!(latest(&[bad, missing]).is_none());
-        }
-        #[test]
-        fn exact_digest() {
-            let line =
-                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  image.dmg";
-            assert!(verify(&b"abc"[..], line, "image.dmg").is_ok());
-            assert!(verify(&b"abcd"[..], line, "image.dmg").is_err());
-            for bad in [
-                format!("{line}.bak"),
-                format!("{line}\n{line}"),
-                "abc  image.dmg".into(),
-            ] {
-                assert!(verify(&b"abc"[..], &bad, "image.dmg").is_err());
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
-mod mac {
-    use super::{stable::*, *};
-    use rustix::fs::{CWD, RenameFlags, renameat_with};
-    use semver::Version;
-    use std::{
-        fs::{self, File},
-        io::Read,
-        path::Path,
-        time::Duration,
-    };
-
-    const APP: &str = "OXE Arcade.app";
-    fn download(url: &str, mut dest: impl std::io::Write, limit: u64) -> Result<()> {
+    pub fn download(url: &str, mut dest: impl std::io::Write, limit: u64) -> Result<()> {
         let http: ureq::Agent = ureq::Agent::config_builder()
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(180)))
@@ -247,17 +182,202 @@ mod mac {
         }
         Ok(())
     }
-    pub fn check() -> Result<Check> {
+    pub fn releases() -> Result<Vec<Value>> {
         let mut buf = Vec::new();
         download(
             "https://api.github.com/repos/oxstack/oxe/releases?per_page=100",
             &mut buf,
             8 << 20,
         )?;
-        let releases: Vec<_> = serde_json::from_slice(&buf)?;
+        Ok(serde_json::from_slice(&buf)?)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+        #[test]
+        fn precedence() {
+            let versions = [
+                "0.8.0-dev.5",
+                "0.8.0-dev.10",
+                "0.8.0",
+                "0.8.1-dev.1",
+                "0.8.1",
+            ]
+            .map(|s| semver::Version::parse(s).unwrap());
+            assert!(
+                versions
+                    .windows(2)
+                    .all(|w| w[0].cmp_precedence(&w[1]).is_lt())
+            );
+        }
+        #[test]
+        fn exact_assets_only_with_dmg_alias() {
+            let release = Release {
+                version: Version::parse("0.8.1").unwrap(),
+            };
+            let assets = [
+                release.image(),
+                "SHA256SUMS".into(),
+                "OXE-Arcade-darwin-aarch64.dmg".into(),
+            ]
+            .map(|name| json!({"name":name,"browser_download_url":release.url(&name)}));
+            let good =
+                json!({"tag_name":"v0.8.1","draft":false,"prerelease":false,"assets":assets});
+            assert_eq!(
+                latest(std::slice::from_ref(&good), Release::image)
+                    .unwrap()
+                    .version,
+                release.version
+            );
+            for url in [
+                "http://github.com/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS",
+                "https://github.com.evil/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS",
+                "https://github.com/oxstack/oxe/releases/download/v0.8.1/SHA256SUMS?redirect",
+            ] {
+                let mut bad = good.clone();
+                bad["assets"][1]["browser_download_url"] = json!(url);
+                assert!(latest(&[bad], Release::image).is_none());
+            }
+            let mut bad = good.clone();
+            bad["prerelease"] = json!(true);
+            let mut missing = good;
+            missing["assets"][0] = Value::Null;
+            assert!(latest(&[bad, missing], Release::image).is_none());
+        }
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn exact_linux_assets_only() {
+            let release = Release {
+                version: Version::parse("0.10.0").unwrap(),
+            };
+            let mut assets = vec![
+                release.archive(),
+                "SHA256SUMS".into(),
+                "oxe-arcade-linux-aarch64.tar.gz".into(),
+            ]
+            .into_iter()
+            .map(|name| json!({"name": name, "browser_download_url": release.url(&name)}))
+            .collect::<Vec<_>>();
+            let row = |assets: &[Value]| json!({"tag_name":"v0.10.0","draft":false,"prerelease":false,"assets":assets});
+            assert_eq!(
+                latest(&[row(&assets)], Release::archive).unwrap().version,
+                release.version
+            );
+            assets.push(assets[0].clone());
+            assert!(latest(&[row(&assets)], Release::archive).is_none());
+            assets.pop();
+            assets[0]["browser_download_url"] =
+                json!(release.url("oxe-arcade-linux-aarch64.tar.gz"));
+            assert!(latest(&[row(&assets)], Release::archive).is_none());
+        }
+        #[test]
+        fn exact_digest() {
+            let line =
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  image.dmg";
+            assert!(verify(&b"abc"[..], line, "image.dmg").is_ok());
+            assert!(verify(&b"abcd"[..], line, "image.dmg").is_err());
+            for bad in [
+                format!("{line}.bak"),
+                format!("{line}\n{line}"),
+                "abc  image.dmg".into(),
+            ] {
+                assert!(verify(&b"abc"[..], &bad, "image.dmg").is_err());
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::{stable, update_path::linux_arcade as bundle, *};
+    use std::{
+        fs::File,
+        path::{Path, PathBuf},
+    };
+
+    pub fn prefix() -> Result<Option<PathBuf>> {
+        let exe = std::env::current_exe()?;
+        if exe.file_name().is_some_and(|name| name == "oxe-arcade")
+            && let Some(prefix) = bundle::prefix(&exe)
+        {
+            return Ok(Some(prefix.to_owned()));
+        }
+        // A separately launched app can find a packaged engine on PATH.
+        Ok(crate::terminal::resolve_sibling_oxe()
+            .canonicalize()
+            .ok()
+            .filter(|exe| update_path::linux_arcade_cli(exe))
+            .and_then(|exe| bundle::prefix(&exe).map(Path::to_owned)))
+    }
+
+    pub fn check(prefix: &Path) -> Result<Check> {
+        if std::env::consts::ARCH != "aarch64" {
+            return Err("Linux Arcade bundle updates require ARM64".into());
+        }
+        let current = bundle::installed(prefix)?;
+        if let Some(release) = stable::latest(&stable::releases()?, stable::Release::archive)
+            && release.version > current
+        {
+            return Ok(Check {
+                message: format!("OXE Arcade {} available", release.version),
+                offer: Some(Offer::Desktop(release)),
+            });
+        }
+        Ok(Check {
+            message: format!("No newer stable Linux bundle found · Arcade {current}"),
+            offer: None,
+        })
+    }
+
+    pub fn install(release: stable::Release) -> Result<String> {
+        let prefix = prefix()?.ok_or("Missing Arcade install prefix")?;
+        let _lock = update_path::lock(&prefix)?;
+        if channel()? || !bundle::writable(&prefix) {
+            return Err(update_path::BUNDLE_GUIDANCE.into());
+        }
+        if release.version <= bundle::installed(&prefix)? {
+            return Ok(
+                "Arcade is up to date. Restart Arcade to load the installed version.".into(),
+            );
+        }
+        let staged = bundle::stage(&prefix, release.version, |name, dir| {
+            stable::download(
+                &release.url(name),
+                File::create(dir.join(name))?,
+                if name.ends_with(".tar.gz") {
+                    512 << 20
+                } else {
+                    4 << 20
+                },
+            )
+        })?;
+        staged.install(&prefix, release.version)?;
+        Ok(format!(
+            "Installed OXE Arcade {}. Restart Arcade to use it.",
+            release.version
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{stable::*, *};
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    use semver::Version;
+    use std::{
+        fs::{self, File},
+        path::Path,
+        time::Duration,
+    };
+
+    const APP: &str = "OXE Arcade.app";
+    pub fn check() -> Result<Check> {
+        let releases = releases()?;
         let current =
             Version::parse(option_env!("OX_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))?;
-        if let Some(r) = latest(&releases)
+        if let Some(r) = latest(&releases, Release::image)
             && r.version.cmp_precedence(&current).is_gt()
         {
             return Ok(Check {
