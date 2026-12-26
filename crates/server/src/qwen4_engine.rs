@@ -13008,13 +13008,21 @@ mod tests {
             let mut transitions = [0; 2];
             let mut previous = None;
             for step in 0..48 {
+                // Remove cheap hint histories that could otherwise win on
+                // cooldown and be mistaken for a neural switch.
+                e.lookup = PromptLookup::new();
                 let df = e.dflash2.as_mut().unwrap();
+                df.recycler.reset();
+                df.ouroboros.reset();
+                let copies = df.sam_steps + df.cheap_tree_steps;
                 df.guard.reset();
                 df.cascade.observe_dflash(first_mtp ^ (step % 2 == 1), 1);
                 let before = e.n_past();
                 let drafted = e.spec_counters().0;
                 let (extra, winners) = e.decode_spec_argmax(ids[pos]).unwrap().unwrap();
                 let proposals = (e.spec_counters().0 - drafted) as usize;
+                let df = e.dflash2.as_ref().unwrap();
+                assert_eq!(copies, df.sam_steps + df.cheap_tree_steps);
                 let m = e.mtp.as_ref().unwrap();
                 let mtp = m
                     .pending_catchup
@@ -13050,7 +13058,11 @@ mod tests {
             eprintln!("switches={transitions:?} rejected/partial/full={counts:?}");
             assert!(transitions.iter().all(|&n| n > 0));
             assert!(counts.iter().all(|row| row[1] + row[2] > 0));
+            e.lookup = PromptLookup::new();
             let df = e.dflash2.as_mut().unwrap();
+            df.guard.reset();
+            df.recycler.reset();
+            df.ouroboros.reset();
             df.cascade.observe_dflash(first_mtp, 1);
             e.set_cancel(Some(std::sync::Arc::new(
                 std::sync::atomic::AtomicBool::new(true),
