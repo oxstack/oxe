@@ -1,6 +1,8 @@
 fn main() {
     if cfg!(feature = "image") {
-        if std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin") {
+        let metal = std::env::var("TARGET").as_deref() == Ok("aarch64-apple-darwin");
+        if metal {
+            println!("cargo:rerun-if-env-changed=PATH");
             cc::Build::new()
                 .cpp(true)
                 .flag("-std=c++17")
@@ -12,7 +14,10 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=Metal");
             println!("cargo:rustc-link-lib=framework=Foundation");
         }
-        // CPU-only builders may lack glslang or its cooperative matrix support.
+        // A Metal build needs no Vulkan SDK. Once the optional compiler is
+        // known to be absent, emit the empty include_bytes! inputs directly.
+        // Keep diagnostics for failed compilations and other launch errors.
+        let mut metal_only = false;
         for (src, name, flag) in [
             ("src/llm.comp", "llm.spv", "-DSCALAR"),
             ("src/llm.comp", "llm_coop.spv", "-DCOOP"),
@@ -29,15 +34,20 @@ fn main() {
         ] {
             println!("cargo:rerun-if-changed={src}");
             let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join(name);
-            if !std::process::Command::new("glslangValidator")
-                .args(["-V", "--target-env", "vulkan1.2", "-Os", flag, src, "-o"])
-                .arg(&out)
-                .status()
-                .is_ok_and(|s| s.success())
-            {
-                println!("cargo:warning=Image Vulkan {name} unavailable, using fallback");
-                std::fs::write(out, []).unwrap();
+            if !metal_only {
+                match std::process::Command::new("glslangValidator")
+                    .args(["-V", "--target-env", "vulkan1.2", "-Os", flag, src, "-o"])
+                    .arg(&out)
+                    .status()
+                {
+                    Ok(status) if status.success() => continue,
+                    Err(e) if metal && e.kind() == std::io::ErrorKind::NotFound => {
+                        metal_only = true;
+                    }
+                    _ => println!("cargo:warning=Image Vulkan {name} unavailable, using fallback"),
+                }
             }
+            std::fs::write(out, []).unwrap();
         }
     }
     if cfg!(feature = "suffix") {
