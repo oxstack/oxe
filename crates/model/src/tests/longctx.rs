@@ -901,6 +901,8 @@ fn numerics_epoch_golden_state() {
         // path (dotprod+i8mm+fp16+bf16, built i8mm+dotprod, same libm probe) and the same golden
         // (ci-arm64 run 43208505724 enforced it: unknown keys fail since P2b)
         ("4dbfb70103822fda", EPOCH, "14e529514cc0ba4c"),
+        // Apple M2 Linux, Rust target apple-m1 (dotprod), verified on 0577b322.
+        ("2d93d70e8e53ccee", 2, "14e529514cc0ba4c"),
         // Darwin ARM64, dotprod build, libm probe 7d4498cf1ecc8d5e.
         ("99cb4cace2889803", 2, "1e89051411ca4674"),
     ];
