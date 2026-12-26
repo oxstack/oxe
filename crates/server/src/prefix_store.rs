@@ -419,9 +419,11 @@ fn pending_file(dir: &Path, stem: &str) -> std::io::Result<tempfile::NamedTempFi
         })
 }
 
-/// SHA-256 of a file.
+/// Hash the executable for the prefix and state cache identities. A versioned
+/// install can launch through a symlink. Only resolve it here, outside the cache.
 pub fn sha256_file(p: &Path) -> std::io::Result<String> {
-    let mut f = BufReader::with_capacity(1 << 20, open_regular(p)?);
+    let executable = fs::canonicalize(p)?;
+    let mut f = BufReader::with_capacity(1 << 20, open_regular(&executable)?);
     let mut s = Sha256::default();
     let mut b = vec![0u8; 1 << 20];
     loop {
@@ -1399,6 +1401,26 @@ mod v055_prefix_sam_tests {
     use super::*;
     use crate::engine::StubEngine;
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+    #[test]
+    fn executable_identity_follows_a_versioned_link_but_cache_opens_refuse_it() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let release = root.path().join("lib/oxe/v1");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir_all(&release).unwrap();
+        let target = release.join("oxe-server");
+        let link = bin.join("oxe-server");
+        fs::write(&target, b"versioned executable").unwrap();
+        std::os::unix::fs::symlink("../lib/oxe/v1/oxe-server", &link).unwrap();
+
+        assert_eq!(
+            sha256_file(&link).unwrap(),
+            sha256_hex(b"versioned executable")
+        );
+        assert!(open_regular(&link).is_err());
+        assert!(sha256_file(&release).is_err());
+    }
 
     #[test]
     fn ignores_symlinked_cache_files_and_leaves_pending_links_untouched() {

@@ -191,10 +191,12 @@ impl Acceptance {
 impl Serialize for Acceptance {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut stage = serializer.serialize_struct("Acceptance", 3)?;
+        let rate = self.rate();
+        let mut stage =
+            serializer.serialize_struct("Acceptance", 2 + usize::from(rate.is_some()))?;
         stage.serialize_field("accepted", &self.accepted)?;
         stage.serialize_field("proposed", &self.proposed)?;
-        if let Some(rate) = self.rate() {
+        if let Some(rate) = rate {
             stage.serialize_field("rate", &rate)?;
         }
         stage.end()
@@ -318,6 +320,22 @@ pub struct EngineTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceptance_only_includes_a_rate_for_measured_proposals() {
+        assert_eq!(
+            serde_json::to_value(Acceptance::default()).unwrap(),
+            serde_json::json!({"accepted":0,"proposed":0})
+        );
+        assert_eq!(
+            serde_json::to_value(Acceptance {
+                accepted: 0,
+                proposed: 4
+            })
+            .unwrap(),
+            serde_json::json!({"accepted":0,"proposed":4,"rate":0.0})
+        );
+    }
 
     #[test]
     fn legacy_engine_telemetry_and_rounded_throughput() {
