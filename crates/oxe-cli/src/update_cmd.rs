@@ -778,7 +778,8 @@ fn prune_versions(prefix: &Path, tag: &str) -> Result<()> {
         let prev = live.with_file_name(format!("{exe}.prev"));
         if prev.is_symlink() {
             let link = prev.parent().unwrap().join(fs::read_link(&prev)?);
-            for target in [link.parent().unwrap().canonicalize()?, prev.canonicalize()?] {
+            let parent = link.parent().ok_or("rollback target has no parent")?;
+            for target in [parent.canonicalize()?, prev.canonicalize()?] {
                 if let Ok(rel) = target.strip_prefix(&lib) {
                     if let Some(Component::Normal(dir)) = rel.components().next() {
                         protected.push(lib.join(dir));
@@ -1059,20 +1060,24 @@ pub fn run(args: &[String]) -> Result<()> {
         }
     };
     #[cfg(target_os = "linux")]
-    let arcade_work = detect_arcade().is_some_and(|arcade| {
+    let (arcade_work, arcade_upgrade) = detect_arcade().map_or((false, false), |arcade| {
         println!(
             "OXE Arcade v{}, target {tag}: {}",
             arcade.installed,
             arcade.status()
         );
-        arcade.installed <= arcade.target
+        (
+            arcade.installed <= arcade.target,
+            arcade.installed < arcade.target,
+        )
     });
     #[cfg(not(target_os = "linux"))]
-    let arcade_work = false;
+    let (arcade_work, arcade_upgrade) = (false, false);
     if check || (!force && equal && selection.is_none() && !arcade_work) {
         return Ok(());
     }
-    if !update && !equal && !force {
+    let engine = update || force;
+    if !engine && !equal && (pinned || !arcade_upgrade) {
         return Err("downgrade requires --force".into());
     }
     if env::consts::ARCH != "aarch64" {
@@ -1100,7 +1105,6 @@ pub fn run(args: &[String]) -> Result<()> {
         "{}/download/{download_tag}",
         base.as_deref().unwrap_or(GITHUB).trim_end_matches('/')
     );
-    let engine = !equal || force;
     let stage = if engine {
         let path = prefix.join(format!(".oxe-update-staging-{}", std::process::id()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
@@ -1177,7 +1181,7 @@ pub fn run(args: &[String]) -> Result<()> {
     } else {
         None
     };
-    if engine || selection.is_some() {
+    if engine || (equal && selection.is_some()) {
         install(
             &prefix,
             stage

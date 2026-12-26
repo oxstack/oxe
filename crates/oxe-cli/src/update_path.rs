@@ -287,7 +287,7 @@ pub mod linux_arcade {
         )?;
         let work = tempfile::Builder::new()
             .prefix(".oxe-arcade-update-")
-            .tempdir_in(prefix.join("lib"))?;
+            .tempdir_in(prefix.join("lib").canonicalize()?)?;
         let asset = archive(version);
         let provenance = format!("oxe-v{version}.provenance.jsonl");
         let file = work.path().join(&asset);
@@ -479,14 +479,21 @@ pub mod linux_arcade {
             let standalone = cli.join(exe);
             let bundled = arcade.join(exe);
             let link = || -> io::Result<()> {
-                if matching_files(
-                    &standalone.symlink_metadata()?,
-                    &bundled.symlink_metadata()?,
-                ) && sha256(&standalone)? == sha256(&bundled)?
+                let original = bundled.symlink_metadata()?;
+                if !matching_files(&standalone.symlink_metadata()?, &original) {
+                    return Ok(());
+                }
+                let temp = tempfile::tempdir_in(&arcade)?;
+                let linked = temp.path().join(exe);
+                fs::hard_link(&standalone, &linked)?;
+                // Verify the linked inode, since another installer may replace the source name.
+                if !matching_files(&linked.symlink_metadata()?, &original)
+                    || sha256(&linked)? != sha256(&bundled)?
                 {
-                    let temp = tempfile::tempdir_in(&arcade)?;
-                    let linked = temp.path().join(exe);
-                    fs::hard_link(&standalone, &linked)?;
+                    return Ok(());
+                }
+                let live = bundled.symlink_metadata()?;
+                if live.dev() == original.dev() && live.ino() == original.ino() {
                     fs::rename(linked, bundled)?;
                 }
                 Ok(())
@@ -665,10 +672,8 @@ pub mod linux_arcade {
             fs::write(&sums, format!("{entry}{entry}")).unwrap();
             assert!(prepare().err().unwrap().to_string().contains("SHA256SUMS"));
             fs::write(&sums, &entry).unwrap();
-            let error = prepare().err().unwrap();
-            assert!(error
-                .to_string()
-                .contains("attestation verification failed"));
+            let error = prepare().err().unwrap().to_string();
+            assert!(error.contains("attestation verification failed"));
             assert_eq!(installed(&prefix).unwrap(), Version::parse(OLD).unwrap());
 
             let verify = format!(
