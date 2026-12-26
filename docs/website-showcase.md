@@ -2,20 +2,22 @@
 
 ## Homepage
 ### Code locally on Snapdragon and Mac
-Qwen4 handles warm edits at **136.58 tok/s** on Snapdragon X Elite Linux and **165.34 tok/s** on Apple M4 Pro macOS. Compare exact and speed modes on four chips.
+Run Qwen4 locally with **oxe v0.10.1** on Snapdragon X Linux and Apple Silicon macOS. In the v0.10.0 benchmark, Qwen4 reached **134.43 tok/s** on lossless warm edits on Snapdragon X Elite Linux.
 
 [Explore oxe](/oxe)
 
 ## Hero
 ### Why choose oxe?
-Keep your code on your machine. Run Qwen4 at **62.65×** the warm edit throughput of llama.cpp on Snapdragon X Elite Linux, or stay in lossless `:strict` mode at **61.67×** with zero swap and zero proprietary vendor SDKs.
+Keep your code on your machine. On Snapdragon X Elite Linux, Qwen4 handled lossless `:strict` warm edits at **61.67×** the throughput of llama.cpp v1.2.0 in the v0.10.0 benchmark.
 
 - [Compare results](#benchmarks)
-- [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/latest/download/OXE-Arcade-darwin-aarch64.dmg)
+- [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg)
 - [Linux & CLI](#quickstart)
 
 ## Benchmarks
 ### oxe vs llama.cpp
+
+These throughput results are from the v0.10.0 benchmark campaign on four physical chips. [Pinned v0.10.0 benchmark evidence](https://github.com/oxstack/oxe/blob/df598fa65444445d2244efc4281ad797e248cfd4/README.md#oxe-v0100-vs-llamacpp-v120)
 
 | Hardware and model | Engine | 4K prefill | Prose | Code | Cold edit | Warm edit |
 |---|---|---:|---:|---:|---:|---:|
@@ -540,6 +542,10 @@ The comparison draws from 3-pass physical lab-note receipts archived on `main` a
 
 For full setup, run-by-run logs and parity tables, see the v0.10.0 lab notes for [Snapdragon X Elite](lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md), [Snapdragon X Plus Frontier 1](lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md), [Snapdragon X Plus Final](lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md), [Apple M4 Pro Frontier 2](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md), [Apple M4 Pro Final](lab-notes/V011-APPLE-M4-PRO-FINAL.md), and [Apple M2 Linux](lab-notes/V011-APPLE-M2-LINUX-FINAL.md).
 
+#### Cold conversation restores in v0.10.1
+
+Parallel KV prefetch reduced median Qwen4-35B-A3B UD-Q4_K_S cold conversation preload time by **11.6%–25.5%** versus v0.10.0 across 4K–65K restored tokens on Snapdragon X Elite. [#793](https://github.com/oxstack/oxe/pull/793) · [Cold-restore measurements](https://github.com/oxstack/oxe/blob/7d85e66893a91883734579749cd20d22b4635d31/docs/lab-notes/V0101-TRACK13-PERMALLOY-ARM64-1.md#cold-conversation-restore)
+
 #### Why choose oxe?
 
 - **True multi-silicon execution (zero vendor SDK):** Bare-metal hand-written ARM64 `.S` assembly, 45 TOPS Hexagon v73 HMX NPU (open LLVM, zero proprietary SDK), Apple Metal/SME2, and Adreno Vulkan in one engine.
@@ -551,13 +557,13 @@ For full setup, run-by-run logs and parity tables, see the v0.10.0 lab notes for
 ### Install oxe and a model
 #### macOS (Apple Silicon · recommended)
 
-[Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/latest/download/OXE-Arcade-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
+[Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
 
 Inside Arcade, start the local engine, pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, and connect coding agents. Open **Settings** to add `oxe` to Terminal (`Install 'oxe' in Terminal`), enable login services, and install signed updates with **Install & Restart**.
 
 #### Linux & CLI installer
 
-[Download OXE Arcade for ARM64 Linux](https://github.com/oxstack/oxe/releases/latest/download/oxe-arcade-linux-aarch64.tar.gz) for the desktop app.
+[Download OXE Arcade for ARM64 Linux](https://github.com/oxstack/oxe/releases/download/v0.10.1/oxe-arcade-v0.10.1-linux-aarch64.tar.gz) for the desktop app.
 
 Use `oxe pull auto` to register a model and any required drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
 
@@ -578,10 +584,12 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions \
 ```
 
 - **Snapdragon X Elite and X Plus · Linux arm64** — The Open-LLVM Hexagon v73 build needs no vendor SDK. The device still needs firmware, the matching shell and FastRPC.
-- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/latest/download/OXE-Arcade-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
+- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
 - **Apple Silicon · Linux** — [Linux preview and setup](../README.md#apple-silicon-linux-preview)
 
 #### Update or try the preview
+
+In v0.10.1, native OXE Arcade on ARM64 Linux gets in-app updates. Standalone `oxe` installs can also update Arcade from the idle timer and prune old engine versions that are no longer needed for rollback. [#792](https://github.com/oxstack/oxe/pull/792)
 
 Run `oxe update --check` to check or `oxe update` to install. Service installs check for idle updates every six hours unless you pass `--no-auto-update`. For the [signed rolling build](https://github.com/oxstack/oxe/releases/tag/dev), append `--channel dev` to the installer command or run `oxe update --channel dev`. Return with `oxe update --channel stable`.
 

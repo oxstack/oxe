@@ -55,9 +55,9 @@ python3 -m venv /tmp/arcade-packaging
 source /tmp/arcade-packaging/bin/activate
 pip install --require-hashes --no-deps -r packaging/macos/dmgbuild-requirements.txt
 # Use matching release binaries, or build them after the root Flash prerequisites.
-export FILE_VERSION=v0.10.0
+export FILE_VERSION=v0.10.1
 packaging/macos/build_dmg.sh ../../target/release/oxe ../../target/release/oxe-server
-packaging/macos/verify_dmg.sh dist/OXE-Arcade-v0.10.0-darwin-aarch64.dmg
+packaging/macos/verify_dmg.sh dist/OXE-Arcade-v0.10.1-darwin-aarch64.dmg
 ```
 
 Both engine binaries must report the version in `FILE_VERSION` without the leading v. No model weights are bundled. Finder layout is authored by dmgbuild without opening Finder. The verifier mounts the image read-only and checks the bundle, dynamic libraries, icon representations, backgrounds, Applications link and Finder metadata.
@@ -69,7 +69,7 @@ Only the protected tag job in [release.yml](../../.github/workflows/release.yml)
 The Linux Arcade tarball contains the native app, a private copy of the matching Linux engine release, an XDG desktop entry and hicolor icons. Install a Vulkan driver for your GPU and `alsa-utils` for speech playback. Use the release tag you downloaded below.
 
 ```sh
-tag=v0.10.0
+tag=v0.10.1
 archive=oxe-arcade-$tag-linux-aarch64.tar.gz
 gh release download "$tag" --repo oxstack/oxe -p "$archive" -p SHA256SUMS
 gh attestation verify "$archive" --repo oxstack/oxe --signer-workflow oxstack/oxe/.github/workflows/release.yml
@@ -83,7 +83,7 @@ Include `~/.local/bin` in your desktop session PATH and search for **OXE Arcade*
 
 On Stable, the **Update engine** button in Arcade installs the full Linux bundle when your user can write to it. Install GitHub CLI (`gh`) for release attestation verification. Restart Arcade to use the new version. If you have a standalone `oxe` installation in the same prefix, `oxe update` also checks the bundle and updates it when needed, including on an idle timer run. Package-managed installs use their package manager for upgrades.
 
-For Arch Linux ARM or Omarchy, copy [PKGBUILD](packaging/linux/PKGBUILD) to an empty directory, set its release version and SHA-256 from the verified archive, then run `makepkg -si`. To build from this workspace on ARM64 Linux, install the GPUI build dependencies from the Arcade CI job and `desktop-file-utils`, then run `FILE_VERSION=v0.10.0 packaging/linux/build_linux_bundle.sh /path/to/oxe-v0.10.0-linux-aarch64.tar.gz`. The script stages the matching engine archive and writes the bundle and checksum to `dist/`.
+For Arch Linux ARM or Omarchy, copy [PKGBUILD](packaging/linux/PKGBUILD) to an empty directory, set its release version and SHA-256 from the verified archive, then run `makepkg -si`. To build from this workspace on ARM64 Linux, install the GPUI build dependencies from the Arcade CI job and `desktop-file-utils`, then run `FILE_VERSION=v0.10.1 packaging/linux/build_linux_bundle.sh /path/to/oxe-v0.10.1-linux-aarch64.tar.gz`. The script stages the matching engine archive and writes the bundle and checksum to `dist/`.
 
 ## Model choices and client names
 

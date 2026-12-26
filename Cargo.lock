@@ -235,7 +235,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-realtime"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "fancy-regex",
  "int8-gemm",
@@ -430,7 +430,7 @@ dependencies = [
 
 [[package]]
 name = "chat"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
  "minijinja",
@@ -995,7 +995,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "fitq"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "half",
@@ -1223,7 +1223,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "memmap2",
  "rustix",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "hydra"
-version = "0.10.0"
+version = "0.10.1"
 
 [[package]]
 name = "hyper"
@@ -1581,7 +1581,7 @@ dependencies = [
 
 [[package]]
 name = "image-dit"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "gguf",
  "image-spec",
@@ -1598,7 +1598,7 @@ dependencies = [
 
 [[package]]
 name = "image-flow"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64 0.22.1",
  "gguf",
@@ -1622,7 +1622,7 @@ dependencies = [
 
 [[package]]
 name = "image-npu"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "image-dit",
  "image-flow",
@@ -1632,7 +1632,7 @@ dependencies = [
 
 [[package]]
 name = "image-resolver"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "image-flow",
  "image-spec",
@@ -1645,7 +1645,7 @@ dependencies = [
 
 [[package]]
 name = "image-spec"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "gguf",
  "oxe-safetensors",
@@ -1655,7 +1655,7 @@ dependencies = [
 
 [[package]]
 name = "image-vae"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytemuck",
  "int8-gemm",
@@ -1687,7 +1687,7 @@ dependencies = [
 
 [[package]]
 name = "int8-gemm"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
 ]
@@ -2008,7 +2008,7 @@ dependencies = [
 
 [[package]]
 name = "kernels-sys"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "gguf",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "fitq",
@@ -2387,7 +2387,7 @@ checksum = "27b02d87554356db9e9a873add8782d4ea6e3e58ea071a9adb9a2e8ddb884a8b"
 
 [[package]]
 name = "nemoexp"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -2722,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "oxc-memlat"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
  "regex",
@@ -2732,7 +2732,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-ane"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "half",
@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-cli"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ash",
  "base64 0.22.1",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-control"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "fitq",
  "serde",
@@ -2808,7 +2808,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "blake3",
  "nix",
@@ -2818,14 +2818,14 @@ dependencies = [
 
 [[package]]
 name = "oxe-forge"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "half",
 ]
 
 [[package]]
 name = "oxe-gpu"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "ash",
  "cc",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-ir"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "blake3",
  "oxe-core",
@@ -2851,7 +2851,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-mesh"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "blake3",
  "futures-util",
@@ -2874,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-metal"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "gguf",
@@ -2888,7 +2888,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-safetensors"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "half",
  "memmap2",
@@ -2898,7 +2898,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-silicon-abi"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "kernels-sys",
@@ -2907,7 +2907,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-speculator"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "serde_json",
  "sha2 0.10.9",
@@ -2915,7 +2915,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-supervisor"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "async-io",
  "cc",
@@ -2932,7 +2932,7 @@ dependencies = [
 
 [[package]]
 name = "oxe-tq4"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "bytemuck",
  "cc",
@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "oxe2"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "gguf",
  "sha2 0.10.9",
@@ -2949,14 +2949,14 @@ dependencies = [
 
 [[package]]
 name = "oxez"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "oxn"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "gguf",
@@ -2969,7 +2969,7 @@ dependencies = [
 
 [[package]]
 name = "oxq2h"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "cc",
  "crc32fast",
@@ -2979,7 +2979,7 @@ dependencies = [
 
 [[package]]
 name = "oxw"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "blake3",
  "cc",
@@ -3240,7 +3240,7 @@ dependencies = [
 
 [[package]]
 name = "qwen3-te"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "gguf",
  "int8-gemm",
@@ -3256,7 +3256,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4exp"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "sched"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "libc",
 ]
@@ -3758,7 +3758,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "arc-swap",
  "audio-realtime",
@@ -4224,7 +4224,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokenizer"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "base64 0.22.1",
  "icu_properties",
