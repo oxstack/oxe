@@ -590,13 +590,16 @@ static int oxe_pfg_unit_impl(int hd, int ncol, int group, int pos0, float scale,
     int32_t * LIM = (int32_t *) (base + L.lim);
     float * T = (float *) (base + L.t);
 
-    pg_mk_fn mk_qk = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_qk, mk);
 #if defined(KERNELS_SYS_APPLE_LINUX) && defined(__ARM_FEATURE_FP16_FML)
+    pg_mk_fn mk_qk = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_qk, mk);
     if (kq_f32 && mk == 0 && hd == 128 && group == 16 && oxe_m2_linux()) {
         mk_qk = pg_mk_f32_m2;
     }
-#endif
     const pg_mk_fn mk_pv = kq_f32 ? mk_qk : pg_pick(fold_pv, mk);
+#else
+    const pg_mk_fn mk_qk = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_qk, mk);
+    const pg_mk_fn mk_pv = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_pv, mk);
+#endif
 
     // Q^T panels in the QK head-dim order (pad columns 0), per-column position, running max /
     // sum, O = 0

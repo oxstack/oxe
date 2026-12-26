@@ -2772,7 +2772,7 @@ fn pv_q8_gqa6_full_and_tail_chunks_match_reference_bits() {
     let mut rng = Rng::new(0x0004_8256);
     let stride = QType::Q8_0.row_bytes(hd);
     let mut v = random_rows(QType::Q8_0, start + 256, hd, &mut rng);
-    for block in v.chunks_exact_mut(34).step_by(3) {
+    for block in v.as_chunks_mut::<34>().0.iter_mut().step_by(3) {
         block[1] |= 0x80;
     }
     let ps = start + 256 + 7;
