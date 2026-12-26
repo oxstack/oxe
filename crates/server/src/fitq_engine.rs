@@ -488,7 +488,11 @@ impl Native {
                             }
                             Op::Greedy(k, _) => Output::Tokens(session.speculative(ids[0], k)?),
                             Op::Score(k) => Output::Points(session.score_points(ids[0], k)?),
-                            Op::Trim(start, keep) | Op::Rewind(start, keep) => {
+                            Op::Trim(start, keep) => {
+                                session.trim_verified(start, &keep)?;
+                                Output::Tokens(vec![])
+                            }
+                            Op::Rewind(start, keep) => {
                                 session.rewind_verified(start, &keep)?;
                                 Output::Tokens(vec![])
                             }

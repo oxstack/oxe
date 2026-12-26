@@ -224,6 +224,14 @@ mod native {
         }
         model.transfer_state(fitq::state::Transfer::Load(&state), 3)?;
         assert_eq!(model.speculative(5, 3)?, ids);
+        // Sampled trim on partial acceptance must keep the verification journal
+        // armed so a subsequent stop/EOG/cancel rewind inside the kept span works.
+        model.transfer_state(fitq::state::Transfer::Load(&state), 3)?;
+        let (scored, rows) = model.score_points(5, 3)?;
+        assert!(scored.len() >= 3 && rows.len() == scored.len());
+        model.trim_verified(3, &scored[..2])?;
+        model.rewind_verified(3, &[])?;
+        assert_eq!(model.speculative(5, 3)?, ids);
         Ok(())
     }
     #[test]

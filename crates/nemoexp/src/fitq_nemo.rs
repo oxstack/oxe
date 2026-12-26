@@ -323,8 +323,9 @@ impl NemoFitq {
         Ok(())
     }
 
-    /// The last verification tile also handles a stop inside the accepted prefix.
-    pub fn rewind_verified(&mut self, start: usize, keep: &[u32]) -> Result<()> {
+    /// Trim a verified burst after sampling rejection while keeping the
+    /// verification boundary armed for a follow-up stop or cancellation rewind.
+    pub fn trim_verified(&mut self, start: usize, keep: &[u32]) -> Result<()> {
         if self.journal.as_ref().map(|j| j.0) != Some(start)
             || start > self.position
             || keep.len() > self.position - start
@@ -332,7 +333,12 @@ impl NemoFitq {
         {
             return Err(invalid());
         }
-        self.restore_tile(keep)?;
+        self.restore_tile(keep)
+    }
+
+    /// The last verification tile also handles a stop inside the accepted prefix.
+    pub fn rewind_verified(&mut self, start: usize, keep: &[u32]) -> Result<()> {
+        self.trim_verified(start, keep)?;
         self.journal = None;
         Ok(())
     }

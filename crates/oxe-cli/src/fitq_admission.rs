@@ -122,11 +122,16 @@ pub(super) fn report(
     {
         return Err("unsupported FITQ architecture, context or launch options".into());
     }
+    let native_quant = match family {
+        Nano => Some("tq4"),
+        Qwen if native => Some("q4_0"),
+        _ => None,
+    };
     if native
         && (p.multimodal
             || p.kv_quant
                 .as_deref()
-                .is_some_and(|s| family == Mini || s != "q4_0"))
+                .is_some_and(|s| native_quant != Some(s)))
     {
         return Err("FITQ2 requires text serving and the native cache layout".into());
     }
@@ -173,10 +178,7 @@ pub(super) fn report(
     let session = p
         .session_ram
         .unwrap_or_else(|| default_session_ram_bytes(total));
-    let quant = p
-        .kv_quant
-        .as_deref()
-        .unwrap_or(if native { "q4_0" } else { "q8_0" });
+    let quant = p.kv_quant.as_deref().or(native_quant).unwrap_or("q8_0");
     let staging = matches!(p.npu_prefill.as_deref(), Some("device" | "emu"))
         || (cfg!(target_os = "linux") && matches!(p.npu_prefill.as_deref(), None | Some("auto")));
     let padded = (ctx as u64).next_multiple_of(2048);
