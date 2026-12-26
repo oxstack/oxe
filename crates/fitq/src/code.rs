@@ -97,7 +97,8 @@ impl CodeId {
 impl CodeId {
     /// Keep the default quality-gated conversion ladder independent of RCO.
     pub(crate) const PACK: [Self; 3] = [Self::Fq3p5, Self::Fq4, Self::Fq6];
-    pub(crate) const RCO: [Self; 6] = [
+    /// Input-major codes shared by the native CPU and NPU paths.
+    pub const RCO: [Self; 6] = [
         Self::Fq2,
         Self::Fq2p5,
         Self::Fq3,

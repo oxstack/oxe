@@ -4,6 +4,62 @@ use sha2::{Digest, Sha256};
 use std::{io::Read, path::Path};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+pub fn run(args: &[String]) -> Result<()> {
+    use fitq::rco::Budget;
+    const USAGE: &str = "expected pack-fitq2 MODEL --out DIR|MODEL.fitq2 [--hessian H.oxh] [--output-rotation] [--sqnr-db N | --rco-budget-bpw N | --rco-budget-gib N | --target-bpw 3.0..3.5 | --profile fast|turbo|resident-32g-3|resident-32g-3.5] [--rco-draft-weight W]";
+    let (model, rest) = args.split_first().ok_or(USAGE)?;
+    let (mut out, mut hessian, mut gate, mut budget, mut draft) = (None, None, None, None, None);
+    let mut rotation = false;
+    let mut iter = rest.iter().map(String::as_str);
+    while let Some(flag) = iter.next() {
+        if flag == "--output-rotation" && !rotation {
+            rotation = true;
+            continue;
+        }
+        let value = iter.next().ok_or(USAGE)?;
+        match flag {
+            "--out" if out.is_none() => out = Some(Path::new(value)),
+            "--hessian" if hessian.is_none() => hessian = Some(Path::new(value)),
+            "--rco-draft-weight" if draft.is_none() => draft = Some(value.parse()?),
+            "--sqnr-db" if gate.is_none() && budget.is_none() => gate = Some(value.parse()?),
+            _ if budget.is_none() && gate.is_none() => {
+                budget = Some(match flag {
+                    "--rco-budget-bpw" => Budget::Bpw(value.parse()?),
+                    "--rco-budget-gib" => Budget::Gib(value.parse()?),
+                    "--target-bpw" => {
+                        let bpw = value.parse()?;
+                        fitq::rco::mixed_bytes(8, bpw)?;
+                        Budget::Mixed(bpw)
+                    }
+                    "--profile" => match value {
+                        "fast" => Budget::Bpw(3.5),
+                        "turbo" => Budget::Bpw(2.5),
+                        "resident-32g-3" => Budget::Resident(3.0),
+                        "resident-32g-3.5" => Budget::Resident(3.5),
+                        _ => return Err(USAGE.into()),
+                    },
+                    _ => return Err(USAGE.into()),
+                })
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let budget = match (budget, draft) {
+        (Some(Budget::Bpw(x)), Some(w)) => Some(Budget::JointBpw(x, w)),
+        (Some(Budget::Gib(x)), Some(w)) => Some(Budget::JointGib(x, w)),
+        (b, None) => b,
+        _ => return Err("draft weighting requires --rco-budget-bpw or --rco-budget-gib".into()),
+    };
+    pack_budget(
+        model.as_ref(),
+        hessian,
+        out.ok_or(USAGE)?,
+        gate,
+        budget,
+        rotation,
+    )
+}
+
 #[cfg(test)]
 fn pack(path: &Path, hessian: Option<&Path>, out: &Path, gate: Option<f64>) -> Result<()> {
     pack_budget(path, hessian, out, gate, None, false)
@@ -92,8 +148,8 @@ pub fn pack_budget(
     } else {
         writer.checkpoint(path, g.header.architecture())?;
     }
-    if budget.is_some() {
-        writer.start_rco();
+    if let Some(b) = budget {
+        writer.start_budget(b)?;
     }
     for pass in 0..=usize::from(budget.is_some()) {
         for t in &g.header.tensors {
@@ -374,5 +430,68 @@ fn wide_gguf_rotated_across_old_limit() -> Result<()> {
     assert_eq!(matrix.out_signs.unwrap().len(), n as usize / 8);
     assert_eq!((matrix.plan.k, matrix.plan.n), (k as usize, n as usize));
     assert_eq!(matrix.weights.len(), matrix.plan.bytes()?);
+    Ok(())
+}
+
+#[test]
+fn gguf_mixed_targets() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("experts.gguf");
+    let mut g = model::testkit::GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    g.str("general.architecture", "qwen4_moe");
+    g.tensor(
+        "blk.0.ffn_up_exps.weight",
+        &[128, 16, 3],
+        GgmlType::BF16,
+        27,
+    );
+    g.tensor("blk.0.attn_norm.weight", &[16], GgmlType::BF16, 8);
+    g.write(&path);
+    for (flag, value, scope) in [
+        ("--target-bpw", "3.0", "all"),
+        ("--profile", "resident-32g-3", "routed"),
+        ("--profile", "resident-32g-3.5", "routed"),
+    ] {
+        let out = tmp.path().join(value);
+        run(&[
+            path.to_str().unwrap().into(),
+            flag.into(),
+            value.into(),
+            "--out".into(),
+            out.to_str().unwrap().into(),
+        ])?;
+        let folder = fitq::container_v2::Folder::open(&out)?;
+        let rco = &folder.manifest()["meta"]["rco"];
+        assert_eq!(rco["scope"], scope);
+        assert_eq!(rco["fixed_bytes"], if scope == "all" { 0 } else { 32 });
+        let mut routed = folder.tensor_bytes("fitq_signs.128")?;
+        for i in 0..3 {
+            let name = format!("blk.0.ffn_up_exps.weight.expert.{i}");
+            assert!(folder.plan(&name).is_some());
+            routed += folder.tensor_bytes(&name)?;
+        }
+        assert_eq!(rco["payload_bytes"], routed + 32);
+        assert!(rco["budgeted_bytes"].as_u64().unwrap() <= rco["limit_bytes"].as_u64().unwrap());
+    }
+    for bad in [
+        "--target-bpw NaN",
+        "--target-bpw 2.99",
+        "--target-bpw 3.51",
+        "--target-bpw 3 --profile fast",
+        "--profile resident-32g-3 --sqnr-db 12",
+    ] {
+        let args = format!("model --out dir {bad}")
+            .split_whitespace()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let err = run(&args).unwrap_err();
+        assert!(err
+            .downcast_ref::<std::io::Error>()
+            .is_none_or(|e| e.kind() != std::io::ErrorKind::NotFound));
+    }
     Ok(())
 }

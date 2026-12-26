@@ -6,7 +6,7 @@ For experimental OXQSTQ2 packing, add `--features stq-fisher` before `--bin` in 
 
 ## Pack and serve
 
-Run the packer once using the same first shard the server opens. Choose `2.0`, `2.25`, `2.5` or `3.0`. Supported routed source blocks are IQ4_XS, Q4_K, Q5_K and Q6_K. The CLI defaults to OXQSTQ2. Pass `--format oxqstq1` for older readers. The packer buffers at most two expanded matrices, writes a temporary file beside the destination and refuses to overwrite an existing file.
+Run the packer once using the same first shard the server opens. Choose `2.0`, `2.25`, `2.5`, `3.0` or (OXQSTQ2 only) `3.5`. Supported routed source blocks are IQ4_XS, Q4_K, Q5_K and Q6_K. The CLI defaults to OXQSTQ2. Pass `--format oxqstq1` for older readers. The packer buffers at most two expanded matrices, writes a temporary file beside the destination and refuses to overwrite an existing file.
 
 ```sh
 cargo run --release --locked -p qwen4exp --bin qwen4-stq-pack -- \
@@ -38,6 +38,8 @@ Leaving STQ decode discards the mapping’s resident pages with `MADV_DONTNEED`.
 
 ## Profile and budget the routed weights
 
+For automatic KL calibration, replace the positional rate with `--target-bpw 3.5` (range 3.0–3.5). The packer samples aligned rows from all three projections of each expert, scores the four rates and spends the available bytes on promotions that reduce KL without raising squared error. The target covers the entire indexed OXQSTQ2 file. The [W3.2 lab note](lab-notes/V011-W3-MIXED-35BPW-KLD-1.md) gives the byte accounting and synthetic comparisons.
+
 On an AArch64 inference host, run the survey with the first GGUF shard. It opens the normal CPU expert cache and may build its R4 sidecar. Use a new output path. The vocabulary audit and packer also work on x86-64.
 
 ```sh
@@ -65,7 +67,9 @@ Records are in layer, expert, gate/up/down order. In mixed files even expert IDs
 
 ## OXQSTQ2 layout
 
-The header uses `OXQSTQ2\0` and version 2. The model fingerprint stays SHA-256. The final 32 bytes contain BLAKE3 over the header and all records. Positional rates retain the v1 offsets and sizes. Profile packs use header rate byte 10 and add a 10,240-byte layer-major index immediately after the header. Each byte gives twice the nominal bpw (4, 5 or 6). Record offsets follow from cumulative tile sizes. BLAKE3 covers the index too. Older readers reject this new rate code.
+The header uses `OXQSTQ2\0` and version 2. The model fingerprint stays SHA-256. The final 32 bytes contain BLAKE3 over the header and all records. Existing positional rates retain the v1 offsets and sizes. Uniform 3.5 uses rate byte 7. Profile and calibrated packs use header rate byte 10 and add a 10,240-byte layer-major index immediately after the header. Each byte gives twice the nominal bpw (4, 5, 6 or 7). Record offsets follow from cumulative tile sizes. BLAKE3 covers the index too. Older readers reject this new rate code.
+
+At 3.5 bpw each 32-column block keeps the 48 bytes of the three-bit layout and adds eight bytes for the fourth bit of odd steps. For lane `i` in 0–15 and odd step `t` in 1–7, byte `48 + i % 8` holds this bit at `t / 2 + 4 * (i / 8)`. The extra bit selects the upper half of a 32-entry level table. The state transition still uses the low bit. A complete tile costs 232 bytes.
 
 Gate and up alternate by row within the first two matrices of each record, starting with gate. A four-row dot produces two gate/up pairs. The callback writes `silu(gate) * up` directly into 512 FP32 values per token. Down retains the v1 input rotation and dense layout. SwiGLU has no hard negative cutoff, so every channel contributes.
 
@@ -81,6 +85,7 @@ The 40 × 256 × 3 × 2048 × 512 weights total 32,212,254,720 values. Scales co
 | 2.25 | 2.375 | 9,563,013,200 | 8.90625 | 7.96875 | 7.50000 |
 | 2.5 | 2.625 | 10,569,646,160 | 9.84375 | 7.03125 | 6.56250 |
 | 3.0 | 3.125 | 12,582,912,080 | 11.71875 | 5.15625 | 4.68750 |
+| 3.5 | 3.625 | 14,596,178,000 | 13.59375 | 3.28125 | 2.81250 |
 
 These are calculated payload differences. The sidecar uses reclaimable file-backed pages and 98 KiB of projection scratch per worker (up to 64). The original exact cache stays available. Budget separately for that cache, dense weights, KV, page cache and graph workspace. Total RSS, 16 GiB residency, LPDDR traffic and end-to-end throughput remain unmeasured.
 

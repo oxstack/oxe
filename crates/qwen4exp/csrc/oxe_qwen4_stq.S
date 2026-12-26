@@ -9,6 +9,7 @@
 // Tile entry points use only caller-saved SIMD registers. State starts at zero every 32 columns.
 .text
 .arch armv8.2-a+dotprod
+#include "stq_high.S.inc"
 .macro inputs m, off
     ldr q0,[x1,#(\off)]
 .if \m >= 4
@@ -34,7 +35,7 @@
     and \cur\().16b,\cur\().16b,v29.16b
 .endif
 .endif
-.if (\rate == 6) || ((\rate == 5) && (\lane & 1))
+.if (\rate >= 6) || ((\rate == 5) && (\lane & 1))
     // Place bit t (bit t/2 for half-rate) directly into symbol bit 2.
 .if \rate == 5
     .set hi, (\t / 2)
@@ -52,7 +53,11 @@
 .endif
 .endif
     sli \prev\().16b,\cur\().16b,#1
+.if (\rate == 7) && (\lane & 1)
+    stq_high \prev,\t,3,4
+.else
     tbl v31.16b,{v24.16b},\prev\().16b
+.endif
     sdot v16.4s,v31.16b,v0.4b[\lane]
 .if \m >= 4
     sdot v17.4s,v31.16b,v1.4b[\lane]
@@ -124,4 +129,5 @@ QSTQ\m\()_\rate:
     kernel \width,4
     kernel \width,5
     kernel \width,6
+    kernel \width,7
 .endr

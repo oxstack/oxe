@@ -10,7 +10,19 @@ fn run(
     pack: impl FnOnce(&Path, &Path, &Path, Option<f64>) -> Result<(), String>,
 ) -> Result<(), String> {
     let format = take_format(&mut args)?;
-    const USAGE:&str="usage: qwen4-stq-pack [--format oxqstq1|oxqstq2] MODEL OUTPUT (2.0|2.25|2.5|3.0 | --xray-profile PATH [--target-gb DECIMAL_GB])";
+    const USAGE:&str="usage: qwen4-stq-pack [--format oxqstq1|oxqstq2] MODEL OUTPUT (2.0|2.25|2.5|3.0|3.5 | --target-bpw 3.0..3.5 | --xray-profile PATH [--target-gb DECIMAL_GB])";
+    if let Some(i) = args.iter().position(|a| a == "--target-bpw") {
+        if format != Format::V2 || args.len() != 4 || i + 1 >= args.len() {
+            return Err(USAGE.into());
+        }
+        let target = args
+            .remove(i + 1)
+            .to_str()
+            .and_then(|v| v.parse().ok())
+            .ok_or(USAGE)?;
+        args.remove(i);
+        return qwen4exp::stq::pack_calibrated(args[0].as_ref(), args[1].as_ref(), target);
+    }
     let target = if let Some(i) = args.iter().position(|a| a == "--target-gb") {
         if !args.iter().any(|a| a == "--xray-profile") {
             return Err("--target-gb requires --xray-profile".into());
@@ -106,6 +118,13 @@ fn profile_replaces_rate() {
     .unwrap();
     for bad in [
         "model out --format oxqstq1 --xray-profile p",
+        "model out --format oxqstq1 3.5",
+        "model out --format oxqstq1 --target-bpw 3.5",
+        "model out --target-bpw NaN",
+        "model out --target-bpw 3.501",
+        "model out --target-bpw 2.999",
+        "model out --target-bpw 3.5 --target-gb 11",
+        "model out --target-bpw 3.5 --xray-profile p",
         "model out 2 --target-gb 31",
         "model out --xray-profile p --target-gb",
         "model out --xray-profile p --target-gb NaN",
