@@ -895,7 +895,7 @@ fn open_checked(
         .map_err(io)?;
     let file_len = f.metadata().map_err(io)?.len();
     let mut r = BufReader::with_capacity(capacity, f);
-    let mut h = vec![0u8; HDR as usize];
+    let mut h = [0u8; HDR as usize];
     r.read_exact(&mut h)
         .map_err(|_| "truncated header".to_string())?;
     let u64at = |o: usize| u64::from_le_bytes(h[o..o + 8].try_into().unwrap());
@@ -917,18 +917,49 @@ fn open_checked(
     Ok((r, len, sum))
 }
 
-// Bound the four simultaneous readers to 128 MiB. Short reads use the
-// ordinary streaming path, which also owns bad-file eviction.
+const MAX_READERS: usize = 8;
+
+// Keep the 128 MiB ceiling and the streaming fallback. Widen only
+// with known headroom, and only for a full window of small blocks.
+fn read_width(remaining: usize, bytes: usize, headroom: impl FnOnce() -> Option<u64>) -> usize {
+    if remaining < 4 || bytes > (32 << 20) - HDR as usize {
+        return 1;
+    }
+    let need = bytes as u64 + HDR;
+    match headroom() {
+        Some(free) if free < 4 * need => 1,
+        Some(free)
+            if remaining >= MAX_READERS && need <= 4 << 20 && free >= MAX_READERS as u64 * need =>
+        {
+            MAX_READERS
+        }
+        _ => 4,
+    }
+}
+
+enum Prefetched {
+    Buffered(BufReader<fs::File>),
+    Reused,
+}
+
+// Fill the next window of disk blocks in parallel. Only the wide path
+// keeps buffers between batches. No slot is ready until the current read and
+// both checksum checks succeed. On failure the streaming path handles
+// validation and eviction.
 fn prefetch_blocks(
     dir: &Path,
     id: &str,
     blocks: &[(String, String)],
     first: usize,
     expected: usize,
-    ram: &[Option<std::sync::Arc<Vec<u8>>>; 4],
-) -> [Option<BufReader<fs::File>>; 4] {
+    ram: &[Option<std::sync::Arc<Vec<u8>>>],
+    buffers: &mut [Vec<u8>],
+) -> [Option<Prefetched>; MAX_READERS] {
+    let reuse = buffers.len() == MAX_READERS;
     std::thread::scope(|scope| {
-        let jobs: [_; 4] = std::array::from_fn(|offset| {
+        let mut slots = buffers.iter_mut();
+        let jobs: [_; MAX_READERS] = std::array::from_fn(|offset| {
+            let buf = slots.next()?;
             if ram[offset].is_some() {
                 return None;
             }
@@ -937,19 +968,26 @@ fn prefetch_blocks(
             std::thread::Builder::new()
                 .spawn_scoped(scope, move || {
                     let path = block_path_in(dir, h, c);
-                    let (reader, len, sum) = open_checked(
-                        &path,
-                        MAGIC_BLOCK,
-                        id,
-                        (i * BLOCK) as u64,
-                        expected + HDR as usize,
-                    )
-                    .ok()?;
-                    (len == expected as u64
-                        && reader.buffer().len() == expected
-                        && format!("{sum:016x}") == *c
-                        && check64(reader.buffer()) == sum)
-                        .then_some(reader)
+                    // Four readers keep the original single buffered read.
+                    // In the wider path a zero-capacity reader sends reads
+                    // directly to the header and the reusable payload buffer.
+                    let capacity = if reuse { 0 } else { expected + HDR as usize };
+                    let (mut reader, len, sum) =
+                        open_checked(&path, MAGIC_BLOCK, id, (i * BLOCK) as u64, capacity).ok()?;
+                    if len != expected as u64 || format!("{sum:016x}") != *c {
+                        return None;
+                    }
+                    if !reuse {
+                        return (reader.buffer().len() == expected
+                            && check64(reader.buffer()) == sum)
+                            .then_some(Prefetched::Buffered(reader));
+                    }
+                    if buf.is_empty() {
+                        buf.try_reserve_exact(expected).ok()?;
+                        buf.resize(expected, 0);
+                    }
+                    reader.read_exact(buf).ok()?;
+                    (check64(buf) == sum).then_some(Prefetched::Reused)
                 })
                 .ok()
         });
@@ -1351,28 +1389,38 @@ impl StateStore {
         let mut from_ram = 0usize;
         let mut from_disk = 0usize;
 
-        let mut batch = [const { None }; 4];
-        let mut ram = [const { None }; 4];
-        let read_ahead = plan.blocks.len() - skip >= 4
-            && expected_blk_bytes <= (32 << 20) - HDR as usize
-            && (self.mem_available)().is_none_or(|free| {
-                free.saturating_sub(self.min_mem_bytes) >= 4 * (expected_blk_bytes as u64 + HDR)
-            });
+        let mut buffers = [const { Vec::new() }; MAX_READERS];
+        let mut ready = [const { None }; MAX_READERS];
+        let mut ram = [const { None }; MAX_READERS];
+        let width = read_width(plan.blocks.len() - skip, expected_blk_bytes, || {
+            (self.mem_available)().map(|free| free.saturating_sub(self.min_mem_bytes))
+        });
         for (i, (h, c)) in plan.blocks.iter().enumerate().skip(skip) {
             if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err("state cache: load cancelled".into());
             }
             let a = i * BLOCK;
 
-            let slot = (i - skip) % 4;
-            if read_ahead && slot == 0 {
+            let slot = (i - skip) % width;
+            if width > 1 && slot == 0 {
                 ram = std::array::from_fn(|offset| {
+                    if offset >= width {
+                        return None;
+                    }
                     let (h, c) = plan.blocks.get(i + offset)?;
                     ram_block(i + offset, h, c)
                 });
-                batch = prefetch_blocks(&self.dir, &id, &plan.blocks, i, expected_blk_bytes, &ram);
+                ready = prefetch_blocks(
+                    &self.dir,
+                    &id,
+                    &plan.blocks,
+                    i,
+                    expected_blk_bytes,
+                    &ram,
+                    &mut buffers[..width],
+                );
             }
-            if let Some(arc) = if read_ahead {
+            if let Some(arc) = if width > 1 {
                 ram[slot].take()
             } else {
                 ram_block(i, h, c)
@@ -1388,17 +1436,18 @@ impl StateStore {
                 }
             }
 
-            if read_ahead {
-                if let Some(reader) = batch[slot].take() {
-                    let mut bytes = reader.buffer();
-                    eng.kv_rows_load(a, a + BLOCK, &mut bytes)
-                        .map_err(|e| format!("state cache: block {i}: {}", e.0))?;
-                    if !bytes.is_empty() {
-                        return Err(format!("state cache: short load of block {i}"));
-                    }
-                    from_disk += 1;
-                    continue;
+            if let Some(block) = ready[slot].take() {
+                let mut bytes = match &block {
+                    Prefetched::Buffered(reader) => reader.buffer(),
+                    Prefetched::Reused => buffers[slot].as_slice(),
+                };
+                eng.kv_rows_load(a, a + BLOCK, &mut bytes)
+                    .map_err(|e| format!("state cache: block {i}: {}", e.0))?;
+                if !bytes.is_empty() {
+                    return Err(format!("state cache: short load of block {i}"));
                 }
+                from_disk += 1;
+                continue;
             }
             let p = self.block_path(h, c);
             let r = (|| -> Result<(), String> {
@@ -1424,6 +1473,7 @@ impl StateStore {
             }
             from_disk += 1;
         }
+        drop(buffers);
         let s = &plan.snap;
         let p = self.snap_path(&s.key, &s.c);
         let r = (|| -> Result<(), String> {
@@ -2867,6 +2917,86 @@ mod budget_tests {
         st.enforce(None);
         assert!(st.dirty_atime.is_empty());
         assert!(st.kill.taken() > before);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wider_reads_require_headroom_and_a_full_window() {
+        let bytes = (3 << 20) - HDR as usize;
+        assert_eq!(read_width(3, bytes, || unreachable!()), 1);
+        assert_eq!(read_width(8, usize::MAX, || unreachable!()), 1);
+        assert_eq!(read_width(8, bytes, || None), 4);
+        assert_eq!(read_width(7, bytes, || Some(24 << 20)), 4);
+        assert_eq!(read_width(8, bytes, || Some((12 << 20) - 1)), 1);
+        assert_eq!(read_width(8, bytes, || Some((24 << 20) - 1)), 4);
+        assert_eq!(read_width(8, bytes, || Some(24 << 20)), 8);
+        assert_eq!(read_width(8, 8 << 20, || Some(128 << 20)), 4);
+    }
+
+    #[test]
+    fn reused_read_buffers_never_publish_stale_blocks() {
+        let root = tmp("prefetch-reuse");
+        let mut w = fill(&root, 1 << 40, &[17 * BLOCK + 1]);
+        let st = w.states.as_mut().unwrap();
+        let plan = st.newest_plan(None).unwrap();
+        let path = |i: usize| {
+            let (h, c) = &plan.blocks[i];
+            st.block_path(h, c)
+        };
+        let mut buffers = [const { Vec::new() }; MAX_READERS];
+        let mut ram = [const { None }; MAX_READERS];
+        let size = w.engine.kv_row_bytes() * BLOCK;
+        let read = |first, ram: &[_; MAX_READERS], buffers: &mut [_; MAX_READERS]| {
+            prefetch_blocks(
+                &st.dir,
+                &st.ident.hash,
+                &plan.blocks,
+                first,
+                size,
+                ram,
+                buffers,
+            )
+            .map(|slot| matches!(slot, Some(Prefetched::Reused)))
+        };
+        let narrow = prefetch_blocks(
+            &st.dir,
+            &st.ident.hash,
+            &plan.blocks,
+            0,
+            size,
+            &ram,
+            &mut buffers[..4],
+        );
+        assert!(narrow[..4]
+            .iter()
+            .all(|slot| matches!(slot, Some(Prefetched::Buffered(_)))));
+        assert!(narrow[4..].iter().all(Option::is_none));
+        assert!(buffers.iter().all(Vec::is_empty));
+        drop(narrow);
+        assert_eq!(read(0, &ram, &mut buffers), [true; MAX_READERS]);
+        // A RAM hit, a truncated file, and a bad checksum in the next
+        // batch must all invalidate the corresponding prior disk slots.
+        ram[0] = Some(std::sync::Arc::new(Vec::new()));
+        let mut bad = fs::read(path(9)).unwrap();
+        fs::write(path(9), &bad[..bad.len() - 1]).unwrap();
+        bad = fs::read(path(10)).unwrap();
+        bad[HDR as usize] ^= 1;
+        fs::write(path(10), bad).unwrap();
+        assert_eq!(
+            read(8, &ram, &mut buffers),
+            [false, false, false, true, true, true, true, true]
+        );
+        ram[0] = None;
+        assert_eq!(
+            read(16, &ram, &mut buffers),
+            [true, false, false, false, false, false, false, false]
+        );
+        assert_eq!(buffers[0], fs::read(path(16)).unwrap()[HDR as usize..]);
+        assert!(st
+            .load(&mut w.engine, &plan)
+            .unwrap_err()
+            .contains("block 9"));
+        assert_eq!(st.stats.load_errors, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
