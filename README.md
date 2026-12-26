@@ -1,8 +1,12 @@
 # oxe · Multi-Silicon Local AI Engine
 
-Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite/Plus Linux** and **Apple Silicon macOS/Linux** with **oxe v0.10.1**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
+Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite/Plus Linux** and **Apple Silicon macOS/Linux** with **oxe v0.10.2**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
 
-[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+
+## What’s new in v0.10.2
+
+- **Linux desktop headroom.** In v0.10.2, `OXE_DESKTOP_RECLAIM=auto` uses cgroup v2 to move cold desktop pages into swap before model launch, protect the compositor and audio memory floors, and keep `oxe.service` at `MemorySwapMax=0`. This helps keep 35B MoE models fully resident on 32 GiB Linux desktops. [#796](https://github.com/oxstack/oxe/pull/796)
 
 ## What’s new in v0.10.1
 
@@ -163,9 +167,9 @@ Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#
 
 ## Quick start
 
-**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
+**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
 
-**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.10.1/oxe-arcade-v0.10.1-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
+**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.10.2/oxe-arcade-v0.10.2-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
 
 **Command line**
 
@@ -177,7 +181,7 @@ The installer selects the [latest stable release](https://github.com/oxstack/oxe
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
 ```
 
-**Engine only** · [stable v0.10.1](https://github.com/oxstack/oxe/releases/tag/v0.10.1) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
+**Engine only** · [stable v0.10.2](https://github.com/oxstack/oxe/releases/tag/v0.10.2) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
 
 ```sh
 # Stable
