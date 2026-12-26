@@ -22,7 +22,7 @@
 //! layout (no length / checksum) are still read. A load whose state length, checksum or trailing
 //! bytes do not match is an error: the entry is deleted and the caller resets the engine (a
 //! flipped bit inside a Flash state would otherwise load silently).
-//! Writes go to `<key>.pending` and are renamed when complete; size is capped with LRU
+//! Writes go to `<key>.<nonce>.pending` and are renamed when complete; size is capped with LRU
 //! eviction by persistent access sequence (mtime is only for TTL). After the write (fsync) and after a load the
 //! file's page cache is dropped (POSIX_FADV_DONTNEED): a 285 MB Flash state would otherwise sit
 //! in the engine scope's memory charge next to the expert cache.
@@ -403,13 +403,20 @@ fn regular_metadata(path: &Path) -> Option<fs::Metadata> {
         .filter(fs::Metadata::is_file)
 }
 
-fn create_pending(path: &Path) -> std::io::Result<fs::File> {
-    fs::File::options()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+// Another worker can still own a recent pending file, or it may have
+// crashed. Never reuse its name. Keep the cleanup guard until publication.
+fn pending_file(dir: &Path, stem: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&format!("{stem}."))
+        .suffix(".pending")
+        .make_in(dir, |path| {
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })
 }
 
 /// SHA-256 of a file.
@@ -455,40 +462,14 @@ fn record_access(
     };
     entry.seq = next;
     let path = order_path(dir, identity);
-    static LRU_PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let pid = std::process::id();
-    let mut created = None;
-    for _ in 0..64 {
-        let nonce = LRU_PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cand = path.with_extension(format!("lru.{pid}.{nonce}.pending"));
-        match create_pending(&cand) {
-            Ok(f) => {
-                created = Some((cand, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
+    let mut f = pending_file(dir, "lru")?;
+    for e in entries.iter() {
+        writeln!(f, "{} {}", e.key, e.seq)?;
     }
-    let (tmp, mut f) = created.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not allocate pending prefix LRU file",
-        )
-    })?;
-    let result = (|| {
-        for e in entries.iter() {
-            writeln!(f, "{} {}", e.key, e.seq)?;
-        }
-        f.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        fsync_dir(dir);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    fsync_dir(dir);
+    Ok(())
 }
 struct Entry {
     seq: u64,
@@ -608,10 +589,7 @@ fn read_manifest(path: &Path) -> Option<Manifest> {
 fn write_manifest(path: &Path, entries: &[Entry], foreign: &HashMap<String, FileStamp>) {
     let dir = path.parent().unwrap();
     let write = || -> std::io::Result<()> {
-        let mut f = tempfile::Builder::new()
-            .prefix("manifest-")
-            .suffix(".pending")
-            .tempfile_in(dir)?;
+        let mut f = pending_file(dir, "manifest")?;
         let mut w = BufWriter::new(f.as_file_mut());
         let mut checked = CheckedWriter {
             w: &mut w,
@@ -1082,17 +1060,9 @@ impl PrefixStore {
                 set: in_flight,
                 key: key.clone(),
             };
-            let pending = dir.join(format!("{key}.pending"));
             let fin = dir.join(format!("{key}.bin"));
-            let f = match create_pending(&pending) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("oxe-server: prefix store create failed: {e}");
-                    return;
-                }
-            };
             let w = (|| -> std::io::Result<Option<FileStamp>> {
-                let mut w = BufWriter::with_capacity(4 << 20, f);
+                let mut w = BufWriter::with_capacity(4 << 20, pending_file(&dir, &key)?);
                 w.write_all(MAGIC2)?;
                 w.write_all(&(identity.len() as u32).to_le_bytes())?;
                 w.write_all(identity.as_bytes())?;
@@ -1101,10 +1071,10 @@ impl PrefixStore {
                 w.write_all(&(state.len() as u64).to_le_bytes())?;
                 w.write_all(&check64(&state).to_le_bytes())?;
                 w.write_all(&state)?;
-                let f = w.into_inner().map_err(|e| e.into_error())?;
-                f.sync_all()?;
-                drop_pages(&f);
-                fs::rename(&pending, &fin)?;
+                let pending = w.into_inner().map_err(|e| e.into_error())?;
+                pending.as_file().sync_all()?;
+                drop_pages(pending.as_file());
+                let f = pending.persist(&fin)?;
                 fsync_dir(&dir); // audit v0.1.2 N5: the rename itself survives a power cut
                 Ok(f.metadata().ok().map(FileStamp::from))
             })();
@@ -1127,10 +1097,7 @@ impl PrefixStore {
                     let es = entries.lock().unwrap_or_else(|p| p.into_inner());
                     write_manifest(&manifest_path(&dir, &identity), &es, &foreign);
                 }
-                Err(e) => {
-                    let _ = fs::remove_file(&pending);
-                    eprintln!("oxe-server: prefix store write failed: {e}");
-                }
+                Err(e) => eprintln!("oxe-server: prefix store write failed: {e}"),
             }
         });
         self.writers.push(h);
@@ -1148,12 +1115,11 @@ impl PrefixStore {
     ) -> Result<u64, String> {
         use std::io::{Seek, SeekFrom};
         let key = entry_key(&self.identity, tokens);
-        let pending = self.dir.join(format!("{key}.pending"));
         let fin = self.dir.join(format!("{key}.bin"));
         let hdr = header_len(&self.identity, tokens.len()).ok_or("header size overflow")?;
-        let f = create_pending(&pending).map_err(|e| format!("prefix store create: {e}"))?;
-        let r = (|| -> Result<(u64, Option<FileStamp>), String> {
+        let (len, stamp) = (|| -> Result<(u64, Option<FileStamp>), String> {
             let io = |e: std::io::Error| e.to_string();
+            let (f, pending) = pending_file(&self.dir, &key).map_err(io)?.into_parts();
             let mut w = BufWriter::with_capacity(4 << 20, DropBehind { f, off: 0, done: 0 });
             w.write_all(MAGIC2).map_err(io)?;
             w.write_all(&(self.identity.len() as u32).to_le_bytes())
@@ -1175,34 +1141,27 @@ impl PrefixStore {
             f.write_all(&sum.to_le_bytes()).map_err(io)?;
             f.sync_all().map_err(io)?;
             drop_pages(&f);
-            fs::rename(&pending, &fin).map_err(io)?;
+            pending.persist(&fin).map_err(|e| io(e.error))?;
             fsync_dir(&self.dir); // audit v0.1.2 N5
             Ok((len, f.metadata().ok().map(FileStamp::from)))
-        })();
-        match r {
-            Ok((len, stamp)) => {
-                let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-                if let Some(entry) = es.iter_mut().find(|e| e.key == key) {
-                    entry.stamp = stamp;
-                } else {
-                    es.push(Entry {
-                        seq: 0,
-                        key: key.clone(),
-                        tokens: tokens.to_vec(),
-                        stamp,
-                    });
-                }
-                let _ = record_access(&self.dir, &self.identity, &mut es, &key);
-                drop(es);
-                prune(&self.dir, self.max_bytes, Some(&key), &self.entries);
-                self.refresh_manifest();
-                Ok(len)
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&pending);
-                Err(format!("prefix store stream write: {e}"))
-            }
+        })()
+        .map_err(|e| format!("prefix store stream write: {e}"))?;
+        let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = es.iter_mut().find(|e| e.key == key) {
+            entry.stamp = stamp;
+        } else {
+            es.push(Entry {
+                seq: 0,
+                key: key.clone(),
+                tokens: tokens.to_vec(),
+                stamp,
+            });
         }
+        let _ = record_access(&self.dir, &self.identity, &mut es, &key);
+        drop(es);
+        prune(&self.dir, self.max_bytes, Some(&key), &self.entries);
+        self.refresh_manifest();
+        Ok(len)
     }
 
     /// Wait for background writes (tests, shutdown).
@@ -1442,7 +1401,7 @@ mod v055_prefix_sam_tests {
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
 
     #[test]
-    fn ignores_symlinked_cache_files_and_rejects_pending_links() {
+    fn ignores_symlinked_cache_files_and_leaves_pending_links_untouched() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
@@ -1473,11 +1432,70 @@ mod v055_prefix_sam_tests {
         let target = path.join("outside");
         fs::write(&target, b"unchanged").unwrap();
         symlink(&target, &pending).unwrap();
-        assert!(store.save_stream(&tokens, &mut |_| Ok(())).is_err());
+        store.save_stream(&tokens, &mut |_| Ok(())).unwrap();
         store.save_async(tokens.to_vec(), vec![0; 16]);
         store.flush();
+        assert!(open().contains(&tokens));
         assert_eq!(fs::read(target).unwrap(), b"unchanged");
         assert!(pending.is_symlink());
+    }
+
+    #[test]
+    fn recent_abandoned_pending_files_do_not_block_either_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = || PrefixStore::open(path, "fixture".into(), 1 << 20, 1).unwrap();
+        let tokens = [7; 16];
+        let key = entry_key("fixture", &tokens);
+        let legacy = path.join(format!("{key}.pending"));
+        fs::write(&legacy, b"partial").unwrap();
+        // Simulate a crash after creation, before the temporary file is renamed.
+        let (mut file, abandoned) = pending_file(path, &key).unwrap().keep().unwrap();
+        file.write_all(b"partial").unwrap();
+        drop(file);
+        let mut engine = StubEngine::new(1024, 256, 255, vec![]);
+        engine.prefill(&tokens).unwrap();
+        let state = engine.save_state_vec().unwrap();
+        for background in [false, true] {
+            let mut store = open();
+            assert!(!store.contains(&tokens));
+            if background {
+                store.save_async(tokens.to_vec(), state.clone());
+                store.flush();
+            } else {
+                store
+                    .save_stream(&tokens, &mut |w| {
+                        w.write_all(&state).map_err(|e| e.to_string())
+                    })
+                    .unwrap();
+            }
+            engine.reset();
+            open().load(&mut engine, &tokens, tokens.len()).unwrap();
+            assert_eq!(fs::read(&legacy).unwrap(), b"partial");
+            assert_eq!(fs::read(&abandoned).unwrap(), b"partial");
+            fs::remove_file(path.join(format!("{key}.bin"))).unwrap();
+        }
+        assert!(open()
+            .save_stream(&tokens, &mut |_| Err("cancelled".into()))
+            .is_err());
+        let pending = || {
+            fs::read_dir(path)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "pending"))
+                .count()
+        };
+        assert_eq!(pending(), 2);
+        for file in [&legacy, &abandoned] {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        drop(open());
+        assert_eq!(pending(), 0);
     }
 
     #[test]
