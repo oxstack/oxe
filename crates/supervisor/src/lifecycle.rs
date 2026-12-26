@@ -43,6 +43,9 @@ pub struct MemorySample {
     pub host_oom_kills: u64,
     pub pids_max_events: u64,
 }
+/// Optional host memory preparation immediately before cold launch admission.
+pub type PrepareLaunchMemory = fn(u64, MemorySample) -> MemorySample;
+
 #[derive(Debug)]
 pub(crate) enum AdmissionRefusal {
     Allocation {
@@ -251,6 +254,7 @@ fn sustained(since: &mut Option<Instant>, now: Instant, high: bool, duration: Du
 pub struct Lifecycle {
     queue: RequestQueue,
     pub(crate) platform: Option<Arc<dyn crate::platform::PlatformLauncher>>,
+    prepare_launch_memory: Option<PrepareLaunchMemory>,
     ready: Arc<AtomicBool>,
     supervisor: Option<Supervisor>,
     forward_stderr: bool,
@@ -289,6 +293,7 @@ impl Lifecycle {
         Self {
             queue: RequestQueue::new(max_waiters),
             platform: None,
+            prepare_launch_memory: None,
             ready: Arc::new(AtomicBool::new(false)),
             supervisor: None,
             forward_stderr: false,
@@ -312,6 +317,10 @@ impl Lifecycle {
     /// Opt in for serve launches. Other embedders keep their silent child policy.
     pub fn forward_child_stderr(&mut self) {
         self.forward_stderr = true;
+    }
+
+    pub fn prepare_launch_memory(&mut self, prepare: Option<PrepareLaunchMemory>) {
+        self.prepare_launch_memory = prepare;
     }
 
     /// Wake the caller for early readiness probes without increasing the
@@ -424,7 +433,7 @@ impl Lifecycle {
         &mut self,
         lease: Lease,
         model: Model,
-        now: Instant,
+        mut now: Instant,
         memory: io::Result<MemorySample>,
         retain_ready: bool,
     ) -> io::Result<()> {
@@ -448,6 +457,8 @@ impl Lifecycle {
         {
             return Err(io::Error::other("invalid local model name"));
         }
+        // Validate the launch before asking the host to free memory or evicting the old model.
+        let candidate = Supervisor::new(model.config.clone())?;
         let running_pid = self.supervisor.as_ref().and_then(Supervisor::pid);
         let sample = if let Some(pid) = running_pid {
             // Model switch: the running child will be stopped and its memory freed before the
@@ -465,10 +476,8 @@ impl Lifecycle {
             self.admit(projected, model.required_available_bytes)?;
             raw
         } else {
-            self.admit(memory?, model.required_available_bytes)?
+            self.admit_launch(memory?, model.required_available_bytes, &mut now)?
         };
-        // Validate launch policy before evicting the old model.
-        let candidate = Supervisor::new(model.config.clone())?;
         self.control = Some(lease);
         self.retain_ready = retain_ready;
         self.stop_reason = None;
@@ -499,6 +508,20 @@ impl Lifecycle {
         } else {
             sample.admit(required)
         }
+    }
+
+    fn admit_launch(
+        &self,
+        mut sample: MemorySample,
+        required: u64,
+        now: &mut Instant,
+    ) -> io::Result<MemorySample> {
+        if let Some(prepare) = self.prepare_launch_memory {
+            let started = Instant::now();
+            sample = prepare(required, sample);
+            *now += started.elapsed();
+        }
+        self.admit(sample, required)
     }
     fn attach(&mut self, now: Instant) -> io::Result<()> {
         if let (Some(platform), Some(pid)) = (&self.platform, self.status().pid) {
@@ -602,6 +625,7 @@ impl Lifecycle {
         }
         let mut job = Lifecycle::new(0, Policy { idle_timeout: None });
         job.platform = self.platform.clone();
+        job.prepare_launch_memory = self.prepare_launch_memory;
         Ok(job)
     }
 
@@ -691,7 +715,7 @@ impl Lifecycle {
     /// Refresh admission after the old PID is reaped, before installing a pending replacement.
     pub fn poll_with_reap(
         &mut self,
-        now: Instant,
+        mut now: Instant,
         memory: io::Result<MemorySample>,
         healthy: impl FnMut() -> io::Result<bool>,
         after_exit: impl FnOnce(io::Result<MemorySample>) -> io::Result<MemorySample>,
@@ -744,9 +768,18 @@ impl Lifecycle {
         }
         if self.status().state == State::Backoff {
             let admitted = sample.as_ref().ok().is_some_and(|s| {
-                self.model
-                    .as_ref()
-                    .is_some_and(|m| self.admit(*s, m.required_available_bytes).is_ok())
+                self.model.as_ref().is_some_and(|m| {
+                    let required = m.required_available_bytes;
+                    if self
+                        .supervisor
+                        .as_ref()
+                        .is_some_and(|sup| now >= sup.deadline)
+                    {
+                        self.admit_launch(*s, required, &mut now).is_ok()
+                    } else {
+                        self.admit(*s, required).is_ok()
+                    }
+                })
             });
             if !admitted {
                 self.stop(now, StopReason::MemoryUnavailable)?;
@@ -769,8 +802,9 @@ impl Lifecycle {
                 self.model = None;
                 self.guard = None;
                 if let Some(next) = self.next.take() {
-                    let admitted = after_exit(sample)
-                        .and_then(|s| self.admit(s, next.required_available_bytes));
+                    let admitted = after_exit(sample).and_then(|s| {
+                        self.admit_launch(s, next.required_available_bytes, &mut now)
+                    });
                     match admitted {
                         Ok(sample) => {
                             let supervisor = Supervisor::new(next.config.clone())?;
@@ -1035,7 +1069,20 @@ mod tests {
         assert_eq!(owner.status().model, Some("minicpm5-15b-local"));
         assert_eq!(owner.status().pid, Some(minicpm_pid));
 
-        // The previous scope is gone when the poll observes the old PID exit.
+        // Prepare only after the previous scope is gone and admission has a fresh sample.
+        owner.prepare_launch_memory(Some(|required, mut fresh| {
+            assert_eq!(fresh.available_bytes, required - 1);
+            fresh.available_bytes = required;
+            fresh
+        }));
+        owner
+            .load(
+                mk_model("minicpm5-15b-local", minicpm_req),
+                now,
+                Err(io::ErrorKind::NotFound.into()),
+            )
+            .unwrap();
+        assert_eq!(owner.status().pid, Some(minicpm_pid));
         owner
             .load(
                 mk_model("sister", minicpm_req),
@@ -1056,7 +1103,7 @@ mod tests {
                 || Ok(false),
                 |stale| {
                     assert!(stale.is_err());
-                    Ok(mk_sample(23 * GIB))
+                    Ok(mk_sample(minicpm_req - 1))
                 },
             )
             .unwrap();

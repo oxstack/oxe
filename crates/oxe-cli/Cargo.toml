@@ -60,6 +60,7 @@ path = "src/bin/oxe.rs"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+nix = { version = "0.30", features = ["dir"] }
 
 [dev-dependencies]
 image-spec = { path = "../image-spec" }

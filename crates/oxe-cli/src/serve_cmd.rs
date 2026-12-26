@@ -37,6 +37,8 @@ mod image_prompt;
 mod mesh_worker;
 #[path = "profiles.rs"]
 mod profiles;
+#[path = "reclaim.rs"]
+mod reclaim;
 use oxe_control::jobs::{Event, Jobs};
 
 type ServeBody = BoxBody<Bytes, Infallible>;
@@ -2806,6 +2808,7 @@ impl Host {
         lifecycle.forward_child_stderr();
         if probe.host_memory_mode() {
             lifecycle.use_host_memory();
+            lifecycle.prepare_launch_memory(reclaim::PREPARE_LAUNCH_MEMORY);
         }
         let gate = lifecycle.requests();
         let run_dir = run_dir();
