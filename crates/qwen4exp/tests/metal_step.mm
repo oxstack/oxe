@@ -732,7 +732,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         auto indices=[&](unsigned base,Buffer fork=nil) {
             unsigned n=(base+path[0]+1)/4;
             if(n>512)
-                run(@"step_pool_scores",{q,pk,scores,paths,fork ? fork : pk},base,fork!=nil,(n+7)/8);
+                run(@"step_pool_scores",{q,pk,scores,paths,fork ? fork : pk},base,fork!=nil,(n+31)/32);
             run(@"step_indices",{mask,scores,paths},base);
         };
         for(unsigned n:{1,2048,2051,2052,6145,16387,65536}) {
@@ -783,7 +783,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 for(unsigned j=0;j<=t;++j) nodes[1+j]=j;
             }
             for(unsigned i=0;i<(base+rows)/4;++i) keys[i*128]=float(i+1);
-            run(@"step_pool_scores",{queries,pk,storage,linear,pk},base,0,((base+rows)/4+7)/8,rows);
+            run(@"step_pool_scores",{queries,pk,storage,linear,pk},base,0,((base+rows)/4+31)/32,rows);
             run(@"step_indices",{masks,storage,linear},base,0,rows);
             for(unsigned t=0;t<rows;++t) {
                 unsigned end=base+t+1,n=end/4;

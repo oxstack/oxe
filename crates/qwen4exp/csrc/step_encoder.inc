@@ -1027,7 +1027,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                         // kernel checks each path separately before loading.
                         unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
                         start(StepOp::step_pool_scores,{out,pk,scores,paths,in.parents ? Arg(l.pools) : pk});
-                        bytes(5,indexing,8); send(((base+rows)/4+7)/8,rows,256);
+                        bytes(5,indexing,8); send(((base+rows)/4+31)/32,rows,256);
                     }
                     start(StepOp::step_indices,{proj,scores,paths});
                     bytes(3,&base,4); send(rows,1,256);

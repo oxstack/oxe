@@ -835,22 +835,26 @@ kernel void step_argmax(device const float *x,device uint *ids,device const uint
     }
 }
 kernel void step_reset(device uint *counts,uint i [[thread_position_in_grid]]) { counts[i]=0; }
-// Distribute the independent pool scores across the GPU. Each SIMD group
-// still reduces a single pool with the original lane and head order.
+// Eight SIMD groups cover 32 pools. Reuse each query across four keys
+// while preserving the lane and head reduction order for each score.
 kernel void step_pool_scores(device const float4 *q,device const half4 *k,device uint *storage,
                              device const StepPath *paths,device const half4 *pools,
                              constant uint2 &indexing,uint2 group [[threadgroup_position_in_grid]],
                              uint tid [[thread_index_in_threadgroup]]) {
-    uint t=group.y, i=group.x*8+tid/32, lane=tid%32;
+    uint t=group.y, first=group.x*32+tid/32, lane=tid%32;
     auto path=paths+t;
     uint base=indexing.x, n=(base+path->depth+1)/4;
-    if(n<=512 || i>=n) return;
-    float4 dots=0;
-    float4 key=indexing.y && i>=base/4 ?
-        float4(pools[path->node[4*i+3-base]*32+lane]) : float4(k[i*32+lane]);
-    for(uint h=0;h<4;++h) dots[h]=dot(key,q[t*128+h*32+lane]);
-    dots=max(simd_sum(dots),float4(0.f));
-    if(!lane) storage[t*16384+i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
+    if(n<=512 || first>=n) return;
+    float4 query[4];
+    for(uint h=0;h<4;++h) query[h]=q[t*128+h*32+lane];
+    for(uint i=first;i<min(n,first+32u);i+=8) {
+        float4 key=indexing.y && i>=base/4 ?
+            float4(pools[path->node[4*i+3-base]*32+lane]) : float4(k[i*32+lane]);
+        float4 dots;
+        for(uint h=0;h<4;++h) dots[h]=dot(key,query[h]);
+        dots=max(simd_sum(dots),float4(0.f));
+        if(!lane) storage[t*16384+i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
+    }
 }
 
 kernel void step_indices(device uint *mask,device const uint *storage,device const StepPath *paths,

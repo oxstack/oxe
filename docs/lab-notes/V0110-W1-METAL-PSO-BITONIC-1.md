@@ -3,12 +3,148 @@
 Baseline [4bf3f7c1](https://github.com/oxstack/oxe/commit/4bf3f7c161ce288fb7ec349a33eed5eb6fc22cd2),
 macOS arm64, Apple M4 Pro, 48 GiB. Development measurements only.
 
-**Keep open. The live no-regression gate remains unresolved.** See the
-[review follow-up](#review-follow-up) for the current step-only build.
-Median startup with populated archives fell from 708.332 to 315.637 ms.
-All 2,304 measured strict IDs matched. The original binary itself produced
-the divergent 128-token relaxed outputs. Mixed 4K Turbo decode rose 0.86%
-overall and fell 0.47% on first visits. Strict 4K warm decode fell 3.80%.
+**Keep open. The live no-regression gate remains unresolved.**
+All 2,304 strict IDs matched in the post-merge block. The selector beat
+baseline at all 18 measured width and context combinations. Strict 4K
+warm decode fell 0.81% across visits despite a 3.71% first-visit gain.
+See the [baseline drift investigation](#why-relaxed-outputs-can-differ)
+for the earlier Fast and Turbo differences.
+
+## Four-pool score dispatch after merging main
+
+The merge takes the Linux-only `SpinBarrier::waiters` fields from
+`0577b322`. Neither Rust source differs from that revision. B includes
+the intervening server changes. A is still `4bf3f7c1`. Both arms read
+the benchmark prompt from A. The initial pipeline tests and historical
+live results below remain separate from this run.
+
+### What the previous cycle traces showed
+
+In the strict 4K append at `e90b9d01`, sum each `mtp-time` field over
+all cycles of the first visit. These are elapsed wall times in ms.
+The first interval covers work before verification, including drafting.
+The second includes verification and the walk. Neither is GPU-only time.
+
+| Arm | Cycles | Before verification | Verification and walk | Server decode |
+|---|---:|---:|---:|---:|
+| A1 | 48 | 125.690 | 1472.134 | 1608.650 |
+| B1 | 48 | 200.876 | 1435.219 | 1647.898 |
+| B2 | 48 | 222.516 | 1437.318 | 1672.233 |
+| A2 | 47 | 138.132 | 1449.065 | 1600.282 |
+
+Both B first visits spent less time in verification. Time before
+verification more than accounted for the first-visit slowdown. On
+repeats all arms had 12 cycles including three at width 25. The old
+selector probe covered only widths 1, 4 and 8. Extending it to width 25
+exposed a regression. At 16K, the old split kernel took 233.057 and
+233.190 µs versus 185.984 and 183.209 µs on A.
+
+Each SIMD group now loads the four query heads once and scores up to
+four pools, spaced eight apart. Eight groups per threadgroup cover 32
+pools. This preserves each FP32 reduction and avoids reloading queries.
+The direct comparison on the embedded step library matched all 10,853,935
+scores and 7,679,210 ordered indices across 3,750 masks. The full-head,
+mixed-boundary and window suites passed. Partial archive repair reopened
+all 88 chain and 149 step entries. Local workspace Clippy, formatting
+and all 330 enabled Qwen4 and Metal tests passed after the merge.
+
+### Selector GPU time
+
+Same model-free ABBA protocol as below. Values are µs per selection,
+including the score dispatch for B.
+
+| Rows | Prefix | A1 | B1 | B2 | A2 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 4096 | 50.207 | 21.350 | 16.306 | 50.288 |
+| 1 | 16384 | 169.420 | 32.461 | 22.426 | 169.740 |
+| 2 | 4096 | 50.260 | 12.338 | 10.941 | 50.249 |
+| 2 | 16384 | 170.071 | 27.962 | 25.090 | 169.613 |
+| 3 | 4096 | 50.618 | 12.152 | 12.091 | 50.604 |
+| 3 | 16384 | 171.346 | 33.643 | 28.496 | 171.064 |
+| 4 | 4096 | 53.504 | 13.451 | 13.357 | 50.752 |
+| 4 | 16384 | 174.016 | 36.469 | 32.006 | 172.033 |
+| 5 | 4096 | 53.583 | 14.566 | 14.467 | 53.670 |
+| 5 | 16384 | 174.785 | 38.705 | 35.295 | 174.826 |
+| 8 | 4096 | 53.781 | 16.655 | 16.562 | 53.663 |
+| 8 | 16384 | 175.072 | 49.165 | 45.366 | 174.990 |
+| 12 | 4096 | 53.779 | 22.327 | 20.129 | 53.691 |
+| 12 | 16384 | 175.090 | 63.347 | 58.836 | 175.020 |
+| 16 | 4096 | 53.545 | 25.607 | 23.793 | 53.776 |
+| 16 | 16384 | 175.289 | 72.719 | 72.781 | 175.271 |
+| 25 | 4096 | 60.385 | 33.745 | 33.761 | 60.936 |
+| 25 | 16384 | 185.086 | 108.926 | 108.963 | 185.667 |
+
+### Fresh process preparation
+
+Both blocks used a populated B archive. After each timed launch the B
+probe independently reopened all 237 entries with fail-on-miss. The
+first block allowed the system compiler cache to stay hot. The second
+ran a separate process compiling the previous step source with the same
+chain source immediately before each arm. No system caches were cleared.
+
+| Total ms | A1 | B1 | B2 | A2 | B3 | A3 | A4 | B4 | Median A → B |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Consecutive | 729.549 | 42.981 | 39.832 | 39.510 | 39.600 | 38.829 | 39.434 | 41.450 | 39.472 → 40.641 |
+| Intervening source | 710.747 | 47.350 | 39.260 | 706.531 | 40.172 | 707.964 | 706.642 | 39.797 | 707.303 → 39.985 |
+
+Consecutive launches cost 1.169 ms more at the median. The first A
+process spent 690.437 ms preparing step. The other three took about
+4 ms. With an intervening source, every A step took over 670 ms.
+The saving depends on system compiler cache state.
+
+### Post-merge live block
+
+Repeat the [randomized mixed sessions](#randomized-mixed-sessions)
+with 128-token caps, thermal checks, fresh processes, identical prime
+and both seeded schedules. No concurrent compilation. No thermal reading
+exceeded fair. All 4K Turbo measurements were nominal. All 84 measured
+requests passed input and cache checks. The 18 strict candidate responses
+matched all 2,304 IDs including 768 sampled IDs and agreed with the
+original sustained strict hashes. Fast 16K A1 and B1 diverged, with
+128 versus 122 tokens on append. Treat those as different workloads.
+Rates are whole-prompt prefill and decode in tokens/s. The first column
+uses four observations per arm at 4K and two at 16K.
+
+| Metric | Median A → B | First 4K visit | Repeat 4K visit |
+|---|---:|---:|---:|
+| strict 4096 prefill | 735.69 → 733.79 (-0.26%) | 743.30 → 726.00 (-2.33%) | 708.30 → 733.79 (+3.60%) |
+| strict 4096 cold decode | 153.95 → 155.19 (+0.81%) | 155.28 → 156.61 (+0.85%) | 152.66 → 153.71 (+0.69%) |
+| strict 4096 warm decode | 110.59 → 109.70 (-0.81%) | 77.37 → 80.24 (+3.71%) | 144.35 → 142.02 (-1.61%) |
+| strict 4096 sample prefill | 734.32 → 733.00 (-0.18%) | 739.38 → 735.95 (-0.46%) | 696.40 → 719.58 (+3.33%) |
+| strict 4096 sample decode | 85.22 → 90.32 (+5.99%) | 67.45 → 74.36 (+10.24%) | 100.80 → 105.39 (+4.55%) |
+| strict 16384 prefill | 705.11 → 715.99 (+1.54%) | — | — |
+| strict 16384 cold decode | 47.49 → 69.15 (+45.61%) | — | — |
+| strict 16384 warm decode | 62.75 → 64.75 (+3.18%) | — | — |
+| strict 16384 sample prefill | 704.11 → 724.59 (+2.91%) | — | — |
+| strict 16384 sample decode | 72.63 → 80.57 (+10.94%) | — | — |
+| fast 4096 prefill | 716.91 → 736.91 (+2.79%) | 716.91 → 733.07 (+2.25%) | 717.86 → 736.91 (+2.65%) |
+| fast 4096 cold decode | 116.61 → 120.81 (+3.60%) | 83.78 → 78.02 (-6.87%) | 151.75 → 155.19 (+2.26%) |
+| fast 4096 warm decode | 109.85 → 111.54 (+1.54%) | 77.13 → 72.50 (-6.00%) | 144.47 → 147.12 (+1.84%) |
+| fast 16384 prefill | 694.86 → 714.91 (+2.89%) | — | — |
+| fast 16384 cold decode | 76.80 → 81.72 (+6.41%) | — | — |
+| fast 16384 warm decode | 61.39 → 75.35 (+22.74%) | — | — |
+| turbo 4096 prefill | 746.41 → 743.80 (-0.35%) | 747.71 → 743.80 (-0.52%) | 725.70 → 718.23 (-1.03%) |
+| turbo 4096 cold decode | 119.70 → 120.98 (+1.07%) | 85.95 → 85.83 (-0.14%) | 153.55 → 156.47 (+1.90%) |
+| turbo 4096 warm decode | 111.38 → 113.03 (+1.48%) | 74.45 → 76.57 (+2.85%) | 148.04 → 149.55 (+1.02%) |
+| turbo 16384 prefill | 653.99 → 700.04 (+7.04%) | — | — |
+| turbo 16384 cold decode | 71.21 → 76.85 (+7.91%) | — | — |
+| turbo 16384 warm decode | 69.44 → 77.43 (+11.51%) | — | — |
+
+The strict 16K cold decode change includes unusually long delays before
+verification. A1 and A2 spent 704.635 and 1,205.033 ms there versus
+426.395 and 144.309 ms for B1 and B2. Verification and walk time was
+1,727.924 and 1,777.148 ms on A versus 1,581.188 and 1,547.143 ms on B.
+All four used 48 cycles. The 45.61% end-to-end gain cannot be attributed
+to the selector alone.
+
+For strict 4K append, A1/B1 first visits spent 215.195/113.665 ms before
+verification and A2/B2 spent 146.866/133.047 ms. This reverses the
+direction observed earlier. Repeat visits all used 12 cycles. A1/B1
+spent 878.216/902.670 ms in verification and walk, A2/B2 spent
+848.150/844.829 ms. The faster isolated selector does not establish
+an end-to-end win for every workload.
+
+## Historical measurements
 
 ### Earlier results at `55012fb8`
 
@@ -317,7 +453,7 @@ mixed-session turbo loss did not reproduce here. This does not prove
 the loss is absent for the original request order. Keep the original
 observations and avoid a blanket speedup or zero-regression claim.
 
-## Review follow-up
+## Review follow-up at `e90b9d01`
 
 ### Startup and hardening
 
@@ -500,7 +636,7 @@ zero regression or attribute the 4K losses to a specific kernel.
 
 - `cargo fmt --all -- --check` passed.
 - `cargo +1.100.1 clippy --locked --workspace --all-targets -- -D warnings`
-  passed with the two macOS field annotations. The default Rust 1.99
+  passed after merging the Linux-only field definitions. The default Rust 1.99
   toolchain has pre-existing unfulfilled Clippy expectations.
 - `cargo +1.100.1 check --locked --workspace --all-targets` in
   `apps/oxe-arcade` passed.
