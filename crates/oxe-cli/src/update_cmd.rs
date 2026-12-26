@@ -1083,7 +1083,7 @@ pub fn run(args: &[String]) -> Result<()> {
     if env::consts::ARCH != "aarch64" {
         return Err("updates require Linux or macOS arm64".into());
     }
-    let url = if if_idle || !no_restart {
+    let url = if if_idle || (engine && !no_restart) {
         router()?
     } else {
         String::new()
