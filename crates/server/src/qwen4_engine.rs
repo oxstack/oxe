@@ -6676,6 +6676,14 @@ impl Qwen4Engine {
         if let Some(req) = self.extent.as_mut() {
             req.commit(n_active, &path[..commit_m], &argmaxes);
         }
+        // Externally supplied linear blocks are attributed by the caller.
+        if triple.is_none() {
+            if used_sam {
+                crate::telemetry::sam(n_draft as u64, accepted as u64);
+            } else {
+                crate::telemetry::dflash2(n_draft as u64, accepted as u64);
+            }
+        }
         self.spec_drafted += n_draft as u64;
         self.spec_accepted += accepted as u64;
 
@@ -8127,6 +8135,19 @@ impl Qwen4Engine {
             self.spec_times.0 += (tv - start).as_secs_f64();
             self.spec_times.1 += tv.elapsed().as_secs_f64();
         }
+        if triple.is_none() {
+            // A prompt-copy branch can share the root with a neural sibling.
+            let copied = pl_branch_len.min(n_drafts);
+            let hits = if commit_m > 1 && path[1] == 1 {
+                accepted.min(copied)
+            } else {
+                0
+            };
+            crate::telemetry::sam(copied as u64, hits as u64);
+            if ran_mtp_root {
+                crate::telemetry::mtp((n_drafts - copied) as u64, (accepted - hits) as u64);
+            }
+        }
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         if pruned {
@@ -8476,6 +8497,25 @@ impl Qwen4Engine {
 }
 
 impl Engine for Qwen4Engine {
+    fn hardware_probe(&self) -> Option<crate::engine::HardwareProbe> {
+        use oxe_control::status::{ExpertResidency, MoeCoverage};
+        let monitor = self._experts.as_ref()?.monitor();
+        Some(Box::new(move |runtime| {
+            let (resident, all_warm, layers) = monitor.residency();
+            let w4a8_layers = monitor.w4a8_layers();
+            runtime.experts = Some(ExpertResidency {
+                resident,
+                total: qwen4exp::qwen4_experts::EXPERTS,
+                all_warm,
+                layers,
+            });
+            runtime.moe = Some(MoeCoverage {
+                w4a8_layers,
+                native_cpu_layers: layers.saturating_sub(w4a8_layers),
+            });
+        }))
+    }
+
     fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
         std::mem::swap(&mut self.draft_round, round);
     }

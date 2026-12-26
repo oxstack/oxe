@@ -653,6 +653,10 @@ mod tests {
                 Some(script.as_slice())
             );
             assert!(worker.engine.accepted > 10 && worker.engine.rejected > 0);
+            let runtime = crate::telemetry::snapshot().runtime.unwrap();
+            let stage = runtime.cascade.unwrap().tool_sam.unwrap();
+            assert!(stage.accepted >= worker.engine.accepted as u64);
+            assert!(stage.proposed > stage.accepted);
             assert!(worker
                 .engine
                 .inner

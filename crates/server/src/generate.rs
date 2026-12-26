@@ -9,8 +9,28 @@ use crate::telemetry::Turn;
 use std::time::Instant;
 use tokenizer::{StreamDecoder, Token, Tokenizer};
 
+/// Shared by all choices and replays of a single API request.
+#[derive(Debug)]
+pub struct RequestTiming {
+    pub(crate) started: Instant,
+    pub(crate) first_token: std::sync::Once,
+    pub(crate) first_tool: std::sync::Once,
+}
+
+impl RequestTiming {
+    pub(crate) fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            first_token: std::sync::Once::new(),
+            first_tool: std::sync::Once::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GenParams {
+    #[doc(hidden)]
+    pub request_timing: Option<std::sync::Arc<RequestTiming>>,
     pub tool_templates: Option<std::sync::Arc<Vec<String>>>,
     pub tool_escape_sam: bool,
     #[doc(hidden)]
@@ -309,6 +329,7 @@ fn turn_chunk(cur: usize, take: usize, n: usize, starts: &[usize]) -> usize {
 impl Default for GenParams {
     fn default() -> Self {
         GenParams {
+            request_timing: None,
             future_prefix: None,
             exactness: false,
             verify: false,
@@ -4126,7 +4147,7 @@ impl<E: Engine> Worker<E> {
                     self.engine.restore(&snapshot)?;
                     self.cache.adopt(prompt, false);
                     let started = Instant::now();
-                    let mut turn = Turn::start(prompt.len(), started);
+                    let mut turn = Turn::start(prompt.len(), started, p);
                     turn.set_cached(prompt.len());
                     self.begin_decode(
                         prompt,
@@ -4426,7 +4447,7 @@ impl<E: Engine> Worker<E> {
                 )
             } else {
                 let started = Instant::now();
-                let mut turn = Turn::start(prompt.len(), started);
+                let mut turn = Turn::start(prompt.len(), started, p);
                 let stats = self.cache.stats.clone();
                 match self
                     .plan_prompt(prompt, p, fold)
@@ -4876,7 +4897,7 @@ impl<E: Engine> Worker<E> {
         let t0 = Instant::now();
         let stats0 = self.cache.stats.clone();
         let fold_tail = !self.strict_t1_tail;
-        let mut turn = Turn::start(prompt.len(), t0);
+        let mut turn = Turn::start(prompt.len(), t0, p);
         let (n_cached, folded_logits) =
             self.prefill_prompt(prompt, p, fold_tail, Some(&mut turn))?;
         self.begin_decode(prompt, p, (t0, 0.0, turn), stats0, n_cached, folded_logits)
@@ -5854,6 +5875,8 @@ impl<E: Engine> Worker<E> {
                         );
                     }
                     let drafted0 = self.engine.spec_counters().0;
+                    let checkpoint = self.engine.cascade_checkpoint();
+                    let mut tool_round = false;
                     // A forced thinking delimiter can override a future draw.
                     // Keep those requests on lazy, row-by-row verification.
                     let sampled = !run.greedy
@@ -5883,6 +5906,20 @@ impl<E: Engine> Worker<E> {
                                     self.engine.set_decode_mode(FastMode::Strict);
                                 }
                                 linear = self.engine.decode_linear(block, false)?;
+                                if let Some(verified) = &linear {
+                                    tool_round = true;
+                                    let measured =
+                                        self.engine.spec_counters().0.saturating_sub(drafted0);
+                                    let proposed = if measured == 0 {
+                                        block.len().saturating_sub(1) as u64
+                                    } else {
+                                        measured
+                                    };
+                                    crate::telemetry::tool_sam(
+                                        proposed,
+                                        verified.extra.len() as u64,
+                                    );
+                                }
                                 if controls.is_fast() {
                                     self.engine
                                         .select_decode_mode(controls, run.copy_until > 0)?;
@@ -6234,6 +6271,9 @@ impl<E: Engine> Worker<E> {
                                 );
                             }
                         }
+                    }
+                    if !tool_round {
+                        checkpoint.record(self.engine.cascade_checkpoint());
                     }
                     if let (Some((start, trial)), Some(series)) = (series_trial, &mut run.series) {
                         let attempts = self.engine.spec_counters().0.saturating_sub(drafted0);

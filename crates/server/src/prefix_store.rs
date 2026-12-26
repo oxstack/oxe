@@ -384,9 +384,37 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s.hex()
 }
 
+// Cache names can be replaced between indexing and load. Check the opened
+// descriptor too, and never wait for a writer on an unexpected FIFO.
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular prefix file"));
+    }
+    Ok(file)
+}
+
+fn regular_metadata(path: &Path) -> Option<fs::Metadata> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+}
+
+fn create_pending(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 /// SHA-256 of a file.
 pub fn sha256_file(p: &Path) -> std::io::Result<String> {
-    let mut f = BufReader::with_capacity(1 << 20, fs::File::open(p)?);
+    let mut f = BufReader::with_capacity(1 << 20, open_regular(p)?);
     let mut s = Sha256::default();
     let mut b = vec![0u8; 1 << 20];
     loop {
@@ -433,7 +461,7 @@ fn record_access(
     for _ in 0..64 {
         let nonce = LRU_PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let cand = path.with_extension(format!("lru.{pid}.{nonce}.pending"));
-        match fs::File::create_new(&cand) {
+        match create_pending(&cand) {
             Ok(f) => {
                 created = Some((cand, f));
                 break;
@@ -519,14 +547,10 @@ fn valid_key(key: &str) -> bool {
 }
 
 fn read_manifest(path: &Path) -> Option<Manifest> {
-    let file = fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
+    let file = open_regular(path).ok()?;
     let metadata = file.metadata().ok()?;
     let len = metadata.len();
-    if !metadata.is_file() || !(80..=MANIFEST_LIMIT).contains(&len) {
+    if !(80..=MANIFEST_LIMIT).contains(&len) {
         return None;
     }
     let mut file = BufReader::new(file);
@@ -671,7 +695,11 @@ pub struct Loaded {
 
 /// fsync a directory (after a rename into it), best effort.
 fn fsync_dir(p: &Path) {
-    if let Ok(f) = fs::File::open(p) {
+    if let Ok(f) = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(p)
+    {
         let _ = f.sync_all();
     }
 }
@@ -686,7 +714,12 @@ impl PrefixStore {
         min_tokens: usize,
     ) -> Result<PrefixStore, String> {
         fs::create_dir_all(dir).map_err(|e| format!("prefix store {}: {e}", dir.display()))?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let root = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+            .map_err(|e| format!("prefix store {}: {e}", dir.display()))?;
+        let _ = root.set_permissions(fs::Permissions::from_mode(0o700));
         let manifest_path = manifest_path(dir, &identity);
         let manifest = read_manifest(&manifest_path);
         let mut refresh = manifest.is_none();
@@ -702,8 +735,7 @@ impl PrefixStore {
                 Some("pending") => {
                     // only stale ones: a fresh .pending may be another server's write in progress
                     // in a shared directory (W4-4 c)
-                    let stale = fs::metadata(&p)
-                        .ok()
+                    let stale = regular_metadata(&p)
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.elapsed().ok())
                         .map(|a| a.as_secs() > 600)
@@ -721,8 +753,7 @@ impl PrefixStore {
                         continue;
                     };
                     let cached = manifest.remove(key).filter(|(stamp, _)| {
-                        p.metadata()
-                            .is_ok_and(|m| m.is_file() && FileStamp::from(m) == *stamp)
+                        regular_metadata(&p).is_some_and(|m| FileStamp::from(m) == *stamp)
                     });
                     let Some((stamp, tokens)) = cached.or_else(|| {
                         refresh = true;
@@ -745,7 +776,7 @@ impl PrefixStore {
                 _ => {}
             }
         }
-        if let Ok(f) = fs::File::open(order_path(dir, &identity)) {
+        if let Ok(f) = open_regular(&order_path(dir, &identity)) {
             use std::io::Read;
             let mut order = String::new();
             if f.take(16 << 20).read_to_string(&mut order).is_ok() {
@@ -791,11 +822,13 @@ impl PrefixStore {
     /// Delete this store's entries not used for `ttl` (file mtime; a load touches it). Other
     /// identities' files in the same directory are never touched (W4-4 c). Returns how many.
     pub fn prune_older_than(&mut self, ttl: std::time::Duration) -> usize {
+        // Writers publish a manifest with their own snapshot of foreign keys.
+        // Join before taking the entries lock or changing that snapshot.
+        self.flush();
         let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = 0;
         let older = |p: &Path| {
-            fs::metadata(p)
-                .ok()
+            regular_metadata(p)
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.elapsed().ok())
                 .map(|a| a > ttl)
@@ -839,7 +872,7 @@ impl PrefixStore {
         if gone > 0 {
             // The sweep may have removed foreign entries as well.
             Arc::make_mut(&mut self.foreign)
-                .retain(|key, _| self.dir.join(format!("{key}.bin")).is_file());
+                .retain(|key, _| regular_metadata(&self.dir.join(format!("{key}.bin"))).is_some());
             self.refresh_manifest();
         }
         gone
@@ -946,7 +979,7 @@ impl PrefixStore {
         let key = entry_key(&self.identity, &prompt[..n]);
         let path = self.dir.join(format!("{key}.bin"));
         let r = (|| -> Result<fs::File, String> {
-            let f = fs::File::open(&path).map_err(|e| e.to_string())?;
+            let f = open_regular(&path).map_err(|e| e.to_string())?;
             let file_len = f.metadata().map_err(|e| e.to_string())?.len();
             let mut r = BufReader::with_capacity(4 << 20, f);
             let (toks, check) = read_header_v(&mut r, &self.identity, file_len)
@@ -1051,13 +1084,14 @@ impl PrefixStore {
             };
             let pending = dir.join(format!("{key}.pending"));
             let fin = dir.join(format!("{key}.bin"));
+            let f = match create_pending(&pending) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("oxe-server: prefix store create failed: {e}");
+                    return;
+                }
+            };
             let w = (|| -> std::io::Result<Option<FileStamp>> {
-                let f = fs::File::options()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&pending)?;
                 let mut w = BufWriter::with_capacity(4 << 20, f);
                 w.write_all(MAGIC2)?;
                 w.write_all(&(identity.len() as u32).to_le_bytes())?;
@@ -1117,15 +1151,9 @@ impl PrefixStore {
         let pending = self.dir.join(format!("{key}.pending"));
         let fin = self.dir.join(format!("{key}.bin"));
         let hdr = header_len(&self.identity, tokens.len()).ok_or("header size overflow")?;
+        let f = create_pending(&pending).map_err(|e| format!("prefix store create: {e}"))?;
         let r = (|| -> Result<(u64, Option<FileStamp>), String> {
             let io = |e: std::io::Error| e.to_string();
-            let f = fs::File::options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&pending)
-                .map_err(io)?;
             let mut w = BufWriter::with_capacity(4 << 20, DropBehind { f, off: 0, done: 0 });
             w.write_all(MAGIC2).map_err(io)?;
             w.write_all(&(self.identity.len() as u32).to_le_bytes())
@@ -1194,15 +1222,8 @@ fn entry_key(identity: &str, tokens: &[u32]) -> String {
 }
 
 fn read_header(p: &Path, identity: &str) -> std::io::Result<(FileStamp, Option<Vec<u32>>)> {
-    let f = fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(p)?;
-    let m = f.metadata()?;
-    if !m.is_file() {
-        return Err(std::io::Error::other("expected a regular prefix file"));
-    }
-    let stamp = FileStamp::from(m);
+    let f = open_regular(p)?;
+    let stamp = FileStamp::from(f.metadata()?);
     let mut r = BufReader::new(f);
     let tokens = match read_header_v(&mut r, identity, stamp.size) {
         Ok(header) => header.map(|h| h.0),
@@ -1225,7 +1246,7 @@ fn header_len(identity: &str, n_tokens: usize) -> Option<u64> {
 /// Header of an entry: Some(tokens) if it belongs to `identity`.
 /// The identity string of an entry file (magic checked), whatever identity it has.
 fn read_identity(p: &Path) -> Option<String> {
-    let mut r = BufReader::new(fs::File::open(p).ok()?);
+    let mut r = BufReader::new(open_regular(p).ok()?);
     let mut m = [0u8; 8];
     r.read_exact(&mut m).ok()?;
     if &m != MAGIC && &m != MAGIC2 {
@@ -1310,7 +1331,7 @@ fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Ent
         .iter()
         .filter_map(|e| {
             let path = dir.join(format!("{}.bin", e.key));
-            Some((e.seq, path.metadata().ok()?.len(), path))
+            Some((e.seq, regular_metadata(&path)?.len(), path))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -1419,6 +1440,73 @@ mod v055_prefix_sam_tests {
     use super::*;
     use crate::engine::StubEngine;
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+    #[test]
+    fn ignores_symlinked_cache_files_and_rejects_pending_links() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = || PrefixStore::open(path, "fixture".into(), 1 << 20, 1).unwrap();
+        let mut store = open();
+        let tokens = [7; 16];
+        let key = entry_key("fixture", &tokens);
+        store.save_stream(&tokens, &mut |_| Ok(())).unwrap();
+        for file in [
+            path.join(format!("{key}.bin")),
+            manifest_path(path, "fixture"),
+            order_path(path, "fixture"),
+        ] {
+            let target = file.with_extension(format!(
+                "{}-target",
+                file.extension().unwrap().to_str().unwrap()
+            ));
+            fs::rename(&file, &target).unwrap();
+            symlink(target, &file).unwrap();
+            assert!(open_regular(&file).is_err());
+            assert!(regular_metadata(&file).is_none());
+        }
+        assert!(read_manifest(&manifest_path(path, "fixture")).is_none());
+        assert!(!open().contains(&tokens));
+        let mut engine = StubEngine::new(1024, 256, 255, vec![]);
+        assert!(store.load(&mut engine, &tokens, tokens.len()).is_err());
+        let pending = path.join(format!("{key}.pending"));
+        let target = path.join("outside");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, &pending).unwrap();
+        assert!(store.save_stream(&tokens, &mut |_| Ok(())).is_err());
+        store.save_async(tokens.to_vec(), vec![0; 16]);
+        store.flush();
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+        assert!(pending.is_symlink());
+    }
+
+    #[test]
+    fn ttl_sweep_joins_writers_before_removing_old_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = |id: &str| PrefixStore::open(path, id.into(), 1 << 20, 1).unwrap();
+        let old = "model=test server=old";
+        let new = "model=test server=new";
+        open(old).save_stream(&[1], &mut |_| Ok(())).unwrap();
+        let key = entry_key(old, &[1]);
+        fs::File::options()
+            .write(true)
+            .open(path.join(format!("{key}.bin")))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let mut store = open(new);
+        assert!(store.foreign.contains_key(&key));
+        store.save_async(vec![2], vec![3]);
+        assert_eq!(
+            store.prune_older_than(std::time::Duration::from_secs(60)),
+            1
+        );
+        assert!(store.writers.is_empty());
+        let manifest = read_manifest(&manifest_path(path, new)).unwrap();
+        assert!(!manifest.contains_key(&key));
+        assert!(manifest.contains_key(&entry_key(new, &[2])));
+    }
 
     #[test]
     fn manifest_indexes_cold_legacy_and_streamed_entries() {

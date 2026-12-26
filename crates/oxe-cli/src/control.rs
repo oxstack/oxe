@@ -502,6 +502,7 @@ impl Host {
             mesh_peers: Vec::new(),
             latin_vocab_only: None,
             hardware: HardwareSnapshot {
+                desktop_reclaim: None,
                 silicon: silicon().into(),
                 os: std::env::consts::OS.into(),
                 total_bytes,
@@ -582,6 +583,7 @@ impl Host {
             .filter(|_| state != ModelState::Empty);
         // Only the current child can attest its backend. Accelerator discovery
         // and launch flags say nothing about runtime fallback.
+        snapshot.hardware.desktop_reclaim = status.desktop_reclaim;
         snapshot.hardware.engine = if matches!(state, ModelState::Ready | ModelState::Busy)
             && model.as_deref() == status.model
         {
@@ -783,6 +785,18 @@ margin_bytes = 1
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         host.endpoints.get_mut("demo").unwrap().port = listener.local_addr().unwrap().port();
         let mut lifecycle = Lifecycle::new(host.cfg.max_waiters, Policy { idle_timeout: None });
+        lifecycle.prepare_launch_memory(Some(|_, fresh| {
+            (
+                fresh,
+                Some(oxe_control::status::DesktopReclaim {
+                    freed_mib: 3000,
+                    before_mib: 23000,
+                    after_mib: 26000,
+                    elapsed_ms: 790,
+                    oxe_swap_bytes: 0,
+                }),
+            )
+        }));
         let mut model = host.models["demo"].clone();
         model.config.arguments = vec!["10".into()];
         lifecycle.load(model, Instant::now(), Ok(sample())).unwrap();
@@ -817,6 +831,7 @@ margin_bytes = 1
                     } else {
                         json!({"phase":"decode","active_requests":1,"prompt_tokens":10,
                             "prompt_total":10,"cached_tokens":4,"generated_tokens":n,
+                            "runtime":{"batch":{"active":1,"peak":3},"ttft":{"last_ms":89,"ema_ms":97}},
                             "prefill_tok_s":400.0,"decode_tok_s":42.3})
                     };
                     let service = service_fn(move |request: Request<Incoming>| {
@@ -846,6 +861,12 @@ margin_bytes = 1
         assert_eq!(snapshot["hardware"]["active_backend"], "CPU");
         assert_eq!(snapshot["hardware"]["process_swap_bytes"], 0);
         assert_eq!(snapshot["hardware"]["throughput"]["generated_tokens"], 1);
+        let hw = &snapshot["hardware"];
+        assert_eq!(hw["desktop_reclaim"]["freed_mib"], 3000);
+        assert_eq!(hw["throughput"]["runtime"]["ttft"]["last_ms"], 89);
+        let health = host.health_body();
+        assert_eq!(health["desktop_reclaim"], hw["desktop_reclaim"]);
+        assert_eq!(health["throughput"]["runtime"]["batch"]["peak"], 3);
         assert_eq!(host.discovery()["throughput"]["decode_tok_s"], 42.3);
 
         let mut events = host.jobs.subscribe();
@@ -874,6 +895,7 @@ margin_bytes = 1
         );
         let snapshot = host.control_status();
         assert_eq!(snapshot["state"], "Ready");
+        assert_eq!(snapshot["hardware"]["desktop_reclaim"]["elapsed_ms"], 790);
         assert_eq!(
             snapshot["hardware"]["throughput"]["last"]["decode_tok_s"],
             42.3

@@ -317,6 +317,7 @@ impl Nano {
                 &gate,
             );
         }
+        let before = self.inner.counters();
         let (extra, rows, ran_mtp) = self
             .inner
             .burst_gated(
@@ -338,6 +339,13 @@ impl Nano {
                 |id, p, n| self.draft_round.as_mut().is_none_or(|r| r.offer(id, p, n)),
             )
             .map_err(EngineError)?;
+        if proposal.is_none() && !episodic && !draft.is_empty() {
+            let after = self.inner.counters();
+            crate::telemetry::sam(
+                after.0.saturating_sub(before.0),
+                after.1.saturating_sub(before.1),
+            );
+        }
         if let Some(round) = &mut self.draft_round {
             round.ran_mtp = ran_mtp;
         }
@@ -397,6 +405,15 @@ enum Point {
     Packed(crate::cache::Frame, usize, bool),
 }
 impl Engine for Nano {
+    fn cascade_checkpoint(&self) -> crate::engine::CascadeCheckpoint {
+        let (mtp, sam) = self.inner.cascade_counters();
+        crate::engine::CascadeCheckpoint {
+            mtp,
+            sam,
+            ..Default::default()
+        }
+    }
+
     fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
         std::mem::swap(&mut self.draft_round, round);
     }

@@ -219,7 +219,40 @@ pub struct PrefixHit {
     pub logits: Option<Vec<f32>>,
 }
 
+/// Cumulative (proposed, accepted) pairs from mutually exclusive drivers.
+/// Take differences per verification so suspended turns never count a peer's work.
+#[derive(Default, Clone, Copy)]
+pub struct CascadeCheckpoint {
+    pub sam: (u64, u64),
+    pub dflash2: (u64, u64),
+    pub mtp: (u64, u64),
+}
+
+impl CascadeCheckpoint {
+    pub(crate) fn record(self, next: Self) {
+        let delta =
+            |a: (u64, u64), b: (u64, u64)| (b.0.saturating_sub(a.0), b.1.saturating_sub(a.1));
+        let (p, a) = delta(self.sam, next.sam);
+        crate::telemetry::sam(p, a);
+        let (p, a) = delta(self.dflash2, next.dflash2);
+        crate::telemetry::dflash2(p, a);
+        let (p, a) = delta(self.mtp, next.mtp);
+        crate::telemetry::mtp(p, a);
+    }
+}
+
+pub type HardwareProbe = Box<dyn Fn(&mut oxe_control::status::RuntimeTelemetry) + Send + Sync>;
+
 pub trait Engine: Send + 'static {
+    /// The probe must only read independently owned counters, never the worker.
+    fn hardware_probe(&self) -> Option<HardwareProbe> {
+        None
+    }
+
+    fn cascade_checkpoint(&self) -> CascadeCheckpoint {
+        CascadeCheckpoint::default()
+    }
+
     fn attach_fitq2(
         &mut self,
         _folder: std::sync::Arc<fitq::container_v2::Folder>,

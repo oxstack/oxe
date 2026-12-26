@@ -2158,6 +2158,8 @@ pub struct Engine<'a> {
     pf: [Mutex<Option<Box<prefill::Pf>>>; 2],
     #[cfg(feature = "npu-prefill")]
     npu_prefill: Option<crate::npu_prefill::Prefill>,
+    #[cfg(feature = "npu-prefill")]
+    w4a8_coverage: std::sync::Arc<[std::sync::atomic::AtomicBool]>,
     #[cfg(feature = "f32-reference")]
     f32_reference: Option<crate::f32_reference::Reference>,
 }
@@ -2777,6 +2779,11 @@ impl<'a> Engine<'a> {
     }
 
     #[cfg(feature = "npu-prefill")]
+    pub fn w4a8_coverage(&self) -> std::sync::Arc<[std::sync::atomic::AtomicBool]> {
+        self.w4a8_coverage.clone()
+    }
+
+    #[cfg(feature = "npu-prefill")]
     pub fn npu_prefill_stats(&self) -> Option<crate::npu_prefill::Stats> {
         self.npu_prefill.as_ref().map(|p| p.stats())
     }
@@ -3173,6 +3180,12 @@ impl<'a> Engine<'a> {
             f32_reference: None,
             #[cfg(feature = "npu-prefill")]
             npu_prefill: None,
+            #[cfg(feature = "npu-prefill")]
+            w4a8_coverage: plan
+                .layers
+                .iter()
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
             plan,
             ws,
             n_ctx,

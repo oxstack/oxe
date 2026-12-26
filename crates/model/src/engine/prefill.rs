@@ -10561,6 +10561,9 @@ impl<'a> Engine<'a> {
         }
         if pf.npu_moe_ok[slot_idx].load(Acquire) && !pf.npu_moe_unpack_err[slot_idx].load(Acquire) {
             if tid == 0 {
+                if wave.args_a.gate_kind == oxn::MOE_KIND_W4A8 && !wave.routed_experts.is_empty() {
+                    self.w4a8_coverage[l].store(true, Relaxed);
+                }
                 npu.record_moe_experts(wave.entries.len() as u64, wave.zc_experts);
                 unsafe {
                     let hmx_exp = pf.npu_moe_hmx_exp[slot_idx].s(0..ne);

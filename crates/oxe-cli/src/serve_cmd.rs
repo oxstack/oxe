@@ -816,6 +816,7 @@ async fn handle(
             }
         }
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
+            host.refresh_child_throughput().await;
             json_response(StatusCode::OK, host.health_body())
         }
         (&Method::GET, path @ ("/metrics" | "/slots")) if peer.ip().is_loopback() => {
@@ -3161,12 +3162,28 @@ impl Host {
     fn health_body(&self) -> Value {
         let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.observe_lifecycle(&lifecycle);
-        json!({
+        let mut body = json!({
             "status": "ok",
             "models": self.cfg.models.len(),
             "loaded": status.model,
             "state": format!("{:?}", status.state).to_lowercase(),
-        })
+        });
+        if let Some(event) = status.desktop_reclaim {
+            body["desktop_reclaim"] = json!(event);
+        }
+        if status.state == oxe_supervisor::State::Ready {
+            if let Some(live) = self
+                .child_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(pid, _)| Some(*pid) == status.pid)
+                .and_then(|(_, engine)| engine.throughput.as_ref())
+            {
+                body["throughput"] = json!(live);
+            }
+        }
+        body
     }
 
     // Oxa reads per-model capabilities even before the first chat request.

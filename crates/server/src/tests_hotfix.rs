@@ -767,6 +767,9 @@ async fn silicon_status_keeps_health_and_throughput() {
         assert_eq!(body["status"], "ok");
         let live = &body["throughput"];
         assert!(live["phase"].is_string());
+        assert!(live["runtime"]["batch"]["active"].is_u64());
+        assert!(live["runtime"]["batch"]["peak"].is_u64());
+        assert!(live["runtime"].get("experts").is_none());
         for field in [
             "achieved_gbps",
             "roof_gbps",
