@@ -12,6 +12,7 @@ mod linux {
     use nix::fcntl::{self, OFlag};
     use nix::libc::{EAGAIN, EINVAL};
     use nix::sys::stat::Mode as FileMode;
+    use oxe_control::status::DesktopReclaim;
     use oxe_supervisor::lifecycle::MemorySample;
     use oxe_supervisor::memory::MemorySource;
     use std::cmp::Reverse;
@@ -28,7 +29,21 @@ mod linux {
     const MIN_SWAP: u64 = 512 * MIB;
     const MIN_GROUP: u64 = 32 * MIB;
     const HOT_FLOOR: u64 = 192 * MIB;
-    const OS_HEADROOM: u64 = 2560 * MIB;
+    const DESKTOP_RESERVE: u64 = 3584 * MIB;
+
+    // Admission already budgets some non-expert allocations. For large models
+    // allow another 3 GiB for trunk, KV and drafter growth plus 2.75 GiB of
+    // runtime reserve. Do not raise the hard admission threshold.
+    fn target_available(required: u64, total: u64) -> u64 {
+        let headroom = if required >= 18 << 30 {
+            (3072 + 2816) * MIB
+        } else {
+            2560 * MIB
+        };
+        required
+            .saturating_add(headroom)
+            .min(total.saturating_sub(DESKTOP_RESERVE))
+    }
     const TIME_LIMIT: Duration = Duration::from_millis(1200);
     const SLICES: [&str; 3] = ["app.slice", "background.slice", "session.slice"];
     const PROTECTED: [&str; 11] = [
@@ -67,7 +82,10 @@ mod linux {
         }
     }
 
-    pub(super) fn prepare(required: u64, sample: MemorySample) -> MemorySample {
+    pub(super) fn prepare(
+        required: u64,
+        sample: MemorySample,
+    ) -> (MemorySample, Option<DesktopReclaim>) {
         let mode = match std::env::var("OXE_DESKTOP_RECLAIM") {
             Ok(value) => Mode::parse(Some(&value)),
             Err(std::env::VarError::NotPresent) => Mode::Auto,
@@ -75,7 +93,7 @@ mod linux {
         };
         let uid = nix::unistd::geteuid().as_raw();
         if mode == Mode::Off || uid == 0 {
-            return sample;
+            return (sample, None);
         }
         let started = Instant::now();
         let deadline = started + TIME_LIMIT;
@@ -83,10 +101,10 @@ mod linux {
         let Some(reclaim) =
             Desktop::detect(Path::new("/sys/fs/cgroup"), proc_root, uid, mode, required)
         else {
-            return sample;
+            return (sample, None);
         };
         if Instant::now() >= deadline {
-            return sample;
+            return (sample, None);
         }
         let before = reclaim.before;
         let (done, completed) = mpsc::sync_channel(1);
@@ -118,23 +136,28 @@ mod linux {
             })
             .is_err()
         {
-            return sample;
+            return (sample, None);
         }
         if completed.recv_timeout(deadline.saturating_duration_since(Instant::now())) == Ok(false) {
-            return sample;
+            return (sample, None);
         }
         let Ok(after) = MemorySource::default().sample() else {
-            return sample;
+            return (sample, None);
         };
-        let freed = after.available_bytes.saturating_sub(before);
-        if wrote.load(Ordering::Relaxed) && freed >= MIN_GROUP {
-            // The supervisor gates the engine on its own no-swap policy, even in forced mode.
+        let event = wrote.load(Ordering::Relaxed).then(|| DesktopReclaim {
+            freed_mib: after.available_bytes.saturating_sub(before) / MIB,
+            before_mib: before / MIB,
+            after_mib: after.available_bytes / MIB,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            oxe_swap_bytes: after.swap_current_bytes,
+        });
+        if let Some(e) = event.filter(|e| e.freed_mib >= MIN_GROUP / MIB) {
             eprintln!(
-                "oxe serve: reclaimed desktop headroom +{} MiB (MemAvailable {} -> {} MiB in {} ms, oxe swap=0)",
-                freed / MIB, before / MIB, after.available_bytes / MIB, started.elapsed().as_millis(),
+                "oxe serve: reclaimed desktop headroom +{} MiB (MemAvailable {} -> {} MiB in {} ms, oxe swap={} bytes)",
+                e.freed_mib, e.before_mib, e.after_mib, e.elapsed_ms, e.oxe_swap_bytes,
             );
         }
-        after
+        (after, event)
     }
 
     struct Desktop {
@@ -159,7 +182,7 @@ mod linux {
             let meminfo = fs::read_to_string(proc_root.join("meminfo")).ok()?;
             let before = meminfo_value(&meminfo, "MemAvailable")?;
             let total = meminfo_value(&meminfo, "MemTotal")?;
-            let target = required.saturating_add(OS_HEADROOM).min(total);
+            let target = target_available(required, total);
             if required > total
                 || before >= target
                 || (mode == Mode::Auto && meminfo_value(&meminfo, "SwapFree")? < MIN_SWAP)
@@ -313,6 +336,10 @@ mod linux {
     }
 
     fn candidate(slice: &File, name: &OsStr) -> Option<(File, u64)> {
+        let bytes = name.as_bytes();
+        if bytes.starts_with(b"oxa-local-") && bytes.ends_with(b".scope") {
+            return None;
+        }
         let dir = open_dir(slice, name)?;
         if dir.metadata().ok()?.uid() != nix::unistd::geteuid().as_raw() {
             return None;
@@ -446,6 +473,8 @@ mod linux {
                 let background = fixture.group("background.slice/worker.scope", 1024 * MIB);
                 let session = fixture.group("session.slice/worker.scope", 2048 * MIB);
                 let tiny = fixture.group("app.slice/tiny.scope", 32 * MIB - 1);
+                let hibernated =
+                    fixture.group("app.slice/oxa-local-chat-42-abcd.scope", 4096 * MIB);
                 let mut seen = Vec::new();
                 fixture.detect(Mode::Auto).unwrap().run(
                     deadline(),
@@ -467,6 +496,7 @@ mod linux {
                 assert_eq!(request(&oxe), "");
                 assert_eq!(request(&descendant), "");
                 assert_eq!(request(&tiny), "");
+                assert_eq!(request(&hibernated), "");
                 for (group, current) in [
                     (small, 96),
                     (large, 512),
@@ -604,6 +634,28 @@ mod linux {
         }
 
         #[test]
+        fn large_launch_at_23_gib_reclaims_only_to_the_desktop_cap() {
+            let fixture = Fixture::new("app.slice/oxe.service");
+            let required = 20_800 * MIB;
+            fixture.meminfo(23 << 30, MIN_SWAP);
+            let desktop =
+                Desktop::detect(&fixture.cgroup, &fixture.proc, 1000, Mode::Auto, required)
+                    .unwrap();
+            assert_eq!(desktop.target, 26_688 * MIB);
+            assert_eq!(
+                target_available(29 << 30, 32 << 30),
+                (32 << 30) - DESKTOP_RESERVE
+            );
+            assert_eq!(target_available(8 << 30, 16 << 30), 10_752 * MIB);
+            assert_eq!(target_available(u64::MAX, 1), 0);
+            fixture.meminfo(desktop.target, MIN_SWAP);
+            assert!(
+                Desktop::detect(&fixture.cgroup, &fixture.proc, 1000, Mode::Auto, required)
+                    .is_none()
+            );
+        }
+
+        #[test]
         fn mode_and_swap_gates_and_sufficient_headroom() {
             let fixture = Fixture::new("app.slice/oxe.service");
             let swap = fixture
@@ -622,7 +674,7 @@ mod linux {
             fixture.meminfo(FREE, MIN_SWAP - 1024);
             assert!(fixture.detect(Mode::Auto).is_none());
             assert!(fixture.detect(Mode::On).is_some());
-            fixture.meminfo(REQUIRED + OS_HEADROOM, MIN_SWAP);
+            fixture.meminfo(target_available(REQUIRED, 32 << 30), MIN_SWAP);
             assert!(fixture.detect(Mode::Auto).is_none());
             assert!(fixture.detect(Mode::On).is_none());
         }

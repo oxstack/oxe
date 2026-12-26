@@ -1107,6 +1107,14 @@ impl NemoSession {
             list.reset(&self.tokens);
         }
     }
+    /// MTP and fused suffix proposals, excluding standalone copy blocks.
+    pub fn cascade_counters(&self) -> ((u64, u64), (u64, u64)) {
+        let s = &self.graph.stats;
+        (
+            (s.drafted, s.accepted),
+            (s.fused_mtp_sam_drafts, s.fused_mtp_sam_accepted),
+        )
+    }
     pub fn counters(&self) -> (u64, u64) {
         self.counts
     }

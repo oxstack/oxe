@@ -816,6 +816,7 @@ async fn handle(
             }
         }
         (&Method::GET, "/health") | (&Method::GET, "/v1/health") => {
+            host.refresh_child_throughput().await;
             json_response(StatusCode::OK, host.health_body())
         }
         (&Method::GET, path @ ("/metrics" | "/slots")) if peer.ip().is_loopback() => {
@@ -2732,6 +2733,7 @@ fn ignored_names(
             key.as_ref(),
             "OXE_SERVE_FAKE_MEMORY"
                 | "OXE_AUDIO_EXCLUSIVE"
+                | "OXE_DESKTOP_RECLAIM"
                 | "OXE_UPDATE_CHANNEL"
                 | "OXE_MODEL_SHA256"
                 | "OXE_UPDATE_BASE_URL"
@@ -2845,6 +2847,8 @@ impl Host {
             return Err("mesh credentials cannot be set in the catalog".into());
         }
         base_environment.extend(cfg.environment.clone());
+        // Desktop reclaim is configured in the launcher's own environment.
+        base_environment.remove("OXE_DESKTOP_RECLAIM");
         for (switch, save, path, pack) in [
             (
                 "OXE_NEMO_ONLINE_DISTILL",
@@ -3158,12 +3162,28 @@ impl Host {
     fn health_body(&self) -> Value {
         let lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
         let status = self.observe_lifecycle(&lifecycle);
-        json!({
+        let mut body = json!({
             "status": "ok",
             "models": self.cfg.models.len(),
             "loaded": status.model,
             "state": format!("{:?}", status.state).to_lowercase(),
-        })
+        });
+        if let Some(event) = status.desktop_reclaim {
+            body["desktop_reclaim"] = json!(event);
+        }
+        if status.state == oxe_supervisor::State::Ready {
+            if let Some(live) = self
+                .child_telemetry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(pid, _)| Some(*pid) == status.pid)
+                .and_then(|(_, engine)| engine.throughput.as_ref())
+            {
+                body["throughput"] = json!(live);
+            }
+        }
+        body
     }
 
     // Oxa reads per-model capabilities even before the first chat request.
@@ -4850,9 +4870,13 @@ mod tests {
             "OXE_UPDATE_BASE_URL",
             "OXE_MODEL_DIR",
             "OXE_MODELS_DIR",
+            "OXE_DESKTOP_RECLAIM",
         ]
         .map(OsString::from);
         assert!(ignored_names(names, &forwarded).is_empty());
+        assert!(
+            !super::child_environment(|_| Some("on".into())).contains_key("OXE_DESKTOP_RECLAIM")
+        );
         assert_eq!(
             ignored_names(
                 ["OXN_UNKNOWN", "OXE_LINE\nBREAK", "OTHER"].map(OsString::from),
@@ -5171,13 +5195,18 @@ margin_bytes = 1
     }
     #[test]
     fn documented_runtime_environment_survives_scrubbing() {
-        let host = super::Host::with_child_env(long_context_config(), None, |key| {
+        let mut cfg = long_context_config();
+        cfg.environment
+            .insert("OXE_DESKTOP_RECLAIM".into(), "off".into());
+        let host = super::Host::with_child_env(cfg, None, |key| {
             (key.starts_with("OX")
                 || matches!(key, "FASTRPC_LIB" | "DSP_LIBRARY_PATH" | "SSH_AUTH_SOCK"))
             .then(|| format!("value-{key}"))
         })
         .unwrap();
         let env = &host.models["demo"].config.environment;
+        assert!(!host.base_environment.contains_key("OXE_DESKTOP_RECLAIM"));
+        assert!(!env.contains_key(std::ffi::OsStr::new("OXE_DESKTOP_RECLAIM")));
         for key in ["FASTRPC_LIB", "DSP_LIBRARY_PATH", "OXF_IO"] {
             let value = format!("value-{key}");
             assert_eq!(host.base_environment.get(key), Some(&value), "{key}");
@@ -5223,6 +5252,7 @@ margin_bytes = 1
                         | "OXE_CLUSTER_IROH_LOCAL"
                         | "OXE_CLUSTER_JOIN_KEY_FILE"
                         | "OXE_CLUSTER_RELAY_URL"
+                        | "OXE_DESKTOP_RECLAIM"
                         | "OXE_MODELS_DIR"
                         | "OXE_MODEL_DIR"
                         | "OXE_MODEL_SHA256"

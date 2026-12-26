@@ -7,11 +7,23 @@ use tokenizer::Tokenizer;
 
 pub fn escape_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXE_TOOL_ESCAPE_SAM").is_ok_and(|s| s.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("OXE_TOOL_ESCAPE_SAM").map_or(true, |s| switch(&s) != Some(false))
+    })
 }
 pub fn schema_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("OXE_TOOL_SCHEMA_SPEC").is_ok_and(|s| s.trim() == "1"))
+    *ON.get_or_init(|| {
+        std::env::var("OXE_TOOL_SCHEMA_SPEC").map_or(true, |s| switch(&s) != Some(false))
+    })
+}
+
+pub(crate) fn switch(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Some(false),
+        "" | "1" | "on" | "true" => Some(true),
+        _ => None,
+    }
 }
 
 // Keep only structural text, never clone the schema or its descriptions.
@@ -20,34 +32,34 @@ pub fn templates(tools: &Value) -> Option<Vec<String>> {
     let mut budget = 16384usize;
     for tool in tools.as_array()?.iter().take(32) {
         let f = tool.get("function").unwrap_or(tool);
-        let Some(name) = f["name"].as_str().filter(|s| s.len() <= 128) else {
+        let Some(raw_name) = f["name"].as_str().filter(|s| s.len() <= 128) else {
             continue;
         };
-        let name = Value::from(name).to_string();
+        let name = Value::from(raw_name).to_string();
         let params = &f["parameters"];
-        for space in ["", " "] {
-            let mut prefix = format!("{{\"name\":{space}{name},{space}\"arguments\":{space}{{");
-            let mut push = |s: String| {
-                if s.len() <= budget {
-                    budget -= s.len();
-                    out.push(s);
-                }
-            };
-            for (i, key) in params["required"]
+        let keys = || {
+            params["required"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .take(32)
-                .enumerate()
-            {
-                let Some(k) = key.as_str().filter(|s| s.len() <= 128) else {
-                    continue;
-                };
+                .filter_map(|key| key.as_str().filter(|s| s.len() <= 128))
+        };
+        let mut push = |s: String| {
+            if s.len() <= budget {
+                budget -= s.len();
+                out.push(s);
+            }
+        };
+        for space in ["", " "] {
+            let mut prefix = format!("{{\"name\":{space}{name},{space}\"arguments\":{space}{{");
+            for (i, k) in keys().enumerate() {
                 let quote = if params["properties"][k]["type"] == "string" {
                     "\""
                 } else {
                     ""
                 };
+                let key = Value::from(k);
                 let field = format!("{key}:{space}{quote}");
                 if i == 0 {
                     prefix.push_str(&field);
@@ -58,6 +70,22 @@ pub fn templates(tools: &Value) -> Option<Vec<String>> {
             }
             push(format!("<tool_call>\n{prefix}"));
             push(format!("[TOOL_CALLS][{prefix}"));
+            push(prefix);
+        }
+        if !raw_name.contains(['<', '>', '\r', '\n']) {
+            let opener = format!("<function={raw_name}>\n");
+            let mut prefix = format!("<tool_call>\n{opener}");
+            for (i, key) in keys()
+                .filter(|k| !k.contains(['<', '>', '\r', '\n']))
+                .enumerate()
+            {
+                let field = format!("<parameter={key}>\n");
+                if i == 0 {
+                    prefix.push_str(&field);
+                }
+                push(field);
+            }
+            push(opener);
             push(prefix);
         }
         if budget == 0 {
@@ -235,6 +263,8 @@ pub struct ToolSam {
     copies: Option<(ToolEscapeSam, PatchSam)>,
     schema: ToolCallSchemaTrie,
     draft: Vec<u32>,
+    think_markers: [Option<(u32, u32)>; 3],
+    thinking_until: Option<u32>,
 }
 impl ToolSam {
     pub fn new(tok: &Tokenizer, prompt: &[u32], p: &GenParams) -> Self {
@@ -244,15 +274,54 @@ impl ToolSam {
                 schema.insert(&tok.encode(s, false, true));
             }
         }
+        let pair = |open, close| tok.token_id(open).zip(tok.token_id(close));
+        let think_markers = [
+            p.thinking_markers.as_ref().map(|m| (m.start, m.end)),
+            pair("<think>", "</think>"),
+            pair("[THINK]", "[/THINK]"),
+        ];
+        let thinking_until = if let Some(markers) = &p.thinking_markers {
+            markers.opened.then_some(markers.end)
+        } else {
+            // Some templates prefill the opener, usually followed by whitespace.
+            prompt
+                .iter()
+                .rev()
+                .take(8)
+                .find(|&&id| !tok.piece(id, true).iter().all(u8::is_ascii_whitespace))
+                .and_then(|&id| {
+                    think_markers
+                        .iter()
+                        .flatten()
+                        .find_map(|&(start, end)| (id == start).then_some(end))
+                })
+        };
         Self {
             copies: p
                 .tool_escape_sam
                 .then(|| (ToolEscapeSam::new(tok, prompt), PatchSam::new())),
             schema,
             draft: Vec::with_capacity(25),
+            think_markers,
+            thinking_until,
         }
     }
     pub fn commit(&mut self, tok: &Tokenizer, id: u32) {
+        if let Some(end) = self.thinking_until {
+            if id == end {
+                self.thinking_until = None;
+            }
+            return;
+        }
+        if let Some(&(_, end)) = self
+            .think_markers
+            .iter()
+            .flatten()
+            .find(|&&(start, _)| id == start)
+        {
+            self.thinking_until = Some(end);
+            return;
+        }
         let piece = tok.piece(id, true);
         if !self.schema.nodes.is_empty() {
             self.schema.commit(id, &piece);
@@ -263,7 +332,7 @@ impl ToolSam {
     }
     pub fn propose(&mut self, history: &[u32], cap: usize) -> Option<&[u32]> {
         let anchor = *history.last()?;
-        if cap < 2 {
+        if cap < 2 || self.thinking_until.is_some() {
             return None;
         }
         let out = &mut self.draft;
@@ -289,6 +358,14 @@ impl ToolSam {
         if out.is_empty() {
             self.schema.draft(cap, out);
         }
+        if let Some(i) = out.iter().position(|id| {
+            self.think_markers
+                .iter()
+                .flatten()
+                .any(|(start, _)| id == start)
+        }) {
+            out.truncate(i);
+        }
         if out.len() < 2 {
             return None;
         }
@@ -300,7 +377,8 @@ impl ToolSam {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Engine, StubEngine, StubSnapshot, VerifiedBlock};
+    use crate::engine::{Engine, FastConfig, FastMode, StubEngine, StubSnapshot, VerifiedBlock};
+    use crate::generate::Worker;
     use crate::tests_hotfix::synthetic_tokenizer;
     use serde_json::json;
 
@@ -479,6 +557,7 @@ mod tests {
         inner: StubEngine,
         accepted: usize,
         rejected: usize,
+        first_verify: Option<usize>,
     }
     impl Engine for Target {
         type Snapshot = StubSnapshot;
@@ -506,6 +585,9 @@ mod tests {
         fn restore(&mut self, s: &StubSnapshot) -> crate::engine::Result<()> {
             self.inner.restore(s)
         }
+        fn set_fast_mode(&mut self, mode: FastMode) {
+            self.inner.set_fast_mode(mode);
+        }
         fn linear_capable(&self) -> bool {
             true
         }
@@ -514,6 +596,9 @@ mod tests {
             block: &[u32],
             _: bool,
         ) -> crate::engine::Result<Option<VerifiedBlock>> {
+            assert_eq!(self.inner.fast_mode, FastMode::Strict);
+            let past = self.n_past();
+            self.first_verify.get_or_insert(past);
             let mut winners = vec![];
             let mut extra = vec![];
             for (i, &t) in block.iter().enumerate() {
@@ -534,37 +619,168 @@ mod tests {
             }))
         }
     }
+
+    fn target(inner: StubEngine) -> Target {
+        Target {
+            inner,
+            accepted: 0,
+            rejected: 0,
+            first_verify: None,
+        }
+    }
+
     #[test]
     fn schema_worker_parity_on_wrong_name() {
-        use crate::generate::Worker;
         let tok = synthetic_tokenizer();
         let script=tok.encode("<tool_call>\n{\"name\":\"Editor\",\"arguments\":{\"file_path\":\"foo.rs\",\"old_string\":\"hi\"}}",false,false);
         let prompt = tok.encode("edit", false, false);
         let stub = || StubEngine::new(512, tok.n_vocab(), tok.eos.unwrap(), script.clone());
-        let p = schema();
-        let plain = Worker::new(stub(), 4)
-            .generate(&tok, &prompt, &p, &mut |_| true)
-            .unwrap();
-        let mut worker = Worker::new(
-            Target {
-                inner: stub(),
-                accepted: 0,
-                rejected: 0,
-            },
-            4,
-        );
-        let spec = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
-        assert_eq!(spec.tokens, plain.tokens);
-        assert_eq!(
-            spec.tokens.strip_suffix(&[tok.eos.unwrap()]),
-            Some(script.as_slice())
-        );
-        assert!(worker.engine.accepted > 10 && worker.engine.rejected > 0);
-        eprintln!(
-            "schema: {} output tokens, {} accepted, {} rejected edges",
-            spec.tokens.len(),
-            worker.engine.accepted,
-            worker.engine.rejected
-        );
+        for mode in [
+            FastMode::Strict,
+            FastMode::NearLossless(FastConfig::default_near_lossless()),
+            FastMode::Turbo(FastConfig::default_turbo()),
+        ] {
+            let mut p = schema();
+            p.fast_mode = mode;
+            let plain = Worker::new(stub(), 4)
+                .generate(&tok, &prompt, &p, &mut |_| true)
+                .unwrap();
+            let mut worker = Worker::new(target(stub()), 4);
+            let spec = worker.generate(&tok, &prompt, &p, &mut |_| true).unwrap();
+            assert_eq!(spec.tokens, plain.tokens);
+            assert_eq!(
+                spec.tokens.strip_suffix(&[tok.eos.unwrap()]),
+                Some(script.as_slice())
+            );
+            assert!(worker.engine.accepted > 10 && worker.engine.rejected > 0);
+            let runtime = crate::telemetry::snapshot().runtime.unwrap();
+            let stage = runtime.cascade.unwrap().tool_sam.unwrap();
+            assert!(stage.accepted >= worker.engine.accepted as u64);
+            assert!(stage.proposed > stage.accepted);
+            assert!(worker
+                .engine
+                .inner
+                .prefill_fast_modes
+                .iter()
+                .all(|&m| m == FastMode::Strict));
+            assert_eq!(
+                worker.cache.fast_taint_pos,
+                mode.is_fast().then_some(prompt.len())
+            );
+            assert_eq!(worker.engine.inner.decode_fast_modes.last(), Some(&mode));
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_verified_after_thinking_on_agent_routes() {
+        use crate::service::{handle, Config, Reply, State};
+        use std::sync::Arc;
+
+        let schema = json!({"type":"object", "required":["file_path"], "properties":{"file_path":{"type":"string"}}});
+        let messages = json!([{"role":"user","content":"edit a file"}]);
+        let reasoning = r#"{"name":"Edit","arguments":{"file_path":"draft"}}"#;
+        for mode in ["strict", "fast", "turbo"] {
+            for (path, name) in [
+                ("/v1/chat/completions", "Edit"),
+                ("/v1/responses", "editor.Edit"),
+                ("/v1/messages", "Edit"),
+            ] {
+                let tok = crate::tests_echo::synth_tokenizer();
+                let think_tokens = tok.encode(reasoning, false, true).len();
+                let script = tok.encode(&format!(
+                    "{reasoning}</think>\n<tool_call>\n<function={name}>\n<parameter=file_path>\nfile.rs\n</parameter>\n</function>\n</tool_call>"
+                ), false, true);
+                let engine = target(StubEngine::new(
+                    4096,
+                    tok.n_vocab(),
+                    tok.eos.unwrap(),
+                    script,
+                ));
+                let mut st = State::new(
+                    Config {
+                        model_name: "fixture:strict".into(),
+                        fast_alias: Some("fixture:fast".into()),
+                        model_path: "fixture.gguf".into(),
+                        chat_opts: Default::default(),
+                        fingerprint: "tool-sam-test".into(),
+                        slots: false,
+                        idle_reprefill: false,
+                        engine_status: None,
+                    },
+                    tok,
+                    Worker::new(engine, 4),
+                )
+                .unwrap();
+                st.set_turbo_alias(Some("fixture:turbo".into()));
+                let st = Arc::new(st);
+                let model = format!("fixture:{mode}");
+                let req = match path {
+                    "/v1/messages" => {
+                        json!({"model":model,"max_tokens":200,"temperature":0,"messages":messages,
+                        "thinking":{"type":"enabled","budget_tokens":think_tokens},
+                        "tools":[{"name":name,"input_schema":schema}]})
+                    }
+                    "/v1/responses" => {
+                        json!({"model":model,"max_output_tokens":200,"temperature":0,"input":"edit a file",
+                        "reasoning":{"effort":"high"},
+                        "tools":[{"type":"namespace","name":"editor","tools":[{"type":"function","name":"Edit","parameters":schema}]}]})
+                    }
+                    _ => json!({"model":model,"max_tokens":200,"temperature":0,"messages":messages,
+                        "thinking_budget":think_tokens,"chat_template_kwargs":{"enable_thinking":true},
+                        "tools":[{"type":"function","function":{"name":name,"parameters":schema}}]}),
+                };
+                let reply = handle(
+                    st.clone(),
+                    "POST",
+                    path,
+                    "",
+                    &serde_json::to_vec(&req).unwrap(),
+                )
+                .await;
+                let Reply::Json(code, body) = reply else {
+                    panic!("expected JSON from {path}");
+                };
+                assert_eq!(code, 200, "{path} {mode}: {body}");
+                let (output, args) = match path {
+                    "/v1/messages" => {
+                        let output = body["content"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|v| v["type"] == "tool_use")
+                            .unwrap();
+                        (output, output["input"].clone())
+                    }
+                    "/v1/responses" => {
+                        let output = body["output"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|v| v["type"] == "function_call")
+                            .unwrap();
+                        assert_eq!(output["namespace"], "editor");
+                        (
+                            output,
+                            serde_json::from_str(output["arguments"].as_str().unwrap()).unwrap(),
+                        )
+                    }
+                    _ => {
+                        let output = &body["choices"][0]["message"]["tool_calls"][0]["function"];
+                        (
+                            output,
+                            serde_json::from_str(output["arguments"].as_str().unwrap()).unwrap(),
+                        )
+                    }
+                };
+                assert_eq!(output["name"], "Edit");
+                assert_eq!(args, json!({"file_path":"file.rs"}));
+                let worker = st.worker.lock().unwrap();
+                assert!(worker.engine.accepted > 10, "{path} {mode}");
+                assert!(
+                    worker.engine.first_verify.unwrap() > worker.cache.prompt_len + think_tokens,
+                    "{path} {mode}"
+                );
+            }
+        }
     }
 }

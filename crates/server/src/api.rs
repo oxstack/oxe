@@ -175,20 +175,24 @@ pub fn logit_bias(body: &Json) -> Result<Vec<(u32, f32)>, String> {
 const MAX_STOP_STRINGS: usize = 16;
 const MAX_STOP_BYTES: usize = 1024;
 
-/// Sampling / stopping parameters common to /completion and /v1/chat/completions
-/// (`params_from_json_cmpl`).
+/// Generation parameters for completions and chat, including Responses and Messages
+/// after their tool definitions have been translated to the chat format.
 #[expect(clippy::field_reassign_with_default)]
 pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
     let d = SamplingParams::default();
     let mut p = GenParams::default();
+    p.request_timing = Some(std::sync::Arc::new(crate::generate::RequestTiming::start()));
     p.n_predict = num(
         body,
         &["n_predict", "max_completion_tokens", "max_tokens"],
         Json::as_i64,
         -1,
     );
-    if crate::tool_sam::schema_enabled() {
-        p.tool_templates = crate::tool_sam::templates(&body["tools"]).map(std::sync::Arc::new);
+    if let Some(tools) = body
+        .get("tools")
+        .filter(|_| crate::tool_sam::schema_enabled())
+    {
+        p.tool_templates = crate::tool_sam::templates(tools).map(std::sync::Arc::new);
     }
     if matches!(
         body.get("priority").and_then(Json::as_str),

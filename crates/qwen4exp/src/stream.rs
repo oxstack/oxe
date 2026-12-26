@@ -144,7 +144,7 @@ impl<T> std::ops::Deref for Line<T> {
 struct SpinBarrier {
     count: Line<AtomicU32>,
     gen: Line<AtomicU32>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))] // Linux futex waiters
+    #[cfg(target_os = "linux")]
     waiters: Line<AtomicU32>,
 }
 impl SpinBarrier {

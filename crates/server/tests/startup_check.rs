@@ -85,7 +85,6 @@ fn check_args_clean_env_prints_effective_config() {
             ("OXE_VL", "15"),
             ("OXE_KV_VPAD", "32"),
             ("OXE_SPEC_TREE", "on"),
-            ("OXE_DESKTOP_RECLAIM", "off"),
         ],
         &["--check-args", "--engine", "stub", "--port", "8099"],
     )
@@ -103,8 +102,25 @@ fn check_args_clean_env_prints_effective_config() {
     assert_eq!(j["env"]["OXE_PF_TILES"]["effective"], 13);
     assert_eq!(j["env"]["OXE_VL"]["effective"], 15);
     assert_eq!(j["env"]["OXE_SPEC_TREE"]["effective"], "on");
-    assert_eq!(j["env"]["OXE_DESKTOP_RECLAIM"]["effective"], "off");
     assert_eq!(j["flags_not_in_usage"].as_array().unwrap().len(), 0, "{t}");
+}
+
+#[test]
+fn startup_ignores_desktop_reclaim_parent_values() {
+    for value in ["off", "", "yes"] {
+        let output = cmd(
+            "ca-reclaim",
+            &[("OXE_DESKTOP_RECLAIM", value)],
+            &["--check-args"],
+        )
+        .output()
+        .unwrap();
+        assert!(output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["env"].get("OXE_DESKTOP_RECLAIM").is_none());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("OXE_DESKTOP_RECLAIM"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("OXE_DESKTOP_RECLAIM"));
+    }
 }
 
 #[test]
@@ -142,7 +158,6 @@ fn malformed_env_is_refused_at_start_and_by_check_args() {
         ("OXE_VL", "16", "unknown bits"),
         ("OXE_KV_TYPE", "kv", "one of"),
         ("OXE_SPEC_TREE", "yes", "one of"),
-        ("OXE_DESKTOP_RECLAIM", "yes", "one of"),
         ("OXE_DEC_ATTN_PAD", "O", "0 or 1"),
         ("OXE_KV_VPAD", "5000", "outside"),
         ("OXE_STREAM_STALL_SECS", "-1", "positive"),

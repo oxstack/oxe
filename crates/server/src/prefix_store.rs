@@ -22,15 +22,16 @@
 //! layout (no length / checksum) are still read. A load whose state length, checksum or trailing
 //! bytes do not match is an error: the entry is deleted and the caller resets the engine (a
 //! flipped bit inside a Flash state would otherwise load silently).
-//! Writes go to `<key>.pending` and are renamed when complete; size is capped with LRU
+//! Writes go to `<key>.<nonce>.pending` and are renamed when complete; size is capped with LRU
 //! eviction by persistent access sequence (mtime is only for TTL). After the write (fsync) and after a load the
 //! file's page cache is dropped (POSIX_FADV_DONTNEED): a 285 MB Flash state would otherwise sit
 //! in the engine scope's memory charge next to the expert cache.
 
 use crate::engine::Engine;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -383,9 +384,46 @@ pub fn sha256_hex(data: &[u8]) -> String {
     s.hex()
 }
 
-/// SHA-256 of a file.
+// Cache names can be replaced between indexing and load. Check the opened
+// descriptor too, and never wait for a writer on an unexpected FIFO.
+fn open_regular(path: &Path) -> std::io::Result<fs::File> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("expected a regular prefix file"));
+    }
+    Ok(file)
+}
+
+fn regular_metadata(path: &Path) -> Option<fs::Metadata> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+}
+
+// Another worker can still own a recent pending file, or it may have
+// crashed. Never reuse its name. Keep the cleanup guard until publication.
+fn pending_file(dir: &Path, stem: &str) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(&format!("{stem}."))
+        .suffix(".pending")
+        .make_in(dir, |path| {
+            fs::File::options()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)
+        })
+}
+
+/// Hash the executable for the prefix and state cache identities. A versioned
+/// install can launch through a symlink. Only resolve it here, outside the cache.
 pub fn sha256_file(p: &Path) -> std::io::Result<String> {
-    let mut f = BufReader::with_capacity(1 << 20, fs::File::open(p)?);
+    let executable = fs::canonicalize(p)?;
+    let mut f = BufReader::with_capacity(1 << 20, open_regular(&executable)?);
     let mut s = Sha256::default();
     let mut b = vec![0u8; 1 << 20];
     loop {
@@ -426,45 +464,190 @@ fn record_access(
     };
     entry.seq = next;
     let path = order_path(dir, identity);
-    static LRU_PENDING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let pid = std::process::id();
-    let mut created = None;
-    for _ in 0..64 {
-        let nonce = LRU_PENDING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let cand = path.with_extension(format!("lru.{pid}.{nonce}.pending"));
-        match fs::File::create_new(&cand) {
-            Ok(f) => {
-                created = Some((cand, f));
-                break;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e),
-        }
+    let mut f = pending_file(dir, "lru")?;
+    for e in entries.iter() {
+        writeln!(f, "{} {}", e.key, e.seq)?;
     }
-    let (tmp, mut f) = created.ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "could not allocate pending prefix LRU file",
-        )
-    })?;
-    let result = (|| {
-        for e in entries.iter() {
-            writeln!(f, "{} {}", e.key, e.seq)?;
-        }
-        f.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        fsync_dir(dir);
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(tmp);
-    }
-    result
+    f.as_file().sync_all()?;
+    f.persist(path)?;
+    fsync_dir(dir);
+    Ok(())
 }
 struct Entry {
     seq: u64,
     key: String,
     tokens: Vec<u32>,
+    stamp: Option<FileStamp>,
+}
+
+// The manifest is a disposable, per-identity snapshot. An unmatched record
+// (including a foreign .bin) is checked against the file's header on open.
+const MANIFEST_MAGIC: &[u8; 8] = b"OXEPFM01";
+const MANIFEST_LIMIT: u64 = 64 << 20;
+const MANIFEST_RECORD_BYTES: u64 = 64 + 7 * 8 + 4;
+const MAX_PREFIX_TOKENS: u64 = 1 << 22;
+const FOREIGN: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    metadata: [u64; 6],
+}
+
+impl From<fs::Metadata> for FileStamp {
+    fn from(m: fs::Metadata) -> Self {
+        Self {
+            size: m.len(),
+            metadata: [
+                m.dev(),
+                m.ino(),
+                m.mtime() as u64,
+                m.mtime_nsec() as u64,
+                m.ctime() as u64,
+                m.ctime_nsec() as u64,
+            ],
+        }
+    }
+}
+
+type Manifest = HashMap<String, (FileStamp, Option<Vec<u32>>)>;
+
+fn manifest_path(dir: &Path, identity: &str) -> PathBuf {
+    order_path(dir, identity).with_extension("manifest")
+}
+
+fn read_bytes<const N: usize>(r: &mut dyn Read) -> std::io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    r.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 64
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn read_manifest(path: &Path) -> Option<Manifest> {
+    let file = open_regular(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let len = metadata.len();
+    if !(80..=MANIFEST_LIMIT).contains(&len) {
+        return None;
+    }
+    let mut file = BufReader::new(file);
+    let mut r = CheckedReader {
+        r: &mut file,
+        left: len - 8,
+        sum: Check64::default(),
+    };
+    if &read_bytes::<8>(&mut r).ok()? != MANIFEST_MAGIC
+        || read_bytes::<64>(&mut r).ok()? != path.file_stem()?.as_encoded_bytes()
+    {
+        return None;
+    }
+    let mut records = HashMap::new();
+    while r.left > 0 {
+        let key = String::from_utf8(read_bytes::<64>(&mut r).ok()?.into()).ok()?;
+        if !valid_key(&key) {
+            return None;
+        }
+        let size = u64::from_le_bytes(read_bytes(&mut r).ok()?);
+        let mut metadata = [0; 6];
+        for field in &mut metadata {
+            *field = u64::from_le_bytes(read_bytes(&mut r).ok()?);
+        }
+        let nt = u32::from_le_bytes(read_bytes(&mut r).ok()?);
+        let tokens = if nt == FOREIGN {
+            None
+        } else {
+            let nt = u64::from(nt);
+            if nt > MAX_PREFIX_TOKENS || nt * 4 > r.left || nt * 4 > size {
+                return None;
+            }
+            let mut tokens = Vec::with_capacity(nt as usize);
+            let mut bytes = [[0; 4]; 1024];
+            while tokens.len() < nt as usize {
+                let take = bytes.len().min(nt as usize - tokens.len());
+                let chunk = &mut bytes[..take];
+                r.read_exact(chunk.as_flattened_mut()).ok()?;
+                tokens.extend(chunk.iter().copied().map(u32::from_le_bytes));
+            }
+            Some(tokens)
+        };
+        if records
+            .insert(key, (FileStamp { size, metadata }, tokens))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    (r.sum.finish() == u64::from_le_bytes(read_bytes(&mut file).ok()?)
+        && file.fill_buf().ok()?.is_empty())
+    .then_some(records)
+}
+
+fn write_manifest(path: &Path, entries: &[Entry], foreign: &HashMap<String, FileStamp>) {
+    let dir = path.parent().unwrap();
+    let write = || -> std::io::Result<()> {
+        let mut f = pending_file(dir, "manifest")?;
+        let mut w = BufWriter::new(f.as_file_mut());
+        let mut checked = CheckedWriter {
+            w: &mut w,
+            sum: Check64::default(),
+        };
+        checked.write_all(MANIFEST_MAGIC)?;
+        checked.write_all(path.file_stem().unwrap().as_encoded_bytes())?;
+        let mut record =
+            |key: &str, stamp: FileStamp, tokens: Option<&[u32]>| -> std::io::Result<()> {
+                let nt = tokens.map_or(FOREIGN, |ts| ts.len() as u32);
+                let tokens = tokens.unwrap_or_default();
+                if checked.sum.len + MANIFEST_RECORD_BYTES + tokens.len() as u64 * 4 + 8
+                    > MANIFEST_LIMIT
+                {
+                    return Err(std::io::Error::other("prefix manifest size limit"));
+                }
+                checked.write_all(key.as_bytes())?;
+                checked.write_all(&stamp.size.to_le_bytes())?;
+                for field in stamp.metadata {
+                    checked.write_all(&field.to_le_bytes())?;
+                }
+                checked.write_all(&nt.to_le_bytes())?;
+                let mut bytes = [[0; 4]; 1024];
+                for chunk in tokens.chunks(bytes.len()) {
+                    for (dst, token) in bytes.iter_mut().zip(chunk) {
+                        *dst = token.to_le_bytes();
+                    }
+                    checked.write_all(bytes[..chunk.len()].as_flattened())?;
+                }
+                Ok(())
+            };
+        for entry in entries {
+            if let Some(stamp) = entry
+                .stamp
+                .filter(|_| entry.tokens.len() as u64 <= MAX_PREFIX_TOKENS)
+            {
+                record(&entry.key, stamp, Some(&entry.tokens))?;
+            }
+        }
+        if !foreign.is_empty() {
+            let owned: HashSet<_> = entries.iter().map(|e| &e.key).collect();
+            for (key, stamp) in foreign {
+                if !owned.contains(key) {
+                    record(key, *stamp, None)?;
+                }
+            }
+        }
+        let sum = checked.sum.finish();
+        w.write_all(&sum.to_le_bytes())?;
+        w.into_inner()?.sync_all()?;
+        f.persist(path)?;
+        fsync_dir(dir);
+        Ok(())
+    };
+    // The .bin files remain authoritative if the index cannot be published.
+    let _ = write();
 }
 
 pub struct PrefixStore {
@@ -479,6 +662,7 @@ pub struct PrefixStore {
     pub mem_available: fn() -> Option<u64>,
     identity: String,
     entries: Arc<Mutex<Vec<Entry>>>,
+    foreign: Arc<HashMap<String, FileStamp>>,
     in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
     writers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -491,7 +675,11 @@ pub struct Loaded {
 
 /// fsync a directory (after a rename into it), best effort.
 fn fsync_dir(p: &Path) {
-    if let Ok(f) = fs::File::open(p) {
+    if let Ok(f) = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(p)
+    {
         let _ = f.sync_all();
     }
 }
@@ -506,8 +694,18 @@ impl PrefixStore {
         min_tokens: usize,
     ) -> Result<PrefixStore, String> {
         fs::create_dir_all(dir).map_err(|e| format!("prefix store {}: {e}", dir.display()))?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let root = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+            .map_err(|e| format!("prefix store {}: {e}", dir.display()))?;
+        let _ = root.set_permissions(fs::Permissions::from_mode(0o700));
+        let manifest_path = manifest_path(dir, &identity);
+        let manifest = read_manifest(&manifest_path);
+        let mut refresh = manifest.is_none();
+        let mut manifest = manifest.unwrap_or_default();
         let mut entries = Vec::new();
+        let mut foreign = HashMap::new();
         for de in fs::read_dir(dir)
             .map_err(|e| format!("prefix store {}: {e}", dir.display()))?
             .flatten()
@@ -517,8 +715,7 @@ impl PrefixStore {
                 Some("pending") => {
                     // only stale ones: a fresh .pending may be another server's write in progress
                     // in a shared directory (W4-4 c)
-                    let stale = fs::metadata(&p)
-                        .ok()
+                    let stale = regular_metadata(&p)
                         .and_then(|m| m.modified().ok())
                         .and_then(|t| t.elapsed().ok())
                         .map(|a| a.as_secs() > 600)
@@ -528,21 +725,38 @@ impl PrefixStore {
                     }
                 }
                 Some("bin") => {
-                    if let Ok(Some(t)) = read_header(&p, &identity) {
-                        let key = p.file_stem().unwrap().to_string_lossy().into_owned();
-                        if key == entry_key(&identity, &t) {
-                            entries.push(Entry {
-                                seq: 0,
-                                key,
-                                tokens: t,
-                            });
-                        }
+                    let Some(key) = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .filter(|key| valid_key(key))
+                    else {
+                        continue;
+                    };
+                    let cached = manifest.remove(key).filter(|(stamp, _)| {
+                        regular_metadata(&p).is_some_and(|m| FileStamp::from(m) == *stamp)
+                    });
+                    let Some((stamp, tokens)) = cached.or_else(|| {
+                        refresh = true;
+                        let (stamp, tokens) = read_header(&p, &identity).ok()?;
+                        Some((stamp, tokens.filter(|t| key == entry_key(&identity, t))))
+                    }) else {
+                        continue;
+                    };
+                    if let Some(tokens) = tokens {
+                        entries.push(Entry {
+                            seq: 0,
+                            key: key.to_owned(),
+                            tokens,
+                            stamp: Some(stamp),
+                        });
+                    } else {
+                        foreign.insert(key.to_owned(), stamp);
                     }
                 }
                 _ => {}
             }
         }
-        if let Ok(f) = fs::File::open(order_path(dir, &identity)) {
+        if let Ok(f) = open_regular(&order_path(dir, &identity)) {
             use std::io::Read;
             let mut order = String::new();
             if f.take(16 << 20).read_to_string(&mut order).is_ok() {
@@ -566,21 +780,35 @@ impl PrefixStore {
             mem_available: proc_mem_available,
             identity,
             entries: Arc::new(Mutex::new(entries)),
+            foreign: Arc::new(foreign),
             in_flight: Arc::new(Mutex::new(std::collections::HashSet::new())),
             writers: Vec::new(),
         };
-        prune(&st.dir, st.max_bytes, None, &st.entries);
+        if prune(&st.dir, st.max_bytes, None, &st.entries) || refresh || !manifest.is_empty() {
+            st.refresh_manifest();
+        }
         Ok(st)
+    }
+
+    fn refresh_manifest(&self) {
+        let entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        write_manifest(
+            &manifest_path(&self.dir, &self.identity),
+            &entries,
+            &self.foreign,
+        );
     }
 
     /// Delete this store's entries not used for `ttl` (file mtime; a load touches it). Other
     /// identities' files in the same directory are never touched (W4-4 c). Returns how many.
     pub fn prune_older_than(&mut self, ttl: std::time::Duration) -> usize {
+        // Writers publish a manifest with their own snapshot of foreign keys.
+        // Join before taking the entries lock or changing that snapshot.
+        self.flush();
         let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
         let mut gone = 0;
         let older = |p: &Path| {
-            fs::metadata(p)
-                .ok()
+            regular_metadata(p)
                 .and_then(|m| m.modified().ok())
                 .and_then(|t| t.elapsed().ok())
                 .map(|a| a > ttl)
@@ -621,6 +849,12 @@ impl PrefixStore {
                 }
             }
         }
+        if gone > 0 {
+            // The sweep may have removed foreign entries as well.
+            Arc::make_mut(&mut self.foreign)
+                .retain(|key, _| regular_metadata(&self.dir.join(format!("{key}.bin"))).is_some());
+            self.refresh_manifest();
+        }
         gone
     }
 
@@ -638,7 +872,12 @@ impl PrefixStore {
                 true
             }
         });
-        before - es.len()
+        let gone = before - es.len();
+        drop(es);
+        if gone > 0 {
+            self.refresh_manifest();
+        }
+        gone
     }
 
     /// FLASH-PREFIX-2: may an entry of about `entry_bytes` be built and written now? False when a floor is set and
@@ -719,8 +958,8 @@ impl PrefixStore {
         let t0 = std::time::Instant::now();
         let key = entry_key(&self.identity, &prompt[..n]);
         let path = self.dir.join(format!("{key}.bin"));
-        let r = (|| -> Result<(), String> {
-            let f = fs::File::open(&path).map_err(|e| e.to_string())?;
+        let r = (|| -> Result<fs::File, String> {
+            let f = open_regular(&path).map_err(|e| e.to_string())?;
             let file_len = f.metadata().map_err(|e| e.to_string())?.len();
             let mut r = BufReader::with_capacity(4 << 20, f);
             let (toks, check) = read_header_v(&mut r, &self.identity, file_len)
@@ -761,19 +1000,16 @@ impl PrefixStore {
                 return Err("trailing bytes".into());
             }
             drop_pages(r.get_ref());
-            Ok(())
+            Ok(r.into_inner())
         })();
         match r {
-            Ok(()) => {
-                if let Ok(f) = fs::File::options().write(true).open(&path) {
-                    let _ = f.set_modified(SystemTime::now());
+            Ok(f) => {
+                let _ = f.set_modified(SystemTime::now());
+                let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = entries.iter_mut().find(|e| e.key == key) {
+                    entry.stamp = f.metadata().ok().map(FileStamp::from);
                 }
-                let _ = record_access(
-                    &self.dir,
-                    &self.identity,
-                    &mut self.entries.lock().unwrap_or_else(|p| p.into_inner()),
-                    &key,
-                );
+                let _ = record_access(&self.dir, &self.identity, &mut entries, &key);
                 Ok(Loaded {
                     n,
                     ms: t0.elapsed().as_secs_f64() * 1e3,
@@ -785,6 +1021,7 @@ impl PrefixStore {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
                     .retain(|x| x.key != key);
+                self.refresh_manifest();
                 Err(format!("prefix store: {}: {e}", path.display()))
             }
         }
@@ -800,10 +1037,11 @@ impl PrefixStore {
                 return; // already being written in the background
             }
         }
-        let (dir, identity, entries, in_flight, max_bytes) = (
+        let (dir, identity, entries, foreign, in_flight, max_bytes) = (
             self.dir.clone(),
             self.identity.clone(),
             self.entries.clone(),
+            self.foreign.clone(),
             self.in_flight.clone(),
             self.max_bytes,
         );
@@ -824,16 +1062,9 @@ impl PrefixStore {
                 set: in_flight,
                 key: key.clone(),
             };
-            let pending = dir.join(format!("{key}.pending"));
             let fin = dir.join(format!("{key}.bin"));
-            let w = (|| -> std::io::Result<()> {
-                let f = fs::File::options()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .mode(0o600)
-                    .open(&pending)?;
-                let mut w = BufWriter::with_capacity(4 << 20, f);
+            let w = (|| -> std::io::Result<Option<FileStamp>> {
+                let mut w = BufWriter::with_capacity(4 << 20, pending_file(&dir, &key)?);
                 w.write_all(MAGIC2)?;
                 w.write_all(&(identity.len() as u32).to_le_bytes())?;
                 w.write_all(identity.as_bytes())?;
@@ -842,31 +1073,33 @@ impl PrefixStore {
                 w.write_all(&(state.len() as u64).to_le_bytes())?;
                 w.write_all(&check64(&state).to_le_bytes())?;
                 w.write_all(&state)?;
-                let f = w.into_inner().map_err(|e| e.into_error())?;
-                f.sync_all()?;
-                drop_pages(&f);
-                fs::rename(&pending, &fin)?;
+                let pending = w.into_inner().map_err(|e| e.into_error())?;
+                pending.as_file().sync_all()?;
+                drop_pages(pending.as_file());
+                let f = pending.persist(&fin)?;
                 fsync_dir(&dir); // audit v0.1.2 N5: the rename itself survives a power cut
-                Ok(())
+                Ok(f.metadata().ok().map(FileStamp::from))
             })();
             match w {
-                Ok(()) => {
+                Ok(stamp) => {
                     let mut es = entries.lock().unwrap_or_else(|p| p.into_inner());
-                    if !es.iter().any(|e| e.key == key) {
+                    if let Some(entry) = es.iter_mut().find(|e| e.key == key) {
+                        entry.stamp = stamp;
+                    } else {
                         es.push(Entry {
                             seq: 0,
                             key: key.clone(),
                             tokens,
+                            stamp,
                         });
                     }
                     let _ = record_access(&dir, &identity, &mut es, &key);
                     drop(es);
                     prune(&dir, max_bytes, Some(&key), &entries);
+                    let es = entries.lock().unwrap_or_else(|p| p.into_inner());
+                    write_manifest(&manifest_path(&dir, &identity), &es, &foreign);
                 }
-                Err(e) => {
-                    let _ = fs::remove_file(&pending);
-                    eprintln!("oxe-server: prefix store write failed: {e}");
-                }
+                Err(e) => eprintln!("oxe-server: prefix store write failed: {e}"),
             }
         });
         self.writers.push(h);
@@ -884,18 +1117,11 @@ impl PrefixStore {
     ) -> Result<u64, String> {
         use std::io::{Seek, SeekFrom};
         let key = entry_key(&self.identity, tokens);
-        let pending = self.dir.join(format!("{key}.pending"));
         let fin = self.dir.join(format!("{key}.bin"));
         let hdr = header_len(&self.identity, tokens.len()).ok_or("header size overflow")?;
-        let r = (|| -> Result<u64, String> {
+        let (len, stamp) = (|| -> Result<(u64, Option<FileStamp>), String> {
             let io = |e: std::io::Error| e.to_string();
-            let f = fs::File::options()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .mode(0o600)
-                .open(&pending)
-                .map_err(io)?;
+            let (f, pending) = pending_file(&self.dir, &key).map_err(io)?.into_parts();
             let mut w = BufWriter::with_capacity(4 << 20, DropBehind { f, off: 0, done: 0 });
             w.write_all(MAGIC2).map_err(io)?;
             w.write_all(&(self.identity.len() as u32).to_le_bytes())
@@ -917,30 +1143,27 @@ impl PrefixStore {
             f.write_all(&sum.to_le_bytes()).map_err(io)?;
             f.sync_all().map_err(io)?;
             drop_pages(&f);
-            fs::rename(&pending, &fin).map_err(io)?;
+            pending.persist(&fin).map_err(|e| io(e.error))?;
             fsync_dir(&self.dir); // audit v0.1.2 N5
-            Ok(len)
-        })();
-        match r {
-            Ok(len) => {
-                let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-                if !es.iter().any(|e| e.key == key) {
-                    es.push(Entry {
-                        seq: 0,
-                        key: key.clone(),
-                        tokens: tokens.to_vec(),
-                    });
-                }
-                let _ = record_access(&self.dir, &self.identity, &mut es, &key);
-                drop(es);
-                prune(&self.dir, self.max_bytes, Some(&key), &self.entries);
-                Ok(len)
-            }
-            Err(e) => {
-                let _ = fs::remove_file(&pending);
-                Err(format!("prefix store stream write: {e}"))
-            }
+            Ok((len, f.metadata().ok().map(FileStamp::from)))
+        })()
+        .map_err(|e| format!("prefix store stream write: {e}"))?;
+        let mut es = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = es.iter_mut().find(|e| e.key == key) {
+            entry.stamp = stamp;
+        } else {
+            es.push(Entry {
+                seq: 0,
+                key: key.clone(),
+                tokens: tokens.to_vec(),
+                stamp,
+            });
         }
+        let _ = record_access(&self.dir, &self.identity, &mut es, &key);
+        drop(es);
+        prune(&self.dir, self.max_bytes, Some(&key), &self.entries);
+        self.refresh_manifest();
+        Ok(len)
     }
 
     /// Wait for background writes (tests, shutdown).
@@ -959,11 +1182,19 @@ fn entry_key(identity: &str, tokens: &[u32]) -> String {
     s.hex()
 }
 
-fn read_header(p: &Path, identity: &str) -> std::io::Result<Option<Vec<u32>>> {
-    let f = fs::File::open(p)?;
-    let len = f.metadata()?.len();
+fn read_header(p: &Path, identity: &str) -> std::io::Result<(FileStamp, Option<Vec<u32>>)> {
+    let f = open_regular(p)?;
+    let stamp = FileStamp::from(f.metadata()?);
     let mut r = BufReader::new(f);
-    Ok(read_header_v(&mut r, identity, len)?.map(|h| h.0))
+    let tokens = match read_header_v(&mut r, identity, stamp.size) {
+        Ok(header) => header.map(|h| h.0),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => None,
+        Err(e) => return Err(e),
+    };
+    if FileStamp::from(r.get_ref().metadata()?) != stamp {
+        return Err(std::io::Error::other("prefix file changed during indexing"));
+    }
+    Ok((stamp, tokens))
 }
 
 /// Bytes of an `OXEPFX02` header (magic .. checksum) for `identity` and `n_tokens` tokens.
@@ -976,7 +1207,7 @@ fn header_len(identity: &str, n_tokens: usize) -> Option<u64> {
 /// Header of an entry: Some(tokens) if it belongs to `identity`.
 /// The identity string of an entry file (magic checked), whatever identity it has.
 fn read_identity(p: &Path) -> Option<String> {
-    let mut r = BufReader::new(fs::File::open(p).ok()?);
+    let mut r = BufReader::new(open_regular(p).ok()?);
     let mut m = [0u8; 8];
     r.read_exact(&mut m).ok()?;
     if &m != MAGIC && &m != MAGIC2 {
@@ -1027,7 +1258,7 @@ fn read_header_v(
     let mut u8b = [0u8; 8];
     r.read_exact(&mut u8b)?;
     let nt = u64::from_le_bytes(u8b);
-    if nt > 1 << 22 || nt.checked_mul(4).is_none_or(|b| b > file_len) {
+    if nt > MAX_PREFIX_TOKENS || nt.checked_mul(4).is_none_or(|b| b > file_len) {
         return Ok(None);
     }
     let nt = nt as usize;
@@ -1054,13 +1285,14 @@ fn read_header_v(
 /// indexed under this store's identity (header magic + identity checked at open, or written by
 /// it) are counted or deleted: a directory shared with another model or engine is left alone
 /// (W4-4 c), so the cap is per identity.
-fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Entry>>) {
+fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Entry>>) -> bool {
     let mut entries = entries.lock().unwrap_or_else(|p| p.into_inner());
+    let before = entries.len();
     let mut files: Vec<_> = entries
         .iter()
         .filter_map(|e| {
             let path = dir.join(format!("{}.bin", e.key));
-            Some((e.seq, path.metadata().ok()?.len(), path))
+            Some((e.seq, regular_metadata(&path)?.len(), path))
         })
         .collect();
     let mut total: u64 = files.iter().map(|f| f.1).sum();
@@ -1078,6 +1310,7 @@ fn prune(dir: &Path, max_bytes: u64, keep: Option<&str>, entries: &Mutex<Vec<Ent
             entries.retain(|e| e.key != stem);
         }
     }
+    entries.len() != before
 }
 
 /// The directory of `file` when `dir` lies inside it (both canonicalized; `dir` may not exist
@@ -1168,6 +1401,242 @@ mod v055_prefix_sam_tests {
     use super::*;
     use crate::engine::StubEngine;
     use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+
+    #[test]
+    fn executable_identity_follows_a_versioned_link_but_cache_opens_refuse_it() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let release = root.path().join("lib/oxe/v1");
+        fs::create_dir(&bin).unwrap();
+        fs::create_dir_all(&release).unwrap();
+        let target = release.join("oxe-server");
+        let link = bin.join("oxe-server");
+        fs::write(&target, b"versioned executable").unwrap();
+        std::os::unix::fs::symlink("../lib/oxe/v1/oxe-server", &link).unwrap();
+
+        assert_eq!(
+            sha256_file(&link).unwrap(),
+            sha256_hex(b"versioned executable")
+        );
+        assert!(open_regular(&link).is_err());
+        assert!(sha256_file(&release).is_err());
+    }
+
+    #[test]
+    fn ignores_symlinked_cache_files_and_leaves_pending_links_untouched() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = || PrefixStore::open(path, "fixture".into(), 1 << 20, 1).unwrap();
+        let mut store = open();
+        let tokens = [7; 16];
+        let key = entry_key("fixture", &tokens);
+        store.save_stream(&tokens, &mut |_| Ok(())).unwrap();
+        for file in [
+            path.join(format!("{key}.bin")),
+            manifest_path(path, "fixture"),
+            order_path(path, "fixture"),
+        ] {
+            let target = file.with_extension(format!(
+                "{}-target",
+                file.extension().unwrap().to_str().unwrap()
+            ));
+            fs::rename(&file, &target).unwrap();
+            symlink(target, &file).unwrap();
+            assert!(open_regular(&file).is_err());
+            assert!(regular_metadata(&file).is_none());
+        }
+        assert!(read_manifest(&manifest_path(path, "fixture")).is_none());
+        assert!(!open().contains(&tokens));
+        let mut engine = StubEngine::new(1024, 256, 255, vec![]);
+        assert!(store.load(&mut engine, &tokens, tokens.len()).is_err());
+        let pending = path.join(format!("{key}.pending"));
+        let target = path.join("outside");
+        fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, &pending).unwrap();
+        store.save_stream(&tokens, &mut |_| Ok(())).unwrap();
+        store.save_async(tokens.to_vec(), vec![0; 16]);
+        store.flush();
+        assert!(open().contains(&tokens));
+        assert_eq!(fs::read(target).unwrap(), b"unchanged");
+        assert!(pending.is_symlink());
+    }
+
+    #[test]
+    fn recent_abandoned_pending_files_do_not_block_either_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = || PrefixStore::open(path, "fixture".into(), 1 << 20, 1).unwrap();
+        let tokens = [7; 16];
+        let key = entry_key("fixture", &tokens);
+        let legacy = path.join(format!("{key}.pending"));
+        fs::write(&legacy, b"partial").unwrap();
+        // Simulate a crash after creation, before the temporary file is renamed.
+        let (mut file, abandoned) = pending_file(path, &key).unwrap().keep().unwrap();
+        file.write_all(b"partial").unwrap();
+        drop(file);
+        let mut engine = StubEngine::new(1024, 256, 255, vec![]);
+        engine.prefill(&tokens).unwrap();
+        let state = engine.save_state_vec().unwrap();
+        for background in [false, true] {
+            let mut store = open();
+            assert!(!store.contains(&tokens));
+            if background {
+                store.save_async(tokens.to_vec(), state.clone());
+                store.flush();
+            } else {
+                store
+                    .save_stream(&tokens, &mut |w| {
+                        w.write_all(&state).map_err(|e| e.to_string())
+                    })
+                    .unwrap();
+            }
+            engine.reset();
+            open().load(&mut engine, &tokens, tokens.len()).unwrap();
+            assert_eq!(fs::read(&legacy).unwrap(), b"partial");
+            assert_eq!(fs::read(&abandoned).unwrap(), b"partial");
+            fs::remove_file(path.join(format!("{key}.bin"))).unwrap();
+        }
+        assert!(open()
+            .save_stream(&tokens, &mut |_| Err("cancelled".into()))
+            .is_err());
+        let pending = || {
+            fs::read_dir(path)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.path().extension().is_some_and(|x| x == "pending"))
+                .count()
+        };
+        assert_eq!(pending(), 2);
+        for file in [&legacy, &abandoned] {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+        drop(open());
+        assert_eq!(pending(), 0);
+    }
+
+    #[test]
+    fn ttl_sweep_joins_writers_before_removing_old_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = |id: &str| PrefixStore::open(path, id.into(), 1 << 20, 1).unwrap();
+        let old = "model=test server=old";
+        let new = "model=test server=new";
+        open(old).save_stream(&[1], &mut |_| Ok(())).unwrap();
+        let key = entry_key(old, &[1]);
+        fs::File::options()
+            .write(true)
+            .open(path.join(format!("{key}.bin")))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .unwrap();
+        let mut store = open(new);
+        assert!(store.foreign.contains_key(&key));
+        store.save_async(vec![2], vec![3]);
+        assert_eq!(
+            store.prune_older_than(std::time::Duration::from_secs(60)),
+            1
+        );
+        assert!(store.writers.is_empty());
+        let manifest = read_manifest(&manifest_path(path, new)).unwrap();
+        assert!(!manifest.contains_key(&key));
+        assert!(manifest.contains_key(&entry_key(new, &[2])));
+    }
+
+    #[test]
+    fn manifest_indexes_cold_legacy_and_streamed_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = |id: &str| PrefixStore::open(path, id.into(), 1 << 20, 1).unwrap();
+        let legacy = vec![1; 32];
+        let legacy_key = entry_key("fixture", &legacy);
+        let mut bytes = MAGIC.to_vec();
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(b"fixture");
+        bytes.extend(32u64.to_le_bytes());
+        bytes.extend(tokens_bytes(&legacy));
+        fs::write(path.join(format!("{legacy_key}.bin")), &bytes).unwrap();
+        open("foreign")
+            .save_stream(&[3; 16], &mut |_| Ok(()))
+            .unwrap();
+        let mut store = open("fixture");
+        assert!(store.contains(&legacy));
+        store.save_stream(&[2; 32], &mut |_| Ok(())).unwrap();
+        let manifest = manifest_path(path, "fixture");
+        let records = read_manifest(&manifest).unwrap();
+        assert_eq!(records[&legacy_key].1.as_ref(), Some(&legacy));
+        assert!(records[&entry_key("foreign", &[3; 16])].1.is_none());
+        let file = fs::File::open(&manifest).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let reopened = open("fixture");
+        assert_eq!(reopened.n_entries(), 2);
+        assert_eq!(reopened.best(&[2; 32], 32), Some(32));
+        assert_eq!(
+            manifest.metadata().unwrap().modified().unwrap(),
+            SystemTime::UNIX_EPOCH
+        );
+        assert_eq!(
+            fs::read(path.join(format!("{legacy_key}.bin"))).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
+    fn manifest_rebuilds_missing_stale_and_disappeared_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let identity = "fixture";
+        let open = || PrefixStore::open(path, identity.into(), 1 << 20, 1).unwrap();
+        let mut store = open();
+        let tokens = [7; 16];
+        store.save_async(tokens.to_vec(), vec![0; 32]);
+        store.flush();
+        let manifest = manifest_path(path, identity);
+        fs::remove_file(&manifest).unwrap();
+        assert!(open().contains(&tokens));
+        let key = entry_key(identity, &tokens);
+        let bin = path.join(format!("{key}.bin"));
+        let file = fs::File::options().write(true).open(&bin).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let stale = read_manifest(&manifest).unwrap()[&key].0;
+        assert_ne!(stale, FileStamp::from(file.metadata().unwrap()));
+        assert!(open().contains(&tokens));
+        assert_eq!(
+            read_manifest(&manifest).unwrap()[&key].0,
+            FileStamp::from(file.metadata().unwrap())
+        );
+
+        file.set_len(16).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        assert!(!open().contains(&tokens));
+        let (stamp, tokens) = read_manifest(&manifest).unwrap().remove(&key).unwrap();
+        assert_eq!(stamp.size, 16);
+        assert!(tokens.is_none());
+        fs::remove_file(bin).unwrap();
+        assert_eq!(open().n_entries(), 0);
+        assert!(read_manifest(&manifest).unwrap().is_empty());
+    }
+
+    #[test]
+    fn manifest_recovers_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let open = || PrefixStore::open(path, "fixture".into(), 1 << 20, 1).unwrap();
+        let tokens = [7; 16];
+        open().save_stream(&tokens, &mut |_| Ok(())).unwrap();
+        let manifest = manifest_path(path, "fixture");
+        let mut bytes = fs::read(&manifest).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&manifest, bytes).unwrap();
+        assert!(read_manifest(&manifest).is_none());
+        assert!(open().contains(&tokens));
+        assert!(read_manifest(&manifest).is_some());
+    }
 
     #[test]
     fn logical_lru_process_restart() {

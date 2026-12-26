@@ -3392,18 +3392,21 @@ fn format_qwen4_state_id_prefix(
 // Server cancellation groups can contain multiple ubatches. The NPU
 // dense-causal attention test and hybrid MoE routing histogram both
 // depend on the *graph* width. Keep the same passes for ub=2048/4096.
-fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chunks<'_, u32> {
+fn graph_width(npu: bool, strict_w4a8: bool) -> usize {
     // Preserve the strict numerical schedule of mixed servers. Even with
     // routed W4A8 blocked, widening these passes changes greedy IDs on
     // device prefill. The last partial pass can also cross the dense cutoff.
-    let width = if strict_w4a8 {
+    if strict_w4a8 {
         63
     } else if npu {
         2048
     } else {
-        tokens.len().max(1)
-    };
-    tokens.chunks(width)
+        usize::MAX
+    }
+}
+
+fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chunks<'_, u32> {
+    tokens.chunks(graph_width(npu, strict_w4a8))
 }
 
 pub struct Qwen4Engine {
@@ -4870,6 +4873,16 @@ impl Qwen4Engine {
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) fn cold_resident_prompt(&self, rows: usize) -> bool {
+        (rows <= 6144 || self.admission.resident)
+            && (128..=qwen4exp::qwen4_experts::metal_chain_limit()).contains(&rows)
+            && (rows <= 16384
+                || self.segmented
+                || qwen4exp::qwen4_experts::metal_chain_limit() == 24576)
+            && qwen4exp::qwen4_experts::metal_qwen_enabled()
+    }
+
     fn use_metal_steps(&self) -> bool {
         self.admission.step
             && self
@@ -5071,6 +5084,26 @@ impl Qwen4Engine {
         result
     }
 
+    // Both the primary and joining graphs borrow the same boxed device. Keep the
+    // lease scoped to one synchronous graph pass, including early error exits.
+    #[cfg(feature = "flash-npu")]
+    fn prefill_lease<'a>(
+        npu: Option<&'a qwen4exp::npu_prefill::Qwen4NpuPrefill>,
+        experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>,
+        rows: usize,
+    ) -> Option<qwen4exp::npu_prefill::PrefillHmxLeaseGuard<'a>> {
+        npu.map(|n| {
+            let stream_tokens = if rows >= qwen4exp::npu_prefill::PREFILL_STREAM_MIN
+                && experts.is_some_and(|e| e.supports_auto_prefill_stream())
+            {
+                rows
+            } else {
+                0
+            };
+            n.begin_prefill_lease(stream_tokens)
+        })
+    }
+
     fn prefill_pass(
         &mut self,
         tokens: &[u32],
@@ -5098,19 +5131,8 @@ impl Qwen4Engine {
         let ids = tokens.iter().map(|&t| t as i32).collect::<Vec<_>>();
         let n_threads = active_threads(ids.len(), self.threads, self.threads_prompt);
         #[cfg(feature = "flash-npu")]
-        let _npu_lease = self._npu.as_deref().map(|n| {
-            let stream_tokens = if tokens.len() >= qwen4exp::npu_prefill::PREFILL_STREAM_MIN
-                && self
-                    ._experts
-                    .as_ref()
-                    .is_some_and(|e| e.supports_auto_prefill_stream())
-            {
-                tokens.len()
-            } else {
-                0
-            };
-            n.begin_prefill_lease(stream_tokens)
-        });
+        let _npu_lease =
+            Self::prefill_lease(self._npu.as_deref(), self._experts.as_deref(), ids.len());
         if let Some(m) = &mut self.mtp {
             if m.synced {
                 let pos0 = self.ctx.pos();
@@ -6676,6 +6698,14 @@ impl Qwen4Engine {
         if let Some(req) = self.extent.as_mut() {
             req.commit(n_active, &path[..commit_m], &argmaxes);
         }
+        // Externally supplied linear blocks are attributed by the caller.
+        if triple.is_none() {
+            if used_sam {
+                crate::telemetry::sam(n_draft as u64, accepted as u64);
+            } else {
+                crate::telemetry::dflash2(n_draft as u64, accepted as u64);
+            }
+        }
         self.spec_drafted += n_draft as u64;
         self.spec_accepted += accepted as u64;
 
@@ -8127,6 +8157,19 @@ impl Qwen4Engine {
             self.spec_times.0 += (tv - start).as_secs_f64();
             self.spec_times.1 += tv.elapsed().as_secs_f64();
         }
+        if triple.is_none() {
+            // A prompt-copy branch can share the root with a neural sibling.
+            let copied = pl_branch_len.min(n_drafts);
+            let hits = if commit_m > 1 && path[1] == 1 {
+                accepted.min(copied)
+            } else {
+                0
+            };
+            crate::telemetry::sam(copied as u64, hits as u64);
+            if ran_mtp_root {
+                crate::telemetry::mtp((n_drafts - copied) as u64, (accepted - hits) as u64);
+            }
+        }
         self.spec_drafted += n_drafts as u64;
         self.spec_accepted += accepted as u64;
         if pruned {
@@ -8476,6 +8519,25 @@ impl Qwen4Engine {
 }
 
 impl Engine for Qwen4Engine {
+    fn hardware_probe(&self) -> Option<crate::engine::HardwareProbe> {
+        use oxe_control::status::{ExpertResidency, MoeCoverage};
+        let monitor = self._experts.as_ref()?.monitor();
+        Some(Box::new(move |runtime| {
+            let (resident, all_warm, layers) = monitor.residency();
+            let w4a8_layers = monitor.w4a8_layers();
+            runtime.experts = Some(ExpertResidency {
+                resident,
+                total: qwen4exp::qwen4_experts::EXPERTS,
+                all_warm,
+                layers,
+            });
+            runtime.moe = Some(MoeCoverage {
+                w4a8_layers,
+                native_cpu_layers: layers.saturating_sub(w4a8_layers),
+            });
+        }))
+    }
+
     fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
         std::mem::swap(&mut self.draft_round, round);
     }
@@ -8959,13 +9021,7 @@ impl Engine for Qwen4Engine {
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn strict_resident_prompt(&self, rows: usize) -> bool {
-        self.ctx.pos() == 0
-            && (rows <= 6144 || self.admission.resident)
-            && (128..=qwen4exp::qwen4_experts::metal_chain_limit()).contains(&rows)
-            && (rows <= 16384
-                || self.segmented
-                || qwen4exp::qwen4_experts::metal_chain_limit() == 24576)
-            && qwen4exp::qwen4_experts::metal_qwen_enabled()
+        self.ctx.pos() == 0 && self.cold_resident_prompt(rows)
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
