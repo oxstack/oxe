@@ -1170,9 +1170,7 @@ fn main() {
 
                     if multimodal
                         || mtp_head.is_some()
-                        || kv_quant
-                            .as_deref()
-                            .is_some_and(|s| !matches!(s, "q4_0" | "tq4"))
+                        || kv_quant.as_deref().is_some_and(|s| s != "q4_0")
                     {
                         eprintln!("FITQ inference requires text serving and the native KV layout");
                         std::process::exit(2);
