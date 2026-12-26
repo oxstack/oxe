@@ -835,11 +835,29 @@ kernel void step_argmax(device const float *x,device uint *ids,device const uint
     }
 }
 kernel void step_reset(device uint *counts,uint i [[thread_position_in_grid]]) { counts[i]=0; }
-kernel void step_indices(device const float4 *q,device const half4 *k,device uint *mask,
-                        device uint *storage,device const StepPath *paths,device const half4 *pools,
-                        constant uint2 &indexing,uint t [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+// Distribute the independent pool scores across the GPU. Each SIMD group
+// still reduces a single pool with the original lane and head order.
+kernel void step_pool_scores(device const float4 *q,device const half4 *k,device uint *storage,
+                             device const StepPath *paths,device const half4 *pools,
+                             constant uint2 &indexing,uint2 group [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    uint t=group.y, i=group.x*8+tid/32, lane=tid%32;
     auto path=paths+t;
-    uint base=indexing.x, end=base+path->depth+1;
+    uint base=indexing.x, n=(base+path->depth+1)/4;
+    if(n<=512 || i>=n) return;
+    float4 dots=0;
+    float4 key=indexing.y && i>=base/4 ?
+        float4(pools[path->node[4*i+3-base]*32+lane]) : float4(k[i*32+lane]);
+    for(uint h=0;h<4;++h) dots[h]=dot(key,q[t*128+h*32+lane]);
+    dots=max(simd_sum(dots),float4(0.f));
+    if(!lane) storage[t*16384+i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
+}
+
+kernel void step_indices(device uint *mask,device const uint *storage,device const StepPath *paths,
+                         constant uint &base,uint t [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    auto path=paths+t;
+    uint end=base+path->depth+1;
     uint n=end/4, ntail=end%4;
     mask+=2052*t;
     if(!tid) mask[0]=4*min(n,512u)+ntail;
@@ -848,23 +866,13 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
         for(uint i=tid;i<end;i+=256) mask[i]=path->physical(base,i);
         return;
     }
-    device uint *scores=storage+t*16384;
-    threadgroup uint totals[8];
-    for(uint i=tid/32;i<n;i+=8) {
-        float4 dots=0;
-        uint lane=tid%32;
-        float4 key=indexing.y && i>=base/4 ?
-            float4(pools[path->node[4*i+3-base]*32+lane]) : float4(k[i*32+lane]);
-        for(uint h=0;h<4;++h) dots[h]=dot(key,q[t*128+h*32+lane]);
-        dots=max(simd_sum(dots),float4(0.f));
-        if(!lane) scores[i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
-    }
+    device const uint *scores=storage+t*16384;
+    threadgroup uint2 counts[8];
     // Narrow the boundary bucket five bits at a time. Each SIMD group
     // owns one histogram. All groups derive the same next bucket, so
     // there is no serial threshold update or device fence per round.
     threadgroup atomic_uint bins[256];
     threadgroup uint boundary[32];
-    threadgroup_barrier(mem_flags::mem_device);
     uint prefix=0, fixedBits=0, remaining=512, lane=tid%32;
     for(int shift=27;;shift=max(0,shift-5)) {
         atomic_store_explicit(bins+tid,0u,memory_order_relaxed);
@@ -887,8 +895,7 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if(!shift) break;
         if(size<=32) {
-            // Only the score matters here. select_pools resolves equal
-            // scores by original pool index and emits in physical order.
+            // The ordered walk below breaks ties by original pool index.
             if(!tid) atomic_store_explicit(bins,0u,memory_order_relaxed);
             threadgroup_barrier(mem_flags::mem_threadgroup);
             for(uint j=tid;j<n;j+=256) {
@@ -907,14 +914,38 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
             break;
         }
     }
-    uint threshold=prefix;
-    uint above=0;
-    for(uint j=tid;j<n;j+=256) above+=scores[j]>threshold;
-    above=simd_sum(above);
-    if(tid%32==0) totals[tid/32]=above;
-    threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+    // Partition pools in index order. Each SIMD group counts its own
+    // winners and threshold ties before assigning global output offsets.
+    uint group=tid/32, span=(n+7)/8;
+    uint begin=group*span, stop=min(begin+span,n);
+    uint2 local=0;
+    for(uint j=begin+lane;j<stop;j+=32) {
+        uint score=scores[j];
+        local+=uint2(score>prefix,score==prefix);
+    }
+    local=simd_sum(local);
+    if(!lane) counts[group]=local;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint2 before=0;
+    uint ties=512;
+    for(uint g=0;g<8;++g) {
+        ties-=counts[g].x;
+        if(g<group) before+=counts[g];
+    }
+    uint offset=before.x+min(before.y,ties);
+    ties-=min(before.y,ties);
     threadgroup uint selected[512];
-    select_pools(scores,n,threshold,totals,selected,tid);
+    for(uint j=begin;j<stop;j+=32) {
+        uint score=j+lane<stop ? scores[j+lane] : 0;
+        uint equal=j+lane<stop && score==prefix;
+        uint rank=simd_prefix_exclusive_sum(equal);
+        uint take=score>prefix || (equal && rank<ties);
+        uint slot=offset+simd_prefix_exclusive_sum(take);
+        if(take && slot<512) selected[slot]=j+lane;
+        offset+=simd_sum(take);
+        ties-=min(ties,simd_sum(equal));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint i=tid;i<2048;i+=256) mask[i]=path->physical(base,selected[i/4]*4+i%4);
     if(tid<ntail) mask[2048+tid]=path->physical(base,n*4+tid);
 }

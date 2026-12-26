@@ -300,7 +300,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
             assert(!memcmp(ref.contents,out.contents,rows*n*4));
         }
-        auto run=[&](NSString *name,std::initializer_list<Buffer> args,unsigned a,unsigned b=0) {
+        auto run=[&](NSString *name,std::initializer_list<Buffer> args,unsigned a,unsigned b=0,
+                     unsigned groups=1,unsigned rows=1) {
             auto fn=[lib newFunctionWithName:name];
             auto pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
             assert(pipeline);
@@ -313,8 +314,8 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             [enc setBytes:dims length:8 atIndex:i];
             if([name isEqualToString:@"recurrent_conv"])
                 [enc dispatchThreadgroups:MTLSizeMake(64,b,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
-            else if([name isEqualToString:@"step_indices"])
-                [enc dispatchThreadgroups:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+            else if([name isEqualToString:@"step_pool_scores"] || [name isEqualToString:@"step_indices"])
+                [enc dispatchThreadgroups:MTLSizeMake(groups,rows,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
             else if([name isEqualToString:@"qsa_pool"] || [name isEqualToString:@"qsa_tail"]) {
                 unsigned groups=[name isEqualToString:@"qsa_tail"] ? 32 : (a%4+b)/4;
                 [enc dispatchThreadgroups:MTLSizeMake(groups,1,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
@@ -728,8 +729,14 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
             printf("QSA prefill ties and tails through 24576 rows passed\n");
         }
+        auto indices=[&](unsigned base,Buffer fork=nil) {
+            unsigned n=(base+path[0]+1)/4;
+            if(n>512)
+                run(@"step_pool_scores",{q,pk,scores,paths,fork ? fork : pk},base,fork!=nil,(n+7)/8);
+            run(@"step_indices",{mask,scores,paths},base);
+        };
         for(unsigned n:{1,2048,2051,2052,6145,16387,65536}) {
-            run(@"step_indices",{q,pk,mask,scores,paths,pk},n-1);
+            indices(n-1);
             auto ids=static_cast<unsigned *>(mask.contents);
             unsigned pools=n/4, count=0, high=(pools+1)/3;
             unsigned ties=high>=512 ? 0 : 512-high;
@@ -756,10 +763,41 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 return keys[a*128]==keys[b*128] ? a<b : keys[a*128]>keys[b*128];
             });
             std::sort(order.begin(),order.begin()+512);
-            run(@"step_indices",{q,pk,mask,scores,paths,pk},4*pools-1);
+            indices(4*pools-1);
             auto ids=static_cast<unsigned *>(mask.contents);
             assert(ids[0]==2048);
             for(unsigned i=0;i<2048;++i) assert(ids[1+i]==4*order[i/4]+i%4);
+        }
+        // A single dispatch can cross the sparse boundary. Give each row
+        // a different query and poison the unused score slots. Increasing
+        // keys make the final 512 pools the winners in every sparse row.
+        {
+            constexpr unsigned base=2047,rows=25;
+            auto queries=buffer(rows*512),linear=buffer(rows*26);
+            auto masks=buffer(rows*2052),storage=buffer(rows*16384);
+            memset(storage.contents,0xff,storage.length);
+            for(unsigned t=0;t<rows;++t) {
+                static_cast<float *>(queries.contents)[t*512]=float(t+1);
+                auto nodes=static_cast<unsigned *>(linear.contents)+t*26;
+                nodes[0]=t;
+                for(unsigned j=0;j<=t;++j) nodes[1+j]=j;
+            }
+            for(unsigned i=0;i<(base+rows)/4;++i) keys[i*128]=float(i+1);
+            run(@"step_pool_scores",{queries,pk,storage,linear,pk},base,0,((base+rows)/4+7)/8,rows);
+            run(@"step_indices",{masks,storage,linear},base,0,rows);
+            for(unsigned t=0;t<rows;++t) {
+                unsigned end=base+t+1,n=end/4;
+                auto values=static_cast<unsigned *>(storage.contents)+t*16384;
+                auto ids=static_cast<unsigned *>(masks.contents)+t*2052;
+                assert(values[n]==UINT_MAX);
+                if(n<=512) assert(values[0]==UINT_MAX);
+                else {
+                    auto scores=static_cast<float *>(storage.contents)+t*16384;
+                    for(unsigned i=0;i<n;++i) assert(scores[i]==float((i+1)*(t+1)));
+                }
+                assert(ids[0]==2048+end%4);
+                for(unsigned i=0;i<ids[0];++i) assert(ids[1+i]==end-ids[0]+i);
+            }
         }
         // Exhaust the tie budget one lane before a SIMD boundary.
         // A late winner in a partial group must displace the 512th zero,
@@ -768,7 +806,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             constexpr unsigned pools=545;
             memset(pk.contents,0,pk.length);
             keys[(pools-1)*128]=1;
-            run(@"step_indices",{q,pk,mask,scores,paths,pk},4*pools-1);
+            indices(4*pools-1);
             auto ids=static_cast<unsigned *>(mask.contents);
             assert(ids[0]==2048);
             for(unsigned i=0;i<2044;++i) assert(ids[1+i]==i);
@@ -783,7 +821,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         path[0]=1;
         path[1]=0;
         path[2]=2;
-        run(@"step_indices",{q,pk,mask,scores,paths,pools},2050,1);
+        indices(2050,pools);
         auto chosen=static_cast<unsigned *>(mask.contents);
         assert(chosen[0]==2048);
         assert(chosen[2045]==2048 && chosen[2046]==2049);

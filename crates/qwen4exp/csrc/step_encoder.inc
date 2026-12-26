@@ -1022,9 +1022,15 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
                         rope(values,a.ik_norm,keys,128,1,128,4,base-off,pools);
                         start(StepOp::qsa_pool_store,{keys,Arg(pk.b,pk.offset+base/4*256)}); flat(pools*128);
                     }
-                    unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
-                    start(StepOp::step_indices,{out,pk,proj,scores,paths,in.parents ? Arg(l.pools) : pk});
-                    bytes(6,indexing,8); send(rows,1,256);
+                    if(search) {
+                        // The deepest path has at most rows nodes. The score
+                        // kernel checks each path separately before loading.
+                        unsigned indexing[]={base,unsigned(in.parents!=nullptr)};
+                        start(StepOp::step_pool_scores,{out,pk,scores,paths,in.parents ? Arg(l.pools) : pk});
+                        bytes(5,indexing,8); send(((base+rows)/4+7)/8,rows,256);
+                    }
+                    start(StepOp::step_indices,{proj,scores,paths});
+                    bytes(3,&base,4); send(rows,1,256);
                     stage(Attention);
                     if(stepAttentionTiles(stepTiles(),rows)) {
                         // The head runs after all layers. Borrow its scratch for
