@@ -2732,6 +2732,7 @@ fn ignored_names(
             key.as_ref(),
             "OXE_SERVE_FAKE_MEMORY"
                 | "OXE_AUDIO_EXCLUSIVE"
+                | "OXE_DESKTOP_RECLAIM"
                 | "OXE_UPDATE_CHANNEL"
                 | "OXE_MODEL_SHA256"
                 | "OXE_UPDATE_BASE_URL"
@@ -4850,9 +4851,13 @@ mod tests {
             "OXE_UPDATE_BASE_URL",
             "OXE_MODEL_DIR",
             "OXE_MODELS_DIR",
+            "OXE_DESKTOP_RECLAIM",
         ]
         .map(OsString::from);
         assert!(ignored_names(names, &forwarded).is_empty());
+        assert!(
+            !super::child_environment(|_| Some("on".into())).contains_key("OXE_DESKTOP_RECLAIM")
+        );
         assert_eq!(
             ignored_names(
                 ["OXN_UNKNOWN", "OXE_LINE\nBREAK", "OTHER"].map(OsString::from),
@@ -5223,6 +5228,7 @@ margin_bytes = 1
                         | "OXE_CLUSTER_IROH_LOCAL"
                         | "OXE_CLUSTER_JOIN_KEY_FILE"
                         | "OXE_CLUSTER_RELAY_URL"
+                        | "OXE_DESKTOP_RECLAIM"
                         | "OXE_MODELS_DIR"
                         | "OXE_MODEL_DIR"
                         | "OXE_MODEL_SHA256"

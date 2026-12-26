@@ -199,6 +199,7 @@ pub(crate) fn translate(b: &Json, count: bool) -> Result<Json, String> {
     };
     chat["chat_template_kwargs"] = json!({"enable_thinking":enabled});
     if let Some(tools) = b.get("tools") {
+        // Use input_schema as the shared chat parameters for rendering and tool drafts.
         let mut defs = Vec::new();
         for t in tools.as_array().ok_or("expected tools array")? {
             if !t["input_schema"].is_object() {
@@ -918,6 +919,21 @@ mod tests {
             usage_counts(200, 1, 40, Some(150)),
             json!({"input_tokens":50,"cache_creation_input_tokens":110,"cache_read_input_tokens":40,"output_tokens":1})
         );
+    }
+
+    #[test]
+    fn marked_request_supplies_tool_draft_schema() {
+        let st = srv(false, &[], None);
+        let request = json!({"model":"synth","max_tokens":32,"temperature":0,
+            "tools":[{"name":"lookup","input_schema":{"type":"object","required":["path"],
+                "properties":{"path":{"type":"string"}}},"cache_control":{"type":"ephemeral"}}],
+            "messages":[{"role":"user","content":"inspect a file"}]});
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let prepared = prepare_marked(&st, &bytes, None, Tenant::LocalLoopback, None).unwrap();
+        let templates = prepared.gp.tool_templates.unwrap();
+        assert!(templates
+            .iter()
+            .any(|t| t == "{\"name\":\"lookup\",\"arguments\":{\"path\":\""));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

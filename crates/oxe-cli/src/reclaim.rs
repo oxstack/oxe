@@ -313,6 +313,10 @@ mod linux {
     }
 
     fn candidate(slice: &File, name: &OsStr) -> Option<(File, u64)> {
+        let bytes = name.as_bytes();
+        if bytes.starts_with(b"oxa-local-") && bytes.ends_with(b".scope") {
+            return None;
+        }
         let dir = open_dir(slice, name)?;
         if dir.metadata().ok()?.uid() != nix::unistd::geteuid().as_raw() {
             return None;
@@ -446,6 +450,8 @@ mod linux {
                 let background = fixture.group("background.slice/worker.scope", 1024 * MIB);
                 let session = fixture.group("session.slice/worker.scope", 2048 * MIB);
                 let tiny = fixture.group("app.slice/tiny.scope", 32 * MIB - 1);
+                let hibernated =
+                    fixture.group("app.slice/oxa-local-chat-42-abcd.scope", 4096 * MIB);
                 let mut seen = Vec::new();
                 fixture.detect(Mode::Auto).unwrap().run(
                     deadline(),
@@ -467,6 +473,7 @@ mod linux {
                 assert_eq!(request(&oxe), "");
                 assert_eq!(request(&descendant), "");
                 assert_eq!(request(&tiny), "");
+                assert_eq!(request(&hibernated), "");
                 for (group, current) in [
                     (small, 96),
                     (large, 512),
