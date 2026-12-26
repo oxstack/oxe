@@ -3592,7 +3592,7 @@ impl Qwen4Engine {
         ctx: &mut GraphCtx,
         npu: &Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
         verify_hmx_allowed: bool,
-        fast_w4a8: bool,
+        routed: u64,
     ) {
         if let Some(npu) = npu {
             let ud =
@@ -3609,7 +3609,7 @@ impl Qwen4Engine {
                 } else {
                     0
                 };
-                ctx.set_npu_verify(verify_min, fast_w4a8);
+                ctx.set_npu_verify_layers(verify_min, routed);
                 ctx.set_npu_limits(npu.max_act_bytes(), npu.max_out_bytes());
                 ctx.set_npu_hc_mix_fn(
                     Some(qwen4exp::npu_prefill::Qwen4NpuPrefill::hc_mix_callback()),
@@ -4021,7 +4021,7 @@ impl Qwen4Engine {
             );
         }
         #[cfg(feature = "flash-npu")]
-        Self::attach_npu(&mut ctx, &npu, false, false);
+        Self::attach_npu(&mut ctx, &npu, false, 0);
         if let Some(ref gpu) = gpu {
             let ud =
                 (&**gpu as *const qwen4exp::vk_prefill::Qwen4VkPrefill) as *mut std::ffi::c_void;
@@ -4251,6 +4251,12 @@ impl Qwen4Engine {
             None
         };
         // Residency is known only after admitting expert slabs.
+        #[cfg(feature = "flash-npu")]
+        crate::routing::w4a8_coverage(
+            experts
+                .as_deref()
+                .filter(|_| npu.as_ref().is_some_and(|n| n.moe_w4a8_active())),
+        );
         let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
         let high_resident = resident
             || (sched::calibrated_x_plus()
@@ -4670,7 +4676,8 @@ impl Qwen4Engine {
                 self.fast_npu_verify
                     .resolve(npu.verify_hmx_min_tokens(), fast_active)
             });
-            self.ctx.set_npu_verify(verify_min, self.fast_w4a8);
+            self.ctx
+                .set_npu_verify_layers(verify_min, self.routed_verify_mask());
             if let Some(experts) = &self._experts {
                 experts.set_allow_routed_w4a8(self.fast_w4a8);
             }
@@ -4741,6 +4748,26 @@ impl Qwen4Engine {
         self._experts.as_ref().map(|e| (e.quota_per_layer, 256))
     }
 
+    #[cfg(feature = "flash-npu")]
+    fn routed_verify_mask(&self) -> u64 {
+        self._experts
+            .as_ref()
+            .filter(|_| self.fast_w4a8)
+            .map_or(0, |e| e.w4a8_mask())
+    }
+
+    fn w4a8_available(&self) -> bool {
+        #[cfg(feature = "flash-npu")]
+        {
+            self._experts.as_ref().is_some_and(|e| e.w4a8_mask() != 0)
+        }
+        #[cfg(not(feature = "flash-npu"))]
+        {
+            false
+        }
+    }
+
+    // Keep the strict graph schedule independent of how many mirrors fit.
     fn w4a8_prepared(&self) -> bool {
         #[cfg(feature = "flash-npu")]
         {
@@ -8447,6 +8474,8 @@ impl Qwen4Engine {
         }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         release_metal_scratch();
+        #[cfg(feature = "flash-npu")]
+        crate::routing::w4a8_coverage(None);
         // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
         if let Some(mut exp) = self._experts.take() {
             exp.stop_prewarm();
@@ -8548,7 +8577,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn prepare_fast_experts(&mut self, mode: FastMode) -> Result<bool> {
-        self.fast_w4a8 = mode.is_fast() && self.w4a8_prepared();
+        self.fast_w4a8 = mode.is_fast() && self.w4a8_available();
         if !sidecar_decode_mode(mode) {
             return Ok(self.fast_w4a8);
         }
@@ -8593,7 +8622,7 @@ impl Engine for Qwen4Engine {
         } else {
             self.set_decode_mode(controls);
             // Copy probes temporarily tighten token controls only.
-            self.fast_w4a8 = request.is_fast() && self.w4a8_prepared();
+            self.fast_w4a8 = request.is_fast() && self.w4a8_available();
         }
         Ok(())
     }
@@ -8606,7 +8635,7 @@ impl Engine for Qwen4Engine {
         }
     }
     fn set_fast_mode(&mut self, mode: FastMode) {
-        self.fast_w4a8 = mode.is_fast() && self.w4a8_prepared();
+        self.fast_w4a8 = mode.is_fast() && self.w4a8_available();
         self.governor.configure(false, 8);
         if let Some(exp) = &self._experts {
             exp.set_stq_decode(false);
@@ -8658,7 +8687,8 @@ impl Engine for Qwen4Engine {
         let wake = std::time::Instant::now();
         #[cfg(feature = "flash-npu")]
         let verify_hmx_allowed = self.fast_npu_verify.resolve(1, self.is_fast_mode_active()) > 0;
-        let path = &self.expert_path;
+        let expert_path = self.expert_path.clone();
+        let path = &expert_path;
         let weights = gguf::qwen4::Weights::open(path).map_err(EngineError)?;
         let mut suffix = String::new();
         for shard in &weights.files {
@@ -8732,14 +8762,14 @@ impl Engine for Qwen4Engine {
             #[cfg(feature = "flash-npu")]
             {
                 self._npu = npu;
+                self.fast_w4a8 = self.is_fast_mode_active() && self.w4a8_available();
                 if let Some(experts) = &self._experts {
                     experts.set_allow_routed_w4a8(self.fast_w4a8);
                 }
-                Self::attach_npu(
-                    &mut self.ctx,
-                    &self._npu,
-                    verify_hmx_allowed,
-                    self.fast_w4a8,
+                let routed = self.routed_verify_mask();
+                Self::attach_npu(&mut self.ctx, &self._npu, verify_hmx_allowed, routed);
+                crate::routing::w4a8_coverage(
+                    self._experts.as_deref().filter(|_| self.w4a8_prepared()),
                 );
             }
             if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {

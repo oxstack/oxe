@@ -2082,6 +2082,12 @@ impl Backend for Device {
         })
     }
 
+    fn supports_moe_w4a8_grouped(&mut self) -> bool {
+        self.cap_info().is_ok_and(|info| {
+            info.abi_version == 1 && info.cap_words[1] & crate::CAP2_MOE_W4A8_GROUPED != 0
+        })
+    }
+
     fn supports_moe_ffn_w4a8(&mut self) -> bool {
         let caps = self.query_info_caps();
         (caps & crate::MOE_CAP_FFN) != 0 && (caps & crate::CAP_W4A8_MOE) != 0

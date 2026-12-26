@@ -274,6 +274,14 @@ const W4A8_EXP_BYTES: usize = 2 * W4A8_GATE_BYTES + W4A8_DOWN_BYTES;
 #[cfg(feature = "npu-prefill")]
 const W4A8_SLOT_BYTES: usize = W4A8_EXP_BYTES.div_ceil(4096) * 4096;
 #[cfg(feature = "npu-prefill")]
+const GROUPED_GATE: usize =
+    oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8_GROUPED, FF_EXP as u32, N_EMBD as u32);
+#[cfg(feature = "npu-prefill")]
+const GROUPED_DOWN: usize =
+    oxn::moe_matrix_bytes(oxn::MOE_KIND_W4A8_GROUPED, N_EMBD as u32, FF_EXP as u32);
+#[cfg(feature = "npu-prefill")]
+const GROUPED_BYTES: usize = 2 * GROUPED_GATE + GROUPED_DOWN;
+#[cfg(feature = "npu-prefill")]
 const MAX_W4A8_PROMOTES_PER_CALL: usize = 4;
 
 /// Dedicated per-layer zero-copy `rpcmem` hot-expert cache for Wave 12 `OXN_MOE_W_W4A8`.
@@ -405,8 +413,11 @@ fn resolve_w4a8_host_bank_budget(
 // Keep at least one quarter of each layer hot. Below this floor most
 // routed weights require conversion during prefill on broad expert unions.
 #[cfg(feature = "npu-prefill")]
+const W4A8_FLOOR: usize = EXPERTS / 4;
+
+#[cfg(feature = "npu-prefill")]
 fn enough_hot_slots(slots: usize) -> bool {
-    slots >= EXPERTS / 4
+    slots >= W4A8_FLOOR
 }
 
 #[cfg(all(feature = "npu-prefill", test))]
@@ -895,10 +906,17 @@ fn resolve_layer_moe_dispatch(
     npu: &crate::npu_prefill::Qwen4NpuPrefill,
     allow_routed_w4a8: bool,
 ) -> Option<(u32, u32, usize, bool)> {
-    if npu.moe_w4a8_active()
-        && g.gate_layout.can_pack_w4a8(g.gate_w)
-        && g.down_layout.can_pack_w4a8(g.down_w)
-    {
+    if npu.moe_w4a8_active() {
+        // A rejected layer must never borrow native HMX or transient W4A8 staging.
+        // Its weights stay in the CPU arena, including during mixed verification.
+        if npu.grouped_verify() {
+            return allow_routed_w4a8.then_some((
+                oxn::MOE_KIND_W4A8_GROUPED,
+                oxn::MOE_KIND_W4A8_GROUPED,
+                GROUPED_BYTES,
+                true,
+            ));
+        }
         return allow_routed_w4a8.then_some((
             oxn::MOE_KIND_W4A8,
             oxn::MOE_KIND_W4A8,
@@ -2972,6 +2990,8 @@ pub struct Qwen4Experts {
     prewarm_thread: Option<std::thread::JoinHandle<()>>,
     sh: UnsafeCell<Shared>,
     #[cfg(feature = "npu-prefill")]
+    layer_w4a8: [bool; LAYERS],
+    #[cfg(feature = "npu-prefill")]
     allow_routed_w4a8: AtomicBool,
     /// Fixed cacheline-stable Q8_K input activation buffer for small verify batches (`nt <= 16`),
     /// allowing all worker threads to quantize input tokens in parallel with Thread 0's bucket
@@ -3560,6 +3580,16 @@ fn place_expert_io(t: &mut io::IoTuning, spare: Vec<usize>, resident: bool) {
 }
 
 impl Qwen4Experts {
+    /// Actual zero-copy coverage, in original trunk order. Also controls which
+    /// verify graph nodes may issue a routed RPC.
+    #[cfg(feature = "npu-prefill")]
+    pub fn w4a8_mask(&self) -> u64 {
+        self.layer_w4a8
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (l, &on)| mask | (u64::from(on) << l))
+    }
+
     /// Set between graph executions. Dense NPU scheduling is independent of routed weights.
     #[cfg(feature = "npu-prefill")]
     pub fn set_allow_routed_w4a8(&self, allow: bool) {
@@ -3779,74 +3809,61 @@ impl Qwen4Experts {
         #[cfg(feature = "npu-prefill")]
         let npu_opt = npu_opt.filter(|_| !stq.stream_r4);
         #[cfg(feature = "npu-prefill")]
-        let mut layer_w4a8: Vec<bool> = {
-            let active = npu_opt.is_some_and(|npu| npu.moe_w4a8_active());
-            geom.iter()
-                .map(|g| {
-                    active
-                        && g.gate_layout.can_pack_w4a8(g.gate_w)
-                        && g.down_layout.can_pack_w4a8(g.down_w)
-                })
-                .collect()
-        };
-        #[cfg(not(feature = "npu-prefill"))]
-        let layer_w4a8: Vec<bool> = vec![false; LAYERS];
-        #[cfg(feature = "npu-prefill")]
         let before = npu_opt.map_or(0, |n| n.mapped_bytes());
         #[cfg(feature = "npu-prefill")]
-        let slices = if layer_w4a8.iter().any(|&b| b) {
-            let hot_req_slots: Vec<usize> = geom
+        let mirror = npu_opt.filter(|n| n.moe_w4a8_active());
+        #[cfg(feature = "npu-prefill")]
+        let grouped = mirror.is_some_and(|n| n.grouped_verify());
+        #[cfg(feature = "npu-prefill")]
+        let mirror_stride = if grouped {
+            GROUPED_BYTES.div_ceil(4096) * 4096
+        } else {
+            W4A8_SLOT_BYTES
+        };
+        #[cfg(feature = "npu-prefill")]
+        let slices = if let Some(npu) = mirror {
+            let eligible: Vec<_> = geom
                 .iter()
-                .enumerate()
-                .map(|(l, g)| {
-                    if layer_w4a8[l] {
-                        W4A8_SLOT_BYTES
+                .map(|g| {
+                    if grouped {
+                        g.gate_layout == ExpertLayout::Repack8x8(kernels_sys::QType::Q4K)
+                            && matches!(
+                                g.down_layout,
+                                ExpertLayout::Repack8x8(
+                                    kernels_sys::QType::Q4K | kernels_sys::QType::Q5K
+                                )
+                            )
                     } else {
-                        g.slot
+                        g.gate_layout.can_pack_w4a8(g.gate_w)
+                            && g.down_layout.can_pack_w4a8(g.down_w)
                     }
                 })
                 .collect();
-            let sum_hot_slot: usize = hot_req_slots.iter().copied().sum();
-            let min_cpu_arena = total_sidecar_bytes;
-            let avail_for_hot = free_for_experts.saturating_sub(min_cpu_arena) as usize;
-            let max_w4a8_slots = if sum_hot_slot > 0 {
-                (avail_for_hot / sum_hot_slot).min(EXPERTS)
-            } else {
-                0
-            };
-            if let Some(npu) = npu_opt {
-                if npu.supports_moe_ffn_slab() && enough_hot_slots(max_w4a8_slots) {
-                    match npu.alloc_duplicate_tier(&hot_req_slots, max_w4a8_slots, avail_for_hot) {
-                        Ok(s) if s.len() == LAYERS => s,
-                        Ok(_) => Vec::new(),
-                        Err(e) => {
-                            eprintln!(
-                                "qwen4-r4: W4A8 hot-expert rpcmem tier skipped ({e}); using native MoE"
-                            );
-                            Vec::new()
-                        }
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
+            // Reserve every native slot first, including the explicit T2B lab ceiling.
+            let native = (residency::benchmark_limit(EXPERTS) * sum_slot) as u64;
+            let spare = free_for_experts.saturating_sub(native);
+            npu.alloc_duplicate_tier(
+                &eligible,
+                mirror_stride,
+                W4A8_FLOOR,
+                EXPERTS,
+                usize::try_from(spare).unwrap_or(usize::MAX),
+            )
+            .unwrap_or_else(|err| {
+                eprintln!("qwen4-r4: W4A8 allocation failed ({err}), using CPU experts");
                 Vec::new()
-            }
+            })
         } else {
             Vec::new()
         };
         #[cfg(feature = "npu-prefill")]
-        if layer_w4a8.iter().any(|&b| b)
-            && (slices.len() != LAYERS || slices.iter().any(|s| !enough_hot_slots(s.slots)))
-        {
-            // Never reinterpret a partially allocated W4A8 slab as native.
-            // Its DMA remains charged to the surplus until session teardown.
-            if let Some(npu) = npu_opt {
-                npu.use_native_moe();
-            }
-            layer_w4a8.fill(false);
-            eprintln!("qwen4-r4: insufficient W4A8 coverage, using native MoE");
-        }
+        let layer_w4a8: [bool; LAYERS] = std::array::from_fn(|l| {
+            slices
+                .get(l)
+                .is_some_and(|s| s.slot_bytes == mirror_stride && enough_hot_slots(s.slots))
+        });
+        #[cfg(not(feature = "npu-prefill"))]
+        let layer_w4a8 = [false; LAYERS];
         let any_layer_w4a8 = layer_w4a8.iter().any(|&b| b);
 
         // When Wave 12 W4A8 MoE is active, allocate dedicated `1.52 MiB/expert` W4A8 `rpcmem` hot
@@ -3854,7 +3871,9 @@ impl Qwen4Experts {
         // deduct those bytes from `free_for_experts` before sizing `quota` so RSS stays bounded.
         // When W4A8 is off (default `:strict`), keep the exact existing unified hot-tier path.
         #[cfg(feature = "npu-prefill")]
-        let w4a8_bank_env = if any_layer_w4a8 {
+        let w4a8_bank_env = if grouped {
+            Some("off".to_string())
+        } else if any_layer_w4a8 {
             std::env::var("OXE_W4A8_HOST_BANK_MB").ok()
         } else {
             None
@@ -3898,7 +3917,9 @@ impl Qwen4Experts {
             // Carve out the zero-copy `rpcmem` hot tier from `npu_opt` (when active and supported by
             // the DSP skeleton), replacing those exact per-layer bytes in the CPU `Arena` (0 B net
             // extra RAM). Each CDSP session may allocate its own `hot_n[s]` independently!
-            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
+            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) =
+                npu_opt.filter(|_| mirror.is_none())
+            {
                 if npu.supports_moe_ffn_slab() {
                     let layer_slots: Vec<usize> = geom.iter().map(|g| g.slot).collect();
                     match npu.alloc_moe_hot_tier(&layer_slots, main_n) {
@@ -3931,7 +3952,7 @@ impl Qwen4Experts {
             .map(|l| {
                 #[cfg(feature = "npu-prefill")]
                 {
-                    if layer_w4a8[l] {
+                    if mirror.is_some() {
                         0usize
                     } else {
                         hot_slices.get(l).map(|s| s.slots).unwrap_or(0).min(main_n)
@@ -3984,7 +4005,7 @@ impl Qwen4Experts {
         let w4a8_hot_tier_bytes: usize = (0..LAYERS)
             .map(|l| {
                 if layer_w4a8[l] {
-                    layer_hot_slots[l] * W4A8_SLOT_BYTES
+                    layer_hot_slots[l] * mirror_stride
                 } else {
                     0
                 }
@@ -4220,7 +4241,7 @@ impl Qwen4Experts {
             format!("{min_hot_slots}..{max_hot_slots}/layer (avg {hot_slots_per_layer}, {total_hot_slots} total)")
         };
         #[cfg(feature = "npu-prefill")]
-        let w4a8_host_bank: Option<W4a8HostBank> = if any_layer_w4a8 {
+        let w4a8_host_bank: Option<W4a8HostBank> = if any_layer_w4a8 && !grouped {
             let n_w4a8_layers = layer_w4a8.iter().filter(|&&b| b).count();
             let eff_floor = os_floor.max(W4A8_HOST_BANK_SAFETY_FLOOR_BYTES);
             let w4a8_host_bank_budget = if quota < 224 {
@@ -4256,11 +4277,18 @@ impl Qwen4Experts {
         } else {
             None
         };
-        let w4a8_tag = if any_layer_w4a8 {
-            ", w4a8_moe=true"
+        #[cfg(feature = "npu-prefill")]
+        let w4a8_tag = if mirror.is_some() {
+            let w4a8_layers = layer_w4a8.iter().filter(|&&b| b).count();
+            format!(
+                ", w4a8_layers={w4a8_layers}/{LAYERS} cpu_tail_layers={}",
+                LAYERS - w4a8_layers
+            )
         } else {
-            ""
+            String::new()
         };
+        #[cfg(not(feature = "npu-prefill"))]
+        let w4a8_tag = "";
         eprintln!(
             "qwen4-r4: cache {:.2} GiB ({quota}/{EXPERTS} min experts/layer, {:.0}% resident, hot_rpcmem={hot_desc} [{:.2} GiB]{w4a8_tag}, cpu_arena={:.2} GiB, MemAvailable {:.2} GiB)",
             cache_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -4354,6 +4382,8 @@ impl Qwen4Experts {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: Mutex::new(w4a8_host_bank),
             }),
+            #[cfg(feature = "npu-prefill")]
+            layer_w4a8,
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -7026,9 +7056,14 @@ impl Qwen4Experts {
         // SAFETY: the graph owns the NPU for the entire callback.
         let npu = unsafe { &*self.npu.expect("HMX planning requires NPU staging") };
         sh.moe_waves.clear();
-        let Some((gk, dk, exp_bytes, is_w4a8)) =
-            resolve_layer_moe_dispatch(g, npu, self.allow_routed_w4a8.load(Acquire))
-        else {
+        if npu.grouped_verify() && hot_prefix.is_none() {
+            return 0;
+        }
+        let Some((gk, dk, exp_bytes, is_w4a8)) = resolve_layer_moe_dispatch(
+            g,
+            npu,
+            self.layer_w4a8[l] && self.allow_routed_w4a8.load(Acquire),
+        ) else {
             return 0;
         };
         let Some(staging) = npu.moe_staging_for_layer(l) else {
@@ -7337,6 +7372,44 @@ impl Qwen4Experts {
                     let p = part - copy_parts;
                     let task = w.w4a8_packs[p / 3];
                     let mat = p % 3;
+                    if w.args.gate_kind == oxn::MOE_KIND_W4A8_GROUPED {
+                        // Grouped verify always packs straight to an admitted hot slot.
+                        // The native record and destination are live until the RPC retires.
+                        debug_assert!(task.bank_cache.is_none() && task.hot_commit.is_some());
+                        let (src_off, src_len, dst_off, len, o, k, q5) = if mat == 2 {
+                            (
+                                2 * g.gate_bytes,
+                                g.down_bytes,
+                                2 * GROUPED_GATE,
+                                GROUPED_DOWN,
+                                N_EMBD,
+                                FF_EXP,
+                                g.down_w == W::Q5K,
+                            )
+                        } else {
+                            (
+                                mat * g.gate_bytes,
+                                g.gate_bytes,
+                                mat * GROUPED_GATE,
+                                GROUPED_GATE,
+                                FF_EXP,
+                                N_EMBD,
+                                false,
+                            )
+                        };
+                        let src = sh.b_wave_entries[group % 2][task.local].ptr.add(src_off);
+                        let dst = (task.dst_addr as *mut u8).add(dst_off);
+                        oxn::wfmt::pack_moe_grouped_from_q45k_8x8(
+                            std::slice::from_raw_parts_mut(dst, len),
+                            std::slice::from_raw_parts(src, src_len),
+                            o,
+                            k,
+                            q5,
+                        );
+                        Self::clean_moe_bank_nodsb(dst, len);
+                        cleaned = true;
+                        continue;
+                    }
                     let (moff, mlen) = w4a8_mat_range(mat);
                     if let Some((_, bank_addr, _)) = task.bank_cache {
                         let bank_ptr = bank_addr as *mut u8;
@@ -9049,12 +9122,13 @@ impl Qwen4Experts {
                         let can_hmx = !is_verify_launch
                             && nt >= 64
                             && self.npu.is_some_and(|p| {
-                                resolve_layer_moe_dispatch(
-                                    &g,
-                                    &*p,
-                                    self.allow_routed_w4a8.load(Acquire),
-                                )
-                                .is_some()
+                                !(*p).grouped_verify()
+                                    && resolve_layer_moe_dispatch(
+                                        &g,
+                                        &*p,
+                                        self.layer_w4a8[l] && self.allow_routed_w4a8.load(Acquire),
+                                    )
+                                    .is_some()
                                     && (*p).moe_staging_for_layer(l).is_some()
                             });
                         #[cfg(not(feature = "npu-prefill"))]
@@ -9120,6 +9194,7 @@ impl Qwen4Experts {
                         }
                         #[cfg(feature = "npu-prefill")]
                         let verify_hot = if is_verify_launch
+                            && self.layer_w4a8[l]
                             && self.allow_routed_w4a8.load(Acquire)
                             && self.npu.is_some_and(|p| {
                                 let npu = &*p;
@@ -12196,6 +12271,8 @@ mod mid_verify_tests {
                 w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
+            layer_w4a8: [false; LAYERS],
+            #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -14242,6 +14319,8 @@ mod tests {
                 w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
+            layer_w4a8: [false; LAYERS],
+            #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: Vec::new(),
@@ -14664,6 +14743,8 @@ mod tests {
                 w4a8_host_bank: Mutex::new(None),
             }),
             #[cfg(feature = "npu-prefill")]
+            layer_w4a8: [false; LAYERS],
+            #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
             scratch: (0..16)
@@ -14926,6 +15007,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn w4a8_cpu_tail_is_bitwise_native_q4k() {
+        use crate::npu_prefill::{Qwen4NpuPrefill, TestW4a8MoeModeGuard};
+        let _guard = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::On);
+        let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        let (g, weights, src) = q4_fixture(TOP_K, 64, 0x08);
+        let ids: Vec<_> = (0..64 * TOP_K).map(|i| (i % TOP_K) as i32).collect();
+        let mut engine = test_engine(g, &weights);
+        let expected = batch_outputs(&engine, &ids, &src);
+        assert!(expected.iter().any(|&v| v != 0.));
+        engine.npu = Some(&*npu);
+        for (covered, fast) in [(0, true), (24, true), (40, false)] {
+            // The one-layer fixture exercises a rejected layer, or an admitted
+            // layer with the request switched back to strict.
+            engine.layer_w4a8 = std::array::from_fn(|l| l >= LAYERS - covered);
+            assert_eq!(engine.w4a8_mask().count_ones() as usize, covered);
+            engine.set_allow_routed_w4a8(fast);
+            let actual = batch_outputs(&engine, &ids, &src);
+            assert!(actual
+                .iter()
+                .zip(&expected)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_eq!(npu.moe_calls(), 0);
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
+    fn grouped_w4a8_verify_reuses_hot_weights_and_returns_to_native() {
+        use crate::npu_prefill::{Qwen4NpuPrefill, TestW4a8MoeModeGuard};
+        let _guard = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::On);
+        let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        npu.use_grouped_verify_for_test();
+        assert!(!npu.verify_hmx_enabled());
+        let (g, weights, src) = q4_fixture(TOP_K, 8, 0x08);
+        let ids = (0..TOP_K as i32).collect::<Vec<_>>().repeat(8);
+        let mut engine = test_engine(g, &weights);
+        let native = batch_outputs(&engine, &ids, &src);
+        let stride = GROUPED_BYTES.div_ceil(4096) * 4096;
+        let slices = npu
+            .alloc_duplicate_tier(&[true], stride, 4, 4, 4 * stride)
+            .unwrap();
+        assert!(npu.verify_hmx_enabled());
+        let hot = W4a8LayerHotCache::from_slice(&slices[0]);
+        engine.sh.get_mut().w4a8_hot.get_mut().unwrap().push(hot);
+        engine.npu = Some(&*npu);
+        engine.layer_w4a8[0] = true;
+        engine.set_allow_routed_w4a8(true);
+        let verify = || {
+            scheduled_outputs(
+                &engine,
+                &ids,
+                &src,
+                &[FG_EXP_VERIFY_LAUNCH, FG_EXP_VERIFY_WAIT],
+            )
+        };
+        let cold = verify();
+        assert_eq!(npu.moe_calls(), 1);
+        assert_ne!(cold, native);
+        assert_eq!(cold, verify());
+        assert_eq!(npu.moe_calls(), 2);
+        engine.set_allow_routed_w4a8(false);
+        assert_eq!(native, batch_outputs(&engine, &ids, &src));
+        assert_eq!(npu.moe_calls(), 2);
     }
 
     #[test]
@@ -15810,6 +15958,8 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: Mutex::new(None),
             }),
+            #[cfg(feature = "npu-prefill")]
+            layer_w4a8: [false; LAYERS],
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),
@@ -16759,6 +16909,8 @@ mod tests {
                 #[cfg(feature = "npu-prefill")]
                 w4a8_host_bank: Mutex::new(None),
             }),
+            #[cfg(feature = "npu-prefill")]
+            layer_w4a8: [false; LAYERS],
             #[cfg(feature = "npu-prefill")]
             allow_routed_w4a8: AtomicBool::new(false),
             dec_verify_xq: UnsafeCell::new([[0u8; 8 * 292]; MAX_DECODE_TOKENS]),

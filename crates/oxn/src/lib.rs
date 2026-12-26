@@ -90,6 +90,21 @@ pub const MOE_KIND_Q5K_8X8: u32 = 5;
 pub const MOE_KIND_Q6K_8X8: u32 = 6;
 /// Wave 12 Coarse-Scale W4A8 INT8xINT8 HMX MoE (`(K/32)*512 B` packed int4 nibbles + `128 B` f32 scales + `128 B` i32 bias per 32-row strip).
 pub const MOE_KIND_W4A8: u32 = 7;
+/// One signed Q7 multiplier and offset per output and group.
+pub const MOE_KIND_W4A8_GROUPED: u32 = 8;
+
+// Qwen4 down uses a tighter grid to preserve the Q5_K distribution.
+const fn moe_w4_group(k: u32) -> u32 {
+    if k == 512 {
+        16
+    } else {
+        32
+    }
+}
+
+const fn moe_is_w4a8(kind: u32) -> bool {
+    matches!(kind, MOE_KIND_W4A8 | MOE_KIND_W4A8_GROUPED)
+}
 
 /// `OXN_OP_MOE_FFN` flags (`MoeFfnArgs::flags`).
 pub const MOE_F_FULL: u32 = 0;
@@ -1188,6 +1203,7 @@ pub const CAP2_RING_DOORBELL: u32 = 2;
 pub const CAP2_CAP_INFO: u32 = 4;
 pub const CAP2_MOE_YCOL: u32 = 8;
 pub const CAP2_RMS_QUANT: u32 = 16;
+pub const CAP2_MOE_W4A8_GROUPED: u32 = 32;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy)]
@@ -1254,6 +1270,9 @@ impl MoeDesc {
 /// Bytes for 32 output rows across `k` columns (`k % 256 == 0` for k-quants/LUT4, `k % 64 == 0` for W4A8).
 #[inline]
 pub const fn moe_strip32_bytes(kind: u32, k: u32) -> u32 {
+    if kind == MOE_KIND_W4A8_GROUPED {
+        return (k / 32) * 512 + (k / moe_w4_group(k)) * 128 + 256;
+    }
     if kind == MOE_KIND_W4A8 {
         return (k / 32) * 512 + 256;
     }
@@ -1283,6 +1302,18 @@ pub const fn moe_ffn_vtcm_need_w4a8(
     c_dn: u32,
     dbl_abuf: bool,
 ) -> u64 {
+    w4a8_vtcm(MOE_KIND_W4A8, k, ff, r_cap, c_gu, c_dn, dbl_abuf)
+}
+
+const fn w4a8_vtcm(
+    kind: u32,
+    k: u32,
+    ff: u32,
+    r_cap: u32,
+    c_gu: u32,
+    c_dn: u32,
+    dbl_abuf: bool,
+) -> u64 {
     const fn au2048(v: u64) -> u64 {
         (v + 2047) & !2047
     }
@@ -1293,8 +1324,8 @@ pub const fn moe_ffn_vtcm_need_w4a8(
     let cg = c_gu as u64;
     let cd = c_dn as u64;
     let c_max = if cd > cg { cd } else { cg };
-    let gu_strip = moe_strip32_bytes(MOE_KIND_W4A8, k) as u64;
-    let dn_strip = moe_strip32_bytes(MOE_KIND_W4A8, ff) as u64;
+    let gu_strip = moe_strip32_bytes(kind, k) as u64;
+    let dn_strip = moe_strip32_bytes(kind, ff) as u64;
     let act_ub = au2048(r64_cap * nkt_k * 2048);
     let act_sc = au2048(r64_cap * 64 * 4);
     let raw_sz = au2048(r * nkt_k * 2048);
@@ -1341,8 +1372,8 @@ pub const fn moe_ffn_vtcm_need_ex(
     flags: u32,
     dbl_abuf: bool,
 ) -> u64 {
-    if gate_kind == MOE_KIND_W4A8 || down_kind == MOE_KIND_W4A8 {
-        return moe_ffn_vtcm_need_w4a8(k, ff, r_cap, c_gu, c_dn, dbl_abuf);
+    if moe_is_w4a8(gate_kind) || moe_is_w4a8(down_kind) {
+        return w4a8_vtcm(gate_kind, k, ff, r_cap, c_gu, c_dn, dbl_abuf);
     }
     const fn au2048(v: u64) -> u64 {
         (v + 2047) & !2047
@@ -1411,9 +1442,9 @@ pub const fn moe_ffn_vtcm_min(k: u32, ff: u32, gate_kind: u32, down_kind: u32, f
     let nkt_ff = ff / 32;
     let nkt_k = k / 32;
     let c_min = if nkt_ff < 4 { nkt_ff } else { 4 };
-    if gate_kind == MOE_KIND_W4A8 || down_kind == MOE_KIND_W4A8 {
+    if moe_is_w4a8(gate_kind) || moe_is_w4a8(down_kind) {
         let c_dn_min = if nkt_k < 4 { nkt_k } else { 4 };
-        return moe_ffn_vtcm_need_w4a8(k, ff, 1, c_min, c_dn_min, false);
+        return w4a8_vtcm(gate_kind, k, ff, 1, c_min, c_dn_min, false);
     }
     moe_ffn_vtcm_need(k, ff, gate_kind, down_kind, 1, c_min, flags, false)
 }
@@ -2066,6 +2097,10 @@ pub trait Backend: Send + std::any::Any {
     /// True when the loaded accelerator skeleton advertises `OXN_CAP_W4A8_MOE` (Wave 12:
     /// `OXN_MOE_W_W4A8` coarse-scale W4A8 INT8xINT8 HMX MoE, bit 15).
     fn supports_moe_ffn_w4a8(&mut self) -> bool {
+        false
+    }
+    /// Group-scaled MoE requires the second capability word.
+    fn supports_moe_w4a8_grouped(&mut self) -> bool {
         false
     }
     /// Switch VTCM+HMX resource mode on `session` (`hold == true` => `OXN_RES_HOLD`,

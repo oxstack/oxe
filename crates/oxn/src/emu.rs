@@ -1828,6 +1828,10 @@ impl Backend for Emu {
         (self.moe_caps & (CAP_GEMM_W8A8 | CAP_W8A8_SWIGLU)) == (CAP_GEMM_W8A8 | CAP_W8A8_SWIGLU)
     }
 
+    fn supports_moe_w4a8_grouped(&mut self) -> bool {
+        self.supports_moe_ffn_w4a8()
+    }
+
     fn supports_moe_ffn_w4a8(&mut self) -> bool {
         (self.moe_caps & (MOE_CAP_FFN | CAP_W4A8_MOE)) == (MOE_CAP_FFN | CAP_W4A8_MOE)
     }
@@ -2185,9 +2189,10 @@ impl Backend for Emu {
                     | MOE_KIND_Q5K_8X8
                     | MOE_KIND_Q6K_8X8
                     | MOE_KIND_W4A8
+                    | crate::MOE_KIND_W4A8_GROUPED
             )
         };
-        let is_w4a8 = m.gate_kind == MOE_KIND_W4A8 || m.down_kind == MOE_KIND_W4A8;
+        let is_w4a8 = crate::moe_is_w4a8(m.gate_kind) || crate::moe_is_w4a8(m.down_kind);
         let dim_align = if is_w4a8 { 64 } else { 256 };
         if m.k == 0
             || m.k % dim_align != 0
@@ -2439,7 +2444,10 @@ impl Backend for Emu {
                     };
                 let unpack_w4 = |blob: &[u8], o: usize, k: usize| -> (Vec<i8>, Vec<f32>) {
                     let nkt = k / 32;
-                    let nib_b = nkt * 512;
+                    let group = m.gate_kind == crate::MOE_KIND_W4A8_GROUPED;
+                    let size = crate::moe_w4_group(k as u32) as usize;
+                    let bytes = if group { 512 + (32 / size) * 128 } else { 512 };
+                    let nib_b = nkt * bytes;
                     let strip_b = nib_b + 256;
                     let mut wq = vec![0i8; o * k];
                     let mut ws = vec![0f32; o];
@@ -2453,16 +2461,28 @@ impl Backend for Emu {
                                     .unwrap(),
                             );
                             for kt in 0..nkt {
-                                let tile = &strip[kt * 512..(kt + 1) * 512];
+                                let tile = &strip[kt * bytes..(kt + 1) * bytes];
                                 let k0 = kt * 32;
                                 for i in 0..4 {
+                                    let meta = 512 + 128 * (i * 8 / size) + 2 * nl;
+                                    let (mult, offset) = if group {
+                                        (
+                                            u16_at(tile, meta) as i16 as i32,
+                                            u16_at(tile, meta + 64) as i16 as i32,
+                                        )
+                                    } else {
+                                        (128, -1024)
+                                    };
+                                    let expand = |q: u8| {
+                                        (((i32::from(q) * mult + offset + 64) >> 7)
+                                            .clamp(-128, 127))
+                                            as i8
+                                    };
                                     let base = i * 128 + nl * 4;
                                     for mm in 0..4 {
                                         let p = tile[base + mm];
-                                        wq[row * k + k0 + i * 8 + mm] =
-                                            ((p & 0x0f) as i32 - 8) as i8;
-                                        wq[row * k + k0 + i * 8 + 4 + mm] =
-                                            ((p >> 4) as i32 - 8) as i8;
+                                        wq[row * k + k0 + i * 8 + mm] = expand(p & 15);
+                                        wq[row * k + k0 + i * 8 + 4 + mm] = expand(p >> 4);
                                     }
                                 }
                             }

@@ -30,7 +30,9 @@
  *   K <= 640  -> shift=2 (range +-131,072, ~69 sigma)
  *   K <= 2560 -> shift=3 (range +-262,144, ~69 sigma)
  *   K <= 4096 -> shift=4 (range +-524,288, ~108 sigma) */
-static inline uint32_t w4a8_shift_for_k(uint32_t K) {
+static inline uint32_t w4a8_shift_for_k(uint32_t kind, uint32_t K) {
+    // Grouped W4 expands to signed bytes. Reserve four more readout bits.
+    if (kind == OXN_MOE_W_W4A8_GROUPED) return K <= 640u ? 6u : (K <= 2560u ? 7u : 8u);
     if (K <= 640u)  return 2u;
     if (K <= 2560u) return 3u;
     return 4u;
@@ -50,26 +52,54 @@ static inline uint32_t w4a8_vextract_u32(HVX_Vector v, uint32_t byte_off) {
  *    Precomputing wt_sc * 2^shift -> duplicated FP16 [s0,s0,s1,s1,...,s31,s31]
  *    eliminates ALL weight-scale conversion from Gate, Up, and Down combines!
  * ========================================================================= */
+/* One W4 weight pass. Per-group affine conversion to a shared row scale
+ * happens in worker registers. The HMX dot and its two readouts are unchanged. */
+static inline HVX_Vector moe_grouped_expand(HVX_Vector q, HVX_Vector mult, HVX_Vector offset) {
+    const HVX_VectorPair halves = Q6_Wuh_vzxt_Vub(q);
+    HVX_Vector even = Q6_Vh_vmpyi_VhVh(Q6_V_lo_W(halves), mult);
+    HVX_Vector odd = Q6_Vh_vmpyi_VhVh(Q6_V_hi_W(halves), mult);
+    return Q6_Vb_vasr_VhVhR_rnd_sat(Q6_Vh_vadd_VhVh(odd, offset),
+                                    Q6_Vh_vadd_VhVh(even, offset), 7);
+}
+
 static __attribute__((noinline)) void moe_w4a8_unpack_col_hvx(
         int8_t * restrict dst_wt,
         uint16_t * restrict dst_sc_hf,
         uint32_t * restrict dst_bias2,
         const uint8_t * restrict src_strip,
         uint32_t nkt,
-        uint32_t shift) {
+        uint32_t shift, uint32_t strip) {
     const HVX_Vector mask0f = Q6_Vb_vsplat_R(0x0f);
     const HVX_Vector v8     = Q6_Vb_vsplat_R(8);
     const HVX_Vector *pin   = (const HVX_Vector *)src_strip;
     HVX_Vector       *pout  = (HVX_Vector *)dst_wt;
-    const uint32_t n_vec    = nkt * 4u; /* nkt is even -> n_vec multiple of 8 */
-    #pragma clang loop unroll(disable)
-    for (uint32_t kt = 0; kt < nkt; ++kt) {
-        #pragma unroll
-        for (uint32_t lane = 0; lane < 4u; ++lane) {
-            const uint32_t i = kt * 4u + lane;
-            const HVX_Vector p = pin[i];
-            pout[2u * i]      = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(p, mask0f), v8);
-            pout[2u * i + 1u] = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(p, 4), v8);
+    const uint32_t n_vec    = (strip - 256u) / 128u;
+    if (n_vec != nkt * 4u) {
+        const uint32_t groups = nkt == 16u ? 2u : 1u;
+        for (uint32_t kt = 0; kt < nkt; ++kt) {
+            const HVX_Vector *tile = pin + kt * (4u + groups);
+            for (uint32_t part = 0; part < groups; ++part) {
+                const HVX_Vector meta = tile[4u + part];
+                const HVX_VectorPair affine = Q6_W_vshuff_VVR(meta, meta, -2);
+                const HVX_Vector mult = Q6_V_lo_W(affine);
+                const HVX_Vector offset = Q6_V_hi_W(affine);
+                for (uint32_t lane = part * (4u / groups); lane < (part + 1u) * (4u / groups); ++lane) {
+                    const HVX_Vector q = tile[lane];
+                    pout[kt * 8u + 2u * lane] = moe_grouped_expand(Q6_V_vand_VV(q, mask0f), mult, offset);
+                    pout[kt * 8u + 2u * lane + 1u] = moe_grouped_expand(Q6_Vub_vlsr_VubR(q, 4), mult, offset);
+                }
+            }
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (uint32_t kt = 0; kt < nkt; ++kt) {
+            #pragma unroll
+            for (uint32_t lane = 0; lane < 4u; ++lane) {
+                const uint32_t i = kt * 4u + lane;
+                const HVX_Vector p = pin[i];
+                pout[2u * i]      = Q6_Vb_vsub_VbVb(Q6_V_vand_VV(p, mask0f), v8);
+                pout[2u * i + 1u] = Q6_Vb_vsub_VbVb(Q6_Vub_vlsr_VubR(p, 4), v8);
+            }
         }
     }
     const uint32_t sc0       = (uint32_t)(9 - (int32_t)shift + 15) << 10;
@@ -1201,7 +1231,7 @@ static __attribute__((noinline)) void moe_w4a8_pipe_work(struct moe_w4a8_pipe_jo
             moe_w4a8_unpack_col_hvx(j->unp_wbuf + (size_t)c * wt_col_b,
                                     j->unp_wt_sc + (size_t)c * 64u,
                                     j->unp_wt_bias2 + (size_t)c * 128u,
-                                    j->unp_sbuf + (size_t)c * strip, nkt, shift);
+                                    j->unp_sbuf + (size_t)c * strip, nkt, shift, strip);
         }
     }
 
@@ -1309,7 +1339,7 @@ static __attribute__((noinline)) void moe_w4a8_up_quant_work(struct moe_w4a8_up_
             moe_w4a8_unpack_col_hvx(j->unp_wbuf + (size_t)c * wt_col_b,
                                     j->unp_wt_sc + (size_t)c * 64u,
                                     j->unp_wt_bias2 + (size_t)c * 128u,
-                                    j->unp_sbuf + (size_t)c * strip, nkt, shift);
+                                    j->unp_sbuf + (size_t)c * strip, nkt, shift, strip);
         }
     }
 

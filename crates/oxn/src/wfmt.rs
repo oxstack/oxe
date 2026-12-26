@@ -420,17 +420,104 @@ pub fn pack_moe_w4a8_from_f32(dst: &mut [u8], w: &[f32], o: usize, k: usize) {
     }
 }
 
+/// Preserve the Q4_K affine grid. Q5_K matrices use a fitted 16-level
+/// grid per group. A strip holds one 640- or 768-byte record per K tile followed
+/// by the FP32 row scales and the exact -128 * sum(expanded) corrections.
+pub fn pack_moe_grouped_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize, is_q5: bool) {
+    assert!(o <= 4096 && k <= 4096);
+    pack_q45k_rows(dst, src, o, k, is_q5, true);
+}
+
+fn fit_grid(group: &[f32]) -> (f32, f32) {
+    let mut base = group.iter().copied().fold(f32::INFINITY, f32::min);
+    let high = group.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut scale = (high - base) / 15.;
+    let n = group.len() as f32;
+    // Refit the 16 levels to the occupied Q5 codes.
+    for _ in 0..2 {
+        if scale == 0. {
+            break;
+        }
+        let (mut sx, mut sy, mut sxx, mut sxy) = (0., 0., 0., 0.);
+        for &y in group {
+            let x = ((y - base) / scale).round().clamp(0., 15.);
+            sx += x;
+            sy += y;
+            sxx += x * x;
+            sxy += x * y;
+        }
+        let det = n * sxx - sx * sx;
+        if det <= 0. {
+            break;
+        }
+        scale = (n * sxy - sx * sy) / det;
+        base = (sy - scale * sx) / n;
+    }
+    (scale, base)
+}
+
+fn pack_grouped_row(strip: &mut [u8], lane: usize, row: &[f32], grid: &[(f32, f32)], fit: bool) {
+    let peak = row.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let unit = peak / 127.;
+    let to_fixed = if unit > 0. { 128. / unit } else { 0. };
+    let mut sum = 0i32;
+    let size = crate::moe_w4_group(row.len() as u32) as usize;
+    let bytes = 512 + 128 * (32 / size);
+    for ((tile, group), &(scale, base)) in strip
+        .chunks_exact_mut(bytes)
+        .zip(row.as_chunks::<32>().0)
+        .zip(grid)
+    {
+        for (part, values) in group.chunks_exact(size).enumerate() {
+            let (scale, base) = if fit { fit_grid(values) } else { (scale, base) };
+            let mult = (scale * to_fixed).round() as i16;
+            let offset = (base * to_fixed).round() as i16;
+            let meta = 512 + 128 * part + 2 * lane;
+            tile[meta..meta + 2].copy_from_slice(&mult.to_le_bytes());
+            tile[meta + 64..meta + 66].copy_from_slice(&offset.to_le_bytes());
+            for (j, &v) in values.iter().enumerate() {
+                let i = j + part * size;
+                let q = if scale > 0. {
+                    ((v - base) / scale).round().clamp(0., 15.) as u8
+                } else {
+                    0
+                };
+                let at = (i / 8) * 128 + 4 * lane + i % 4;
+                if i & 4 == 0 {
+                    tile[at] = q;
+                } else {
+                    tile[at] |= q << 4;
+                }
+                sum += ((i32::from(q) * i32::from(mult) + i32::from(offset) + 64) >> 7)
+                    .clamp(-128, 127);
+            }
+        }
+    }
+    let end = strip.len() - 256 + lane * 4;
+    strip[end..end + 4].copy_from_slice(&unit.to_le_bytes());
+    strip[end + 128..end + 132].copy_from_slice(&(-128 * sum).to_le_bytes());
+}
+
 /// Pack one native `block_q4_Kx8` (`is_q5 = false`) or `block_q5_Kx8` (`is_q5 = true`) matrix
 /// `[o, k]` (`o % 32 == 0, k % 256 == 0`) directly into Wave 12 `OXN_MOE_W_W4A8` layout,
 /// dequantizing 1 row at a time with `O(k)` stack scratch.
-#[expect(clippy::manual_is_multiple_of)]
 pub fn pack_moe_w4a8_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usize, is_q5: bool) {
-    assert!(o > 0 && o % TILE == 0);
-    assert!(k > 0 && k % 256 == 0);
+    pack_q45k_rows(dst, src, o, k, is_q5, false);
+}
+
+fn pack_q45k_rows(dst: &mut [u8], src: &[u8], o: usize, k: usize, is_q5: bool, grouped: bool) {
+    assert!(o > 0 && o.is_multiple_of(TILE));
+    assert!(k > 0 && k.is_multiple_of(256));
     let blk_bytes = if is_q5 { 1408usize } else { 1152usize };
     let nb = k / 256;
     let src_strip_b = 4 * nb * blk_bytes;
-    let dst_strip_b = moe_strip32_bytes(MOE_KIND_W4A8, k as u32) as usize;
+    let kind = if grouped {
+        crate::MOE_KIND_W4A8_GROUPED
+    } else {
+        MOE_KIND_W4A8
+    };
+    let dst_strip_b = moe_strip32_bytes(kind, k as u32) as usize;
+    let mut grid = vec![(0., 0.); if grouped { k / 32 } else { 0 }];
     assert_eq!(src.len(), (o / TILE) * src_strip_b);
     assert_eq!(dst.len(), (o / TILE) * dst_strip_b);
     let qs_base = if is_q5 { 384usize } else { 128usize };
@@ -461,6 +548,9 @@ pub fn pack_moe_w4a8_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usiz
                         };
                         let scale = d * sv as f32;
                         let minv = dmin * mv as f32;
+                        if grouped {
+                            grid[kb * 8 + ib] = (scale, -minv);
+                        }
                         let sb = ib >> 1;
                         let hi_nib = (ib & 1) != 0;
                         let out_base = kb * 256 + ib * 32;
@@ -477,7 +567,11 @@ pub fn pack_moe_w4a8_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: usiz
                         }
                     }
                 }
-                pack_moe_w4a8_strip_row(dstrip, g * 8 + j, &row_f32, k);
+                if grouped {
+                    pack_grouped_row(dstrip, g * 8 + j, &row_f32, &grid, is_q5);
+                } else {
+                    pack_moe_w4a8_strip_row(dstrip, g * 8 + j, &row_f32, k);
+                }
             }
         }
     }
@@ -1596,6 +1690,31 @@ mod tests {
             pack_w8a8_worker_row(&mut actual, row, &data, &mut scratch);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn grouped_w4a8_zero_and_asymmetric_bias() {
+        for k in [512, 2048] {
+            let bytes = moe_strip32_bytes(crate::MOE_KIND_W4A8_GROUPED, k) as usize;
+            let expected = if k == 512 { 16 * 768 } else { 64 * 640 };
+            assert_eq!(bytes, expected + 256);
+            let mut strip = vec![0xff; bytes];
+            let mut row = vec![0.; k as usize];
+            let grid = vec![(1., -4.); row.len() / 32];
+            pack_grouped_row(&mut strip, 0, &row, &grid, true);
+            assert_eq!(&strip[expected..expected + 4], &[0; 4]);
+            assert_eq!(&strip[expected + 128..expected + 132], &[0; 4]);
+            // Two occupied levels, with a negative offset. Each 16-value
+            // group expands to eight -46 and eight +127 signed bytes.
+            for (i, x) in row.iter_mut().enumerate() {
+                *x = if i % 16 < 8 { -4. } else { 11. };
+            }
+            pack_grouped_row(&mut strip, 0, &row, &grid, k == 512);
+            let bias = -128 * (k as i32 / 2) * (127 - 46);
+            assert_eq!(&strip[expected + 128..expected + 132], &bias.to_le_bytes());
+            assert_eq!(strip[0], 0);
+            assert_eq!(strip[128], 0xff);
+        }
     }
 
     #[test]
