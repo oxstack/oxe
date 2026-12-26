@@ -300,6 +300,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SHADOW_STRICT", Kind::Word(&["off", "auto", "on"])),
     ("OXE_SHARED_VERIFY", Kind::Word(&["off", "auto", "on"])),
     ("OXE_ELASTIC_MEM", Kind::Word(&["off", "auto", "on"])),
+    ("OXE_DESKTOP_RECLAIM", Kind::Word(&["auto", "on", "off"])),
     ("OXE_ADAPTIVE_DRAFTER", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
