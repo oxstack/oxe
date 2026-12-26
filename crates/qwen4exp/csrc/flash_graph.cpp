@@ -480,7 +480,7 @@ struct fg_ctx {
         ggml_tensor * out = nullptr;
         void * g = nullptr;
         void (*del)(void *) = nullptr;
-        uint64_t key[7] = {};
+        uint64_t key[8] = {};
         bool valid = false;
         // S-b executor schedule for this graph (built on first use): node index, fused partner (-1), barrier before
         std::vector<int> ex_node, ex_fused;
@@ -762,7 +762,7 @@ struct fg_ctx {
     void * npu_direct_act_ud = nullptr;
     int npu_min_tokens = 64;
     int npu_verify_min_tokens = 0;
-    bool npu_verify_routed = false;
+    uint64_t npu_verify_routed = 0;
     int64_t npu_max_act_bytes = 32LL << 20;
     int64_t npu_max_out_bytes = 64LL << 20;
     std::atomic<bool> npu_failed{false};
@@ -13221,7 +13221,7 @@ struct G {
         }
         cur = ggml_reshape_3d(ctx0, cur, m.shape.embedding, 1, n_tokens);
         ggml_tensor * experts = nullptr;
-        if (routed_verify_hmx()) {
+        if (routed_verify_hmx(il)) {
             c.calls[il] = {&c, il};
             ggml_tensor * la[2] = {cur, selected_experts};
             ggml_tensor * launch = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2,
@@ -13349,9 +13349,10 @@ struct G {
         return moe_out;
     }
 
-    bool routed_verify_hmx() const {
+    bool routed_verify_hmx(int il) const {
         return vmode == 1 && cols_exact && c.expert_fn && c.expert_async && !c.npu_failed &&
-               c.npu_verify_routed && c.npu_verify_min_tokens > 0 && n_tokens >= c.npu_verify_min_tokens;
+               (unsigned) il < 64 && ((c.npu_verify_routed >> il) & 1) &&
+               c.npu_verify_min_tokens > 0 && n_tokens >= c.npu_verify_min_tokens;
     }
 
     ggml_tensor * build_layer_ffn(
@@ -13362,7 +13363,7 @@ struct G {
         shexp_pre = nullptr;
         // Overlap Hexagon HMX fused [ffn_gate_shexp || ffn_up_shexp] with CPU routed MoE across all 40 layers
         // during prefill (when P6 shexp_combine is inactive).
-        const bool npu_shexp = !routed_verify_hmx() && c.npu_mm_fn && !c.npu_failed &&
+        const bool npu_shexp = !routed_verify_hmx(il) && c.npu_mm_fn && !c.npu_failed &&
                                m.npu_fused_shexp.count(L.ffn_gate_shexp) &&
                                cur->type == GGML_TYPE_F32 && ggml_is_contiguous(cur) &&
                                ((!cols_exact && npu_fits(n_tokens, L.ffn_gate_shexp->ne[0],
@@ -18116,7 +18117,7 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
     const bool skip_index_q = fg_is_qwen4_fast(m) && fg_qsa_skip_iq_enabled() &&
                               !(dump && dump->dir) && !c->trace &&
                               ((int64_t) (n_cells / KPOOL) <= eff_top_pool);
-    const uint64_t key[7] = {n_kv, n_pool, n_new_g,
+    const uint64_t key[8] = {n_kv, n_pool, n_new_g,
                              (uint64_t) n_sel | ((uint64_t) std::min(c->per_tok_cap, 0xffff) << 32) | ((uint64_t) (skip_index_q ? 1 : 0) << 48),
                              (uint64_t) (uintptr_t) c->expert_fn ^ ((uint64_t) (uintptr_t) m.ple_fn << 1),
                              (uint64_t) c->opts.fixed_attn | (uint64_t) c->opts.shexp_first << 8 | (uint64_t) c->opts.batch_min_tokens << 16 |
@@ -18125,8 +18126,8 @@ static int fg_decode_impl(fg_ctx * c, const int32_t * tokens, int n_tokens, int 
                              (uint64_t) (uint32_t) c->npu_verify_min_tokens |
                              ((uint64_t) (c->npu_mm_fn && !c->npu_failed ? 1 : 0) << 32) |
                              ((uint64_t) (c->npu_hc_chain_fn ? 1 : 0) << 33) |
-                             ((uint64_t) (c->npu_shexp_chain_fn ? 1 : 0) << 34) |
-                             ((uint64_t) (c->npu_verify_routed && c->expert_async) << 35)};
+                             ((uint64_t) (c->npu_shexp_chain_fn ? 1 : 0) << 34),
+                             c->expert_async ? c->npu_verify_routed : 0};
     const bool use_plain_galloc = (dslot == &c->dcs[0]);
     // All verify slots (dcs[1..]) share ONE `c->verify_galloc`. Because `ggml_gallocr_alloc_graph`
     // skips tensors whose `tensor->data` is already non-null, a cached verify slot whose shared
@@ -19172,10 +19173,14 @@ void fg_ctx_set_npu_mm_fn(fg_ctx * c, fg_npu_mm_fn fn, void * userdata, int min_
     c->npu_failed = false;
 }
 
-void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens, int routed) {
+void fg_ctx_set_npu_verify_layers(fg_ctx * c, int min_tokens, uint64_t routed) {
     if (!c) return;
     c->npu_verify_min_tokens = min_tokens > 0 ? min_tokens : 0;
-    c->npu_verify_routed = routed != 0 && c->npu_verify_min_tokens > 0;
+    c->npu_verify_routed = c->npu_verify_min_tokens > 0 ? routed : 0;
+}
+
+void fg_ctx_set_npu_verify_min_tokens(fg_ctx * c, int min_tokens, int routed) {
+    fg_ctx_set_npu_verify_layers(c, min_tokens, routed ? UINT64_MAX : 0);
 }
 
 void fg_ctx_set_npu_limits(fg_ctx * c, size_t max_act_bytes, size_t max_out_bytes) {
@@ -24440,16 +24445,18 @@ int fg_selftest_verify_hmx_eligibility(int nth) {
     };
     fg_ctx_set_expert_fn(ctx, expert_cb, &routed);
     fg_ctx_set_expert_async(ctx, 1);
-    for (int min_tokens : {4, 0}) {
+    for (int mask : {15, 5, 0}) {
+        const int min_tokens = mask ? 4 : 0;
         ctr.reset();
         routed = {};
-        fg_ctx_set_npu_verify_min_tokens(ctx, min_tokens, 1);
+        fg_ctx_set_npu_verify_layers(ctx, min_tokens, mask);
         rc = fg_verify(ctx, vtoks4, 4, nth, logits.data(), nullptr);
         crc = (rc == 0) ? fg_commit(ctx, 1) : -1;
-        const int expected = min_tokens ? S.layers : 0;
+        const int expected = __builtin_popcount(mask);
+        const int shared = min_tokens ? S.layers - expected : 0;
         if (rc != 0 || crc != 0 || !all_finite(4) || !routed.valid ||
             routed.launched != expected || routed.joined != expected ||
-            ctr.shexp_gu_launch != 0 || ctr.shexp_dn_launch != 0 || ctx->npu_failed) {
+            ctr.shexp_gu_launch != shared || ctr.shexp_dn_launch != shared || ctx->npu_failed) {
             std::fprintf(stderr, "fg_selftest_verify_hmx_eligibility FAIL routed(%d) rc=%d crc=%d launch=%d wait=%d gu=%d dn=%d\n",
                          min_tokens, rc, crc, routed.launched, routed.joined, ctr.shexp_gu_launch, ctr.shexp_dn_launch);
             ok = false;

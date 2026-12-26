@@ -901,7 +901,7 @@ static int moe_w4a8_push_obuf(dma_queue *dq, int ycol, uint32_t *pushed, uint32_
     return 0;
 }
 
-static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t *popped,
+static int moe_w4a8_run_proj(dma_queue *dq, uint32_t kind, int ycol, uint32_t *pushed, uint32_t *popped,
                              struct oxn_hvx_pool *pool, int use_pool, int t0_hvx, uint32_t t0_tid,
                              const uint8_t *act_ub, const uint64_t *act_pa,
                              const uint8_t *w_ddr, uint32_t K, uint32_t O, uint32_t R,
@@ -926,8 +926,8 @@ static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t
     const uint32_t nkt     = K / 32u;
     const uint32_t no      = O / 32u;
     const uint32_t R64     = (R + 1u) >> 1;
-    const uint32_t strip   = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, K);
-    const uint32_t shift   = w4a8_shift_for_k(K);
+    const uint32_t strip   = oxn_moe_strip32_bytes(kind, K);
+    const uint32_t shift   = w4a8_shift_for_k(kind, K);
     const uint32_t C       = no < C_max ? no : C_max;
     const uint32_t n_steps = (no + C - 1u) / C;
 
@@ -1190,7 +1190,7 @@ static int moe_w4a8_run_proj(dma_queue *dq, int ycol, uint32_t *pushed, uint32_t
                 pjob.unp_cols     = nCb0;
                 pjob.unp_nkt      = next_nkt;
                 pjob.unp_strip    = next_p->strip;
-                pjob.unp_shift    = w4a8_shift_for_k(next_nkt * 32u);
+                pjob.unp_shift    = w4a8_shift_for_k(kind, next_nkt * 32u);
                 atomic_store_explicit(&pjob.next_unp, 0u, memory_order_relaxed);
                 next_deq_pending = 1;
                 next_deq_w_slot  = next_w;
@@ -1512,15 +1512,15 @@ static inline uint32_t w4a8_view_score(const struct w4a8_vtcm_view *v) {
          | ((uint32_t)(v->overlay_rg == 0) << 0);
 }
 
-static inline uint64_t w4a8_vtcm_need_view(uint32_t K, uint32_t FF,
+static inline uint64_t w4a8_vtcm_need_view(uint32_t kind, uint32_t K, uint32_t FF,
                                            uint32_t R_cap, uint32_t C_gu, uint32_t C_dn,
                                            int dbl_abuf, int overlay_rg, int no_raw) {
     const uint32_t r64_cap  = (R_cap + 1u) >> 1;
     const uint32_t nkt_k    = K / 32u;
     const uint32_t nkt_ff   = FF / 32u;
     const uint32_t c_max    = C_dn > C_gu ? C_dn : C_gu;
-    const uint32_t gu_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, K);
-    const uint32_t dn_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, FF);
+    const uint32_t gu_strip = oxn_moe_strip32_bytes(kind, K);
+    const uint32_t dn_strip = oxn_moe_strip32_bytes(kind, FF);
     const uint32_t act_ub   = au2048(r64_cap * nkt_k * OXN_W8A8_ACT_BYTES);
     const uint32_t raw_row  = ((2u * K) & 4095u) == 0u ? (2u * K + 128u) : (2u * K);
     const uint32_t raw_sz   = no_raw ? 0u : au2048(R_cap * 32u * raw_row);
@@ -1550,7 +1550,7 @@ static inline uint64_t w4a8_vtcm_need_view(uint32_t K, uint32_t FF,
 /* Wave 13B W4A8 VTCM view planner (priority: R_cap -> C_gu -> dbl_abuf -> C_dn -> overlay_rg=0).
  * Keeping C_dn and dbl_abuf ahead of overlay_rg=0 eliminates the 449-row C_dn=16->8 cliff at
  * 8 MiB VTCM AND allows independent short vs tall views inside the same DSP command! */
-static int w4a8_plan_view(uint8_t *vtcm, uint32_t vtcm_budget,
+static int w4a8_plan_view(uint32_t kind, uint8_t *vtcm, uint32_t vtcm_budget,
                           uint64_t act_pa_buf[2][128],
                           uint32_t K, uint32_t FF, uint32_t max_r_target,
                           int want_dbl_hint, int no_raw,
@@ -1590,7 +1590,7 @@ static int w4a8_plan_view(uint8_t *vtcm, uint32_t vtcm_budget,
                 for (int ci = 0; ci < 4 && !found_cfg; ci++) {
                     if (ci > 0 && cd_list[ci] == cd_list[ci - 1]) continue;
                     for (int oi = 0; oi < oi_max && !found_cfg; oi++) {
-                        if (w4a8_vtcm_need_view(K, FF, R_cap, cg_list[gi], cd_list[ci],
+                        if (w4a8_vtcm_need_view(kind, K, FF, R_cap, cg_list[gi], cd_list[ci],
                                                 dbl_try, oi, no_raw) <= (uint64_t)vtcm_budget) {
                             C_gu       = cg_list[gi];
                             C_dn       = cd_list[ci];
@@ -1609,8 +1609,8 @@ static int w4a8_plan_view(uint8_t *vtcm, uint32_t vtcm_budget,
     uint8_t *p = vtcm + 8192u;
     const uint32_t r64_cap  = (R_cap + 1u) >> 1;
     const uint32_t c_max    = C_dn > C_gu ? C_dn : C_gu;
-    const uint32_t gu_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, K);
-    const uint32_t dn_strip = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, FF);
+    const uint32_t gu_strip = oxn_moe_strip32_bytes(kind, K);
+    const uint32_t dn_strip = oxn_moe_strip32_bytes(kind, FF);
     const uint32_t act_ub_s = au2048(r64_cap * nkt_k * OXN_W8A8_ACT_BYTES);
     const uint32_t raw_sz   = no_raw ? 0u : au2048(R_cap * 32u * raw_row_bytes);
     const uint32_t gbuf_sz  = au2048(r64_cap * (nkt_ff * 4096u + 2048u));
@@ -1887,8 +1887,6 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                             uint32_t K, uint32_t FF, uint32_t E,
                             uint32_t gate_kind, uint32_t down_kind, uint32_t flags,
                             struct oxn_gemm_stats *st) {
-    (void)gate_kind;
-    (void)down_kind;
     const uint64_t t_begin = moe_cycles();
     memset(st, 0, sizeof(*st));
 
@@ -1900,10 +1898,10 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
     const uint32_t row_bytes        = 2u * K;
     const uint32_t raw_row_bytes    = (row_bytes & 4095u) == 0u ? (row_bytes + 128u) : row_bytes;
     const uint32_t raw_row_elms     = raw_row_bytes >> 1;
-    const uint32_t gu_strip         = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, K);
-    const uint32_t dn_strip         = oxn_moe_strip32_bytes(OXN_MOE_W_W4A8, FF);
-    const size_t gate_mat_bytes     = oxn_moe_matrix_bytes(OXN_MOE_W_W4A8, FF, K);
-    const size_t down_mat_bytes     = oxn_moe_matrix_bytes(OXN_MOE_W_W4A8, K, FF);
+    const uint32_t gu_strip         = oxn_moe_strip32_bytes(gate_kind, K);
+    const uint32_t dn_strip         = oxn_moe_strip32_bytes(down_kind, FF);
+    const size_t gate_mat_bytes     = oxn_moe_matrix_bytes(gate_kind, FF, K);
+    const size_t down_mat_bytes     = oxn_moe_matrix_bytes(down_kind, K, FF);
     const size_t exp_w_bytes        = gate_only
         ? gate_mat_bytes
         : (2u * gate_mat_bytes + down_mat_bytes);
@@ -1979,7 +1977,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
      * run with a strictly higher-throughput view (avoiding the 449-row C_dn/dbl/overlay cliff)
      * OR unlock full in-VTCM once-per-token activation pre-quantization! */
     struct w4a8_vtcm_view tall_view;
-    if (!w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, max_r, (E > 1u) ? 1 : 0, 0, &tall_view)) {
+    if (!w4a8_plan_view(gate_kind, vtcm, vtcm_bytes, act_pa_buf, K, FF, max_r, (E > 1u) ? 1 : 0, 0, &tall_view)) {
         return OXN_GEMM_EVTCM;
     }
     /* A YCOL descriptor is one complete column-major rectangle. */
@@ -2004,7 +2002,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             }
             if (cnt_le == 0u) continue;
             struct w4a8_vtcm_view cand;
-            if (w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, max_le,
+            if (w4a8_plan_view(gate_kind, vtcm, vtcm_bytes, act_pa_buf, K, FF, max_le,
                                (cnt_le > 1u) ? 1 : 0, 0, &cand) &&
                 cand.R_cap >= max_le) {
                 const uint32_t sc = w4a8_view_score(&cand);
@@ -2024,7 +2022,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 }
             }
             if (cnt_le > 0u &&
-                w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, max_le,
+                w4a8_plan_view(gate_kind, vtcm, vtcm_bytes, act_pa_buf, K, FF, max_le,
                                (cnt_le > 1u) ? 1 : 0, 0, &short_view)) {
                 has_short_view = 1;
                 short_r_cut    = best_cut;
@@ -2111,7 +2109,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             for (int pass = scan_e ? 0 : 1; pass <= 1 && !got_full; ++pass) {
                 const uint32_t rows = pass ? scan_r : max_r;
                 if (n_span > W4A8_PREQ_MAX_TOKS ||
-                    !w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, rows, 1, 1, &cand_noraw) ||
+                    !w4a8_plan_view(gate_kind, vtcm, vtcm_bytes, act_pa_buf, K, FF, rows, 1, 1, &cand_noraw) ||
                     cand_noraw.R_cap < rows || w4a8_view_score(&cand_noraw) < tall_score) continue;
                 start = pass ? scan_e : 0u;
                 const uint32_t free_b = vtcm_bytes - cand_noraw.vtcm_used;
@@ -2147,7 +2145,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     ? &short_view : &tall_view;
                 if (scan_e > 0u && !has_short_view) {
                     struct w4a8_vtcm_view cand_raw;
-                    if (w4a8_plan_view(vtcm, vtcm_bytes, act_pa_buf, K, FF, scan_r, 1, 0, &cand_raw) &&
+                    if (w4a8_plan_view(gate_kind, vtcm, vtcm_bytes, act_pa_buf, K, FF, scan_r, 1, 0, &cand_raw) &&
                         cand_raw.R_cap >= scan_r) {
                         const uint32_t free_b = vtcm_bytes - cand_raw.vtcm_used;
                         uint32_t cap = free_b / K;
@@ -2297,7 +2295,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 next_item_pref.no    = nkt_ff;
                 next_item_pref.C     = C_gu;
                 next_item_pref.strip = gu_strip;
-                next_item_pref.kind  = OXN_MOE_W_W4A8;
+                next_item_pref.kind  = gate_kind;
                 next_item_pref.nb    = nkt_k;
                 if (!gather_rows) {
                     next_item_pref.next_abuf    = raw_buf;
@@ -2325,7 +2323,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     next_item_pref.no    = nkt_ff;
                     next_item_pref.C     = C_gu;
                     next_item_pref.strip = gu_strip;
-                    next_item_pref.kind  = OXN_MOE_W_W4A8;
+                    next_item_pref.kind  = gate_kind;
                     next_item_pref.nb    = nkt_k;
                     if (!gather_rows) {
                         next_item_pref.next_abuf    = raw_buf;
@@ -2476,7 +2474,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 struct moe_w4a8_prefetched next_gate_pre;
                 uint32_t next_raw_seq = 0u;
                 int has_next_raw = 0;
-                rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+                rc = moe_w4a8_run_proj(dq, gate_kind, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                        act_ub[cur_a], act_pa[cur_a],
                                        w_gate, K, FF, R, C_gu,
                                        sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2524,13 +2522,13 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             up_next.no    = nkt_ff;
             up_next.C     = C_gu;
             up_next.strip = gu_strip;
-            up_next.kind  = OXN_MOE_W_W4A8;
+            up_next.kind  = gate_kind;
             up_next.nb    = nkt_k;
             struct moe_w4a8_prefetched up_pre;
             struct moe_w4a8_tail_comb  gate_tail;
             uint32_t flushed_obuf_seq = 0u;
             int      flushed_has_obuf = 0;
-            rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+            rc = moe_w4a8_run_proj(dq, gate_kind, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    act_ub[cur_a], act_pa[cur_a],
                                    w_gate, K, FF, R, C_gu,
                                    sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2557,7 +2555,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             dn_next.no    = nkt_k;
             dn_next.C     = C_dn;
             dn_next.strip = dn_strip;
-            dn_next.kind  = OXN_MOE_W_W4A8;
+            dn_next.kind  = gate_kind;
             dn_next.nb    = nkt_ff;
             if (!e_preq_full && !overlay_rg && has_next_item && !same_next_x) {
                 if (gather_rows && has_next_idx) {
@@ -2583,7 +2581,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
             int      up_has_raw = 0;
             struct moe_w4a8_prefetched dn_pre;
             struct moe_w4a8_tail_comb  up_tail;
-            rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+            rc = moe_w4a8_run_proj(dq, gate_kind, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    act_ub[cur_a], act_pa[cur_a],
                                    w_up, K, FF, R, C_gu,
                                    sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2615,7 +2613,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     uqj.unp_cols     = dn_Cb0;
                     uqj.unp_nkt      = nkt_ff;
                     uqj.unp_strip    = dn_strip;
-                    uqj.unp_shift    = w4a8_shift_for_k(FF);
+                    uqj.unp_shift    = w4a8_shift_for_k(down_kind, FF);
                     atomic_init(&uqj.next_unp, 0u);
                     fused_dn0 = 1;
                 }
@@ -2720,7 +2718,7 @@ static int oxn_moe_w4a8_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                 oxn_hvx_pool_wait(pool);
                 st->deq_pcycles += moe_cycles() - q0;
             }
-            rc = moe_w4a8_run_proj(dq, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
+            rc = moe_w4a8_run_proj(dq, gate_kind, (flags & OXN_MOE_F_YCOL) != 0, &pushed, &popped, pool, use_pool, t0_hvx, t0_tid,
                                    mid_ub, mid_pa,
                                    w_down, FF, K, R, C_dn,
                                    sbuf, wbuf, wt_sc, wt_bias2, out_slot,
@@ -2798,7 +2796,7 @@ int oxn_moe_ffn_run(uint8_t *vtcm, uint32_t vtcm_bytes, dma_queue *dq,
                     uint32_t K, uint32_t FF, uint32_t E,
                     uint32_t gate_kind, uint32_t down_kind, uint32_t flags,
                     struct oxn_gemm_stats *st) {
-    if (gate_kind == OXN_MOE_W_W4A8 || down_kind == OXN_MOE_W_W4A8) {
+    if (oxn_moe_is_w4a8(gate_kind) || oxn_moe_is_w4a8(down_kind)) {
         return oxn_moe_w4a8_run(vtcm, vtcm_bytes, dq, pool,
                                 x_base, x_cap, w_base, w_cap, slots, n_slots,
                                 y_base, y_cap, desc_ddr, d_cap,

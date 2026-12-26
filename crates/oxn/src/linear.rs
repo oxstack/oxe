@@ -1247,6 +1247,12 @@ impl NpuCtx {
             .unwrap_or(false)
     }
 
+    pub fn supports_moe_w4a8_grouped(&self) -> bool {
+        self.backend
+            .lock()
+            .is_ok_and(|mut b| b.be.supports_moe_w4a8_grouped())
+    }
+
     /// True if the underlying backend advertises Wave 12 `MOE_KIND_W4A8` (`CAP_W4A8_MOE`) support.
     pub fn supports_moe_ffn_w4a8(&self) -> bool {
         self.backend

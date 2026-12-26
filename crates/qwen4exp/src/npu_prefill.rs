@@ -24,15 +24,16 @@ use oxn::Backend;
 /// Default minimum ubatch width for offloading dense prefill projections to the NPU.
 pub const DEFAULT_MIN_TOKENS: usize = 32;
 
-/// Minimum speculative verify burst width when `OXE_QWEN4_VERIFY_HMX=auto|on`.
+/// Minimum speculative verify burst width when `OXE_QWEN4_VERIFY_HMX=auto|on|grouped`.
 pub const DEFAULT_VERIFY_MIN_TOKENS: usize = 4;
 
-/// Opt-in Qwen4 concurrent Hexagon+Oryon `M=16..31` speculative verify split (`OXE_QWEN4_VERIFY_HMX`).
+/// Opt-in Qwen4 concurrent Hexagon+Oryon `M=4..31` speculative verify split (`OXE_QWEN4_VERIFY_HMX`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyHmxMode {
     Off,
     Auto,
     On,
+    Grouped,
 }
 
 pub fn verify_hmx_env_mode() -> VerifyHmxMode {
@@ -44,6 +45,7 @@ pub fn verify_hmx_env_mode() -> VerifyHmxMode {
     {
         "on" | "1" | "true" => VerifyHmxMode::On,
         "auto" => VerifyHmxMode::Auto,
+        "grouped" => VerifyHmxMode::Grouped,
         _ => VerifyHmxMode::Off,
     }
 }
@@ -396,6 +398,7 @@ struct PdUsage {
     lease_depth: AtomicUsize,
     stream_active: AtomicBool,
     verify_hmx_mode: AtomicU8,
+    grouped_admitted: AtomicBool,
     stream_capable: AtomicBool,
 }
 
@@ -405,6 +408,7 @@ impl PdUsage {
             VerifyHmxMode::Off => 0,
             VerifyHmxMode::Auto => 1,
             VerifyHmxMode::On => 2,
+            VerifyHmxMode::Grouped => 3,
         };
         Self {
             #[cfg(test)]
@@ -418,6 +422,7 @@ impl PdUsage {
             lease_depth: AtomicUsize::new(0),
             stream_active: AtomicBool::new(false),
             verify_hmx_mode: AtomicU8::new(vmode),
+            grouped_admitted: AtomicBool::new(false),
             stream_capable: AtomicBool::new(false),
         }
     }
@@ -531,6 +536,9 @@ impl Backend for BoundedBackend {
     }
     fn supports_moe_ffn_q6k(&mut self) -> bool {
         self.inner.supports_moe_ffn_q6k()
+    }
+    fn supports_moe_w4a8_grouped(&mut self) -> bool {
+        self.inner.supports_moe_w4a8_grouped()
     }
     fn supports_moe_ffn_w4a8(&mut self) -> bool {
         self.inner.supports_moe_ffn_w4a8()
@@ -1607,7 +1615,7 @@ unsafe impl Sync for MoeHotChunk {}
 /// FastRPC-mapped `rpcmem` backing for one layer's zero-copy hot-expert tier.
 /// May span 1 or more `MoeHotChunk` runs inside this layer's CDSP session so 32/16 MiB Po2 slabs
 /// pack at 95–99% utilization without slab-boundary fragmentation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct MoeHotSlice {
     /// FastRPC buffer slot of the first chunk in this layer's session.
     pub slab_slot: u32,
@@ -2898,6 +2906,10 @@ impl Qwen4NpuPrefill {
         let moe_w4a8_supported = ctx.supports_moe_ffn_w4a8();
         let moe_w4a8_active =
             moe_w4a8_supported && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
+        // No fallback to coarse verify when a grouped command cannot be issued.
+        let moe_w4a8_active = moe_w4a8_active
+            && (pd_usage.verify_hmx_mode.load(Ordering::Relaxed) != 3
+                || ctx.supports_moe_w4a8_grouped());
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_env = std::env::var("OXE_NPU_HC_PRE_GATED")
             .map(|v| v != "0")
@@ -3549,9 +3561,19 @@ impl Qwen4NpuPrefill {
         self.moe_ready.store(0, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_grouped_verify_for_test(&self) {
+        self.pd_usage.verify_hmx_mode.store(3, Ordering::Release);
+    }
+
+    pub(crate) fn grouped_verify(&self) -> bool {
+        self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) == 3
+    }
+
     /// True when `OXE_QWEN4_VERIFY_HMX` enables concurrent `M=4..31` HMX+CPU verify split.
     pub fn verify_hmx_enabled(&self) -> bool {
         match self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) {
+            3 => self.moe_w4a8_active() && self.pd_usage.grouped_admitted.load(Ordering::Acquire),
             2 => true,
             1 => {
                 self.hc_chain_supported
@@ -3681,11 +3703,6 @@ impl Qwen4NpuPrefill {
         !self.failed.load(Ordering::Acquire)
             && self.moe.iter().any(Option::is_some)
             && self.moe_w4a8_active.load(Ordering::Acquire)
-    }
-
-    /// Called only during expert admission, before publishing the executor.
-    pub(crate) fn use_native_moe(&self) {
-        self.moe_w4a8_active.store(false, Ordering::Release);
     }
 
     /// Stable arithmetic identity tag for Wave 12 W4A8 MoE (`"w4a8"` when active, `"strict"`
@@ -3860,15 +3877,126 @@ impl Qwen4NpuPrefill {
             .sum()
     }
 
+    /// Allocate a separate mirror, leaving every native CPU slot intact. A session
+    /// may run out of mappings before RAM runs out. Keep its completed layers and
+    /// carry unused RAM forward to the next session, preserving original layer IDs.
     pub(crate) fn alloc_duplicate_tier(
         &self,
-        slots: &[usize],
-        count: usize,
+        eligible: &[bool],
+        slot_bytes: usize,
+        floor: usize,
+        limit: usize,
         spare: usize,
     ) -> Result<Vec<MoeHotSlice>, String> {
-        let ns = self.moe.len().max(1);
-        let cap = if ns > 2 { 850 << 20 } else { HOT_TIER_PD_CAP };
-        self.alloc_budgeted(slots, count, cap, MAX_HOT_SLAB_BYTES, spare / ns)
+        if !self.supports_moe_ffn_slab()
+            || floor == 0
+            || floor > limit
+            || slot_bytes == 0
+            || !slot_bytes.is_multiple_of(4096)
+            || spare / slot_bytes < floor
+        {
+            return Ok(Vec::new());
+        }
+        let ns = self.moe.len();
+        let cap = if ns > 2 { 850 << 20 } else { HOT_TIER_PD_CAP }.min(MAX_PD_BYTES);
+        let slab = if ns > 2 { 32 << 20 } else { MAX_HOT_SLAB_BYTES }.min(oxn::MAX_SLOT_BYTES);
+        let mut slices = vec![
+            MoeHotSlice {
+                slot_bytes,
+                ..Default::default()
+            };
+            eligible.len()
+        ];
+        let ctx = self
+            .ctx
+            .lock()
+            .map_err(|_| "qwen4-npu: ctx mutex poisoned")?;
+        let before = self.mapped_bytes();
+        let mut remaining = eligible.iter().filter(|&&v| v).count();
+        for (session, staging) in self.moe.iter().enumerate() {
+            let layers: Vec<_> = eligible
+                .iter()
+                .enumerate()
+                .filter_map(|(l, &ok)| {
+                    (ok && contiguous_layer_session(l as i32, self.n_trunk_layers, ns) == session)
+                        .then_some(l)
+                })
+                .collect();
+            let available = spare.saturating_sub(self.mapped_bytes().saturating_sub(before));
+            let fair = (available / slot_bytes / remaining.max(1)).clamp(floor, limit);
+            remaining -= layers.len();
+            if staging.is_none() || layers.is_empty() {
+                continue;
+            }
+            let budget = available.min(cap.saturating_sub(self.pd_usage.reserved_bytes(session)));
+            let mappings = (oxn::MAX_SLOTS - 1).saturating_sub(self.pd_usage.used_slots(session));
+            let mut chunk = slab / slot_bytes;
+            let capacity = (budget / slot_bytes).min(mappings * chunk);
+            let planned = layers.len().min(capacity / floor);
+            if planned == 0 {
+                continue;
+            }
+            let target = (capacity / planned).min(fair) * planned;
+            let mut buffers = Vec::new();
+            let mut allocated = 0;
+            while buffers.len() < mappings && allocated < target {
+                let count = chunk.min(target - allocated);
+                match ctx.alloc_aux_buf(session, count * slot_bytes) {
+                    Ok(buf) => {
+                        buffers.push((buf, count * slot_bytes));
+                        allocated += count;
+                    }
+                    Err(_) if count > 1 => chunk = count / 2,
+                    Err(_) => break,
+                }
+            }
+            // Split only whole slots. Recompute depth after an unexpected ENOMEM.
+            let admitted = planned.min(allocated / floor);
+            let depth = (allocated / admitted.max(1)).min(limit);
+            let mut used = 0;
+            let mut bi = 0;
+            for &l in &layers[..admitted] {
+                let mut need = depth;
+                let slice = &mut slices[l];
+                while need > 0 {
+                    let (buf, len) = buffers[bi];
+                    let count = need.min((len - used) / slot_bytes);
+                    debug_assert!(count > 0 && used < oxn::MAX_SLOT_BYTES);
+                    slice.chunks.push(MoeHotChunk {
+                        slab_slot: buf.slot,
+                        slab_off: used as u32,
+                        ptr: buf.ptr.wrapping_add(used),
+                        count,
+                    });
+                    need -= count;
+                    used += count * slot_bytes;
+                    if used == len {
+                        bi += 1;
+                        used = 0;
+                    }
+                }
+                let first = slice.chunks[0];
+                slice.slab_slot = first.slab_slot;
+                slice.slab_off = first.slab_off;
+                slice.ptr = first.ptr;
+                slice.slots = depth;
+            }
+            // Only the most recently allocated buffers may be freed. Any
+            // unreleased DMA is still charged via mapped_bytes().
+            for &(buf, _) in buffers[bi + usize::from(used != 0)..].iter().rev() {
+                if ctx.free_aux_buf(buf).is_err() {
+                    break;
+                }
+            }
+        }
+        // Grouped verify is all opt-in, including the dense part of the
+        // split. Do not start a lease for a machine with no usable mirrors.
+        if self.grouped_verify() {
+            self.pd_usage
+                .grouped_admitted
+                .store(slices.iter().any(|s| s.slots >= floor), Ordering::Release);
+        }
+        Ok(slices)
     }
 
     pub fn alloc_moe_hot_tier_with_cap(
@@ -3877,23 +4005,6 @@ impl Qwen4NpuPrefill {
         max_slots_per_layer: usize,
         pd_cap: usize,
         max_slab_bytes: usize,
-    ) -> Result<Vec<MoeHotSlice>, String> {
-        self.alloc_budgeted(
-            layer_slot_bytes,
-            max_slots_per_layer,
-            pd_cap,
-            max_slab_bytes,
-            usize::MAX,
-        )
-    }
-
-    fn alloc_budgeted(
-        &self,
-        layer_slot_bytes: &[usize],
-        max_slots_per_layer: usize,
-        pd_cap: usize,
-        max_slab_bytes: usize,
-        spare: usize,
     ) -> Result<Vec<MoeHotSlice>, String> {
         if !self.supports_moe_ffn_slab() || layer_slot_bytes.is_empty() || max_slots_per_layer == 0
         {
@@ -3933,9 +4044,7 @@ impl Qwen4NpuPrefill {
                 if l0 >= l1 {
                     return true;
                 }
-                let avail_bytes = pd_cap
-                    .saturating_sub(self.pd_usage.reserved_bytes(s))
-                    .min(spare);
+                let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
                 let sum_slot: usize = layer_slot_bytes[l0..l1].iter().copied().sum();
                 sum_slot
                     .saturating_mul(max_slots_per_layer)
@@ -3972,9 +4081,7 @@ impl Qwen4NpuPrefill {
             let sess_slots = &layer_slot_bytes[l0..l1];
             let sum_slot: usize = sess_slots.iter().copied().sum();
             let max_layer_slot = sess_slots.iter().copied().max().unwrap_or(0);
-            let avail_bytes = pd_cap
-                .saturating_sub(self.pd_usage.reserved_bytes(s))
-                .min(spare);
+            let avail_bytes = pd_cap.saturating_sub(self.pd_usage.reserved_bytes(s));
             // Reserve 1 FastRPC slot per session for lazy `OXN_OP_BATCH` command buffer.
             let avail_slots = oxn::MAX_SLOTS
                 .saturating_sub(1)
@@ -11477,13 +11584,69 @@ mod tests {
     }
 
     #[test]
+    fn w4a8_whole_layers_survive_budget_and_session_limits() {
+        const STRIDE: usize = 4096;
+        const LAYER: usize = 64 * STRIDE;
+        // Small slots exercise exactly the real allocator and FastRPC bookkeeping.
+        for (bytes, count) in [(40 * LAYER, 40), (24 * LAYER, 24), (LAYER - 1, 0), (0, 0)] {
+            let (npu, _) = make_sim_multi_sess_npu(&[0, 0, 0], &[16; 3], 850);
+            let before = npu.mapped_bytes();
+            let slices = npu
+                .alloc_duplicate_tier(&[true; 40], STRIDE, 64, 256, bytes)
+                .unwrap();
+            assert_eq!(npu.mapped_bytes() - before, count * LAYER);
+            for l in 0..40 {
+                let slots = slices.get(l).map_or(0, |s| s.slots);
+                assert_eq!(slots, if l < count { 64 } else { 0 });
+                if slots != 0 {
+                    let s = &slices[l];
+                    assert!(s.slot_loc(63).is_some());
+                    assert!(s.slot_loc(64).is_none());
+                }
+            }
+        }
+        let (npu, _) = make_sim_multi_sess_npu(&[0; 3], &[16, oxn::MAX_SLOTS - 1, 16], 850);
+        let mut eligible = [true; 40];
+        eligible[1] = false;
+        let slices = npu
+            .alloc_duplicate_tier(&eligible, STRIDE, 64, 256, 40 * LAYER)
+            .unwrap();
+        for (l, s) in slices.iter().enumerate() {
+            assert_eq!(s.slots >= 64, l != 1 && !(13..27).contains(&l));
+        }
+        assert_eq!(npu.pd_usage.used_slots(1), oxn::MAX_SLOTS - 1);
+    }
+
+    #[test]
+    fn w4a8_mapping_failure_keeps_whole_layers_and_rolls_back_fragments() {
+        const STRIDE: usize = 4096;
+        const LAYER: usize = 64 * STRIDE;
+        for (room, layers) in [(3 * LAYER, 3), (LAYER - STRIDE, 0)] {
+            let (npu, used) = make_sim_multi_sess_npu(&[0], &[16], 64);
+            // Only the backend sees this IOVA pressure. The first map will fail.
+            used.lock().unwrap()[0] = (64 << 20) - room;
+            let before = npu.mapped_bytes();
+            let slices = npu
+                .alloc_duplicate_tier(&[true; 6], STRIDE, 64, 64, 6 * LAYER)
+                .unwrap();
+            for (l, slice) in slices.iter().enumerate() {
+                assert_eq!(slice.slots, if l < layers { 64 } else { 0 });
+            }
+            assert_eq!(npu.mapped_bytes() - before, layers * LAYER);
+            assert_eq!(used.lock().unwrap()[0], (64 << 20) - room + layers * LAYER);
+        }
+    }
+
+    #[test]
     fn purwa_duplicate_slabs_obey_remaining_cpu_budget() {
         let (npu, _) = make_sim_multi_sess_npu(&[673, 705, 689], &[24, 25, 25], 850);
         let before = npu.mapped_bytes();
-        let slots = [1720320; 40];
-        let _ = npu.alloc_duplicate_tier(&slots, 64, 0).unwrap();
+        let slots = [true; 40];
+        let _ = npu.alloc_duplicate_tier(&slots, 1720320, 8, 64, 0).unwrap();
         assert_eq!(before, npu.mapped_bytes());
-        let _ = npu.alloc_duplicate_tier(&slots, 64, 96 << 20).unwrap();
+        let _ = npu
+            .alloc_duplicate_tier(&slots, 1720320, 8, 64, 96 << 20)
+            .unwrap();
         let added = npu.mapped_bytes() - before;
         assert!(added > 0 && added <= 96 << 20);
         for session in 0..3 {

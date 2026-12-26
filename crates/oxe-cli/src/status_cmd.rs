@@ -60,6 +60,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         println!("{line}");
     }
+    if let Some(line) = snapshot
+        .hardware
+        .engine
+        .throughput
+        .as_ref()
+        .and_then(|t| t.silicon.as_ref())
+        .and_then(w4a8_line)
+    {
+        println!("{line}");
+    }
     if let Some(latin) = snapshot.latin_vocab_only {
         println!(
             "English-only boost  Qwen4 {}  Nano {}",
@@ -181,6 +191,15 @@ fn status_line(snapshot: &ControlStatus) -> String {
 
 fn rate(value: Option<f64>) -> String {
     value.map_or_else(|| "—".into(), |rate| format!("{rate:.1} tok/s"))
+}
+
+fn w4a8_line(silicon: &Value) -> Option<String> {
+    let layers = silicon["w4a8_layers"].as_u64()?;
+    let total = silicon["total_layers"].as_u64()?;
+    let tail = silicon["cpu_tail_layers"].as_u64()?;
+    Some(format!(
+        "W4A8 MoE  {layers}/{total} layers prepared · CPU tail {tail}"
+    ))
 }
 
 fn throughput_line(throughput: &ThroughputTelemetry) -> Option<String> {
@@ -413,6 +432,16 @@ pub fn decisions(args: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w4a8_layer_counts() {
+        assert_eq!(w4a8_line(&serde_json::json!({})), None);
+        let status = serde_json::json!({"w4a8_layers":24,"total_layers":40,"cpu_tail_layers":16});
+        assert_eq!(
+            w4a8_line(&status).unwrap(),
+            "W4A8 MoE  24/40 layers prepared · CPU tail 16"
+        );
+    }
 
     #[test]
     fn accelerators_without_live_engine_telemetry() {
