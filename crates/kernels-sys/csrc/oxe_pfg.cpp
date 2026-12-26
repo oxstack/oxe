@@ -256,6 +256,48 @@ static void pg_mk_f32_dup(int K, const __fp16 * Bp, const __fp16 * Ap, float * T
     }
 }
 
+#if defined(KERNELS_SYS_APPLE_LINUX) && defined(__ARM_FEATURE_FP16_FML)
+extern "C" bool oxe_m2_linux();
+
+// Use widening FMA on the existing [k][8] panel. Like pg_mk_f32_dup,
+// both QK and PV accumulate in FP32 in increasing k order. No FP16
+// product rounding, even for logits beyond the finite half range.
+static void pg_mk_f32_m2(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
+    for (int chalf = 0; chalf < 2; chalf++) {
+        float32x4_t acc[PG_MR][2] = {};
+        const __fp16 * ap = Ap + chalf * 8;
+        const __fp16 * bp = Bp;
+        for (int k = 0; k < K; k++) {
+            const float16x8_t av = vld1q_f16(ap);
+            const float16x8_t bv = vld1q_f16(bp);
+            acc[0][0] = vfmlalq_laneq_low_f16(acc[0][0], av, bv, 0);
+            acc[0][1] = vfmlalq_laneq_high_f16(acc[0][1], av, bv, 0);
+            acc[1][0] = vfmlalq_laneq_low_f16(acc[1][0], av, bv, 1);
+            acc[1][1] = vfmlalq_laneq_high_f16(acc[1][1], av, bv, 1);
+            acc[2][0] = vfmlalq_laneq_low_f16(acc[2][0], av, bv, 2);
+            acc[2][1] = vfmlalq_laneq_high_f16(acc[2][1], av, bv, 2);
+            acc[3][0] = vfmlalq_laneq_low_f16(acc[3][0], av, bv, 3);
+            acc[3][1] = vfmlalq_laneq_high_f16(acc[3][1], av, bv, 3);
+            acc[4][0] = vfmlalq_laneq_low_f16(acc[4][0], av, bv, 4);
+            acc[4][1] = vfmlalq_laneq_high_f16(acc[4][1], av, bv, 4);
+            acc[5][0] = vfmlalq_laneq_low_f16(acc[5][0], av, bv, 5);
+            acc[5][1] = vfmlalq_laneq_high_f16(acc[5][1], av, bv, 5);
+            acc[6][0] = vfmlalq_laneq_low_f16(acc[6][0], av, bv, 6);
+            acc[6][1] = vfmlalq_laneq_high_f16(acc[6][1], av, bv, 6);
+            acc[7][0] = vfmlalq_laneq_low_f16(acc[7][0], av, bv, 7);
+            acc[7][1] = vfmlalq_laneq_high_f16(acc[7][1], av, bv, 7);
+            ap += PG_NR;
+            bp += 8;
+        }
+        for (int i = 0; i < PG_MR; i++) {
+            float * t = T + i * PG_NR + chalf * 8;
+            vst1q_f32(t, acc[i][0]);
+            vst1q_f32(t + 4, acc[i][1]);
+        }
+    }
+}
+#endif
+
 static void pg_mk_f32_elem(int K, const __fp16 * Bp, const __fp16 * Ap, float * T) {
 #if defined(__aarch64__) && defined(__ARM_FEATURE_MATMUL_INT8) && defined(__AARCH64EL__) && !defined(NO_ASM_KERNELS)
 #include "oxe_pfg_asm.inc"
@@ -548,8 +590,13 @@ static int oxe_pfg_unit_impl(int hd, int ncol, int group, int pos0, float scale,
     int32_t * LIM = (int32_t *) (base + L.lim);
     float * T = (float *) (base + L.t);
 
-    const pg_mk_fn mk_qk = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_qk, mk);
-    const pg_mk_fn mk_pv = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_pv, mk);
+    pg_mk_fn mk_qk = kq_f32 ? pg_pick_f32(mk) : pg_pick(fold_qk, mk);
+#if defined(KERNELS_SYS_APPLE_LINUX) && defined(__ARM_FEATURE_FP16_FML)
+    if (kq_f32 && mk == 0 && hd == 128 && group == 16 && oxe_m2_linux()) {
+        mk_qk = pg_mk_f32_m2;
+    }
+#endif
+    const pg_mk_fn mk_pv = kq_f32 ? mk_qk : pg_pick(fold_pv, mk);
 
     // Q^T panels in the QK head-dim order (pad columns 0), per-column position, running max /
     // sum, O = 0

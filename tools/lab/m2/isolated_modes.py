@@ -186,6 +186,7 @@ def run(args, arm, resident_arms=None):
             elapsed = time.monotonic() - start
             done.set()
             monitor.join()
+        peak = max(peak, temperature())
         faults = major_faults() - initial_faults
         if args.residency:
             cache_after = cache_snapshot(server.pid, caches)
@@ -245,6 +246,32 @@ def run(args, arm, resident_arms=None):
         print(json.dumps(record), flush=True)
         if args.shadow and not shadow["rows"]:
             raise RuntimeError("empty shadow probe")
+        return record
+
+    def conversation():
+        # Keep generated IDs verbatim. Retokenizing decoded text can silently
+        # change the prefix at a turn boundary. Prepare all suffixes up front.
+        suffixes = []
+        for question in (
+            "How does a seed start growing?",
+            "What role does water play?",
+            "How do the first leaves help?",
+            "How can I tell when to transplant the seedling?",
+        ):
+            content = ("\n\n" if suffixes else "") + f"Question: {question}\nAnswer:"
+            body = json.dumps(dict(content=content, add_special=not suffixes)).encode()
+            req = urllib.request.Request(url + "/tokenize", body, {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                suffixes.append(json.load(response)["tokens"])
+        history = []
+        for turn, suffix in enumerate(suffixes, 1):
+            history.extend(suffix)
+            body = dict(prompt=history, temperature=0, n_predict=32, ignore_eos=True,
+                        cache_prompt=turn > 1, return_tokens=True)
+            row = request(f"turn-{turn}", body, cool=turn == 1, completion=True)
+            if (row["cache_n"] > 0) != (turn > 1):
+                raise RuntimeError("unexpected multi-turn prefix reuse")
+            history.extend(row["tokens"])
 
     log = tempfile.TemporaryFile()
     server = subprocess.Popen(cmd, env=env, stderr=log)
@@ -324,6 +351,8 @@ def run(args, arm, resident_arms=None):
                 if not args.long:
                     for case in ("prose", "code", "cold", "warm"):
                         request(case, inputs[case], completion=True)
+                    if args.turns:
+                        conversation()
                 continue
             if not (args.long or args.sweep or args.sustained):
                 request("prose", "Explain in one short sentence why ice is slippery.")
@@ -407,6 +436,8 @@ if __name__ == "__main__":
     parser.add_argument("--sensors", action="store_true",
                         help="sample system and cluster power and frequencies across each HTTP request")
     parser.add_argument("--archive", action="store_true", help="replay v0.9.9 completion bodies")
+    parser.add_argument("--turns", action="store_true",
+                        help="append four back-to-back 32-token turns to --short --archive")
     parser.add_argument("--rows", type=int, choices=(512, 1024, 2048, 4096), default=4096,
                         help="truncate the archived prefill for screening")
     parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=4,
@@ -435,6 +466,8 @@ if __name__ == "__main__":
         parser.error("--sam and --dspark require mini")
     if options.archive and (options.shadow or options.summary or options.sustained or options.sweep):
         parser.error("--archive requires standard, short or long requests")
+    if options.turns and not (options.short and options.archive):
+        parser.error("--turns requires --short --archive")
     if options.rows != 4096 and not (options.archive and options.long):
         parser.error("--rows requires --archive --long")
     if options.context == 512 and not options.short:

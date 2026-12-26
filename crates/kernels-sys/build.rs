@@ -258,6 +258,9 @@ fn main() {
         // assembly needs I8MM, guarded separately in oxe_ops.cpp.
         apple_cpu::variants("oxe_ggml_ops", &mut ops.clone(), &mut ops, CPU_ARCH);
     } else {
+        if apple_linux {
+            ops.define("KERNELS_SYS_APPLE_LINUX", None);
+        }
         arm_flags::configure(&mut ops, CPU_ARCH, true);
         ops.file(csrc.join("oxe_isa_roof.cpp"))
             .compile("oxe_ggml_ops");

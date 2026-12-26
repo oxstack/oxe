@@ -2766,6 +2766,58 @@ fn gemv_f32_4r_bitwise_matches_vec_dot() {
     }
 }
 
+#[test]
+fn pv_q8_gqa6_full_and_tail_chunks_match_reference_bits() {
+    let (hd, cols, start) = (128usize, 48usize, 256usize);
+    let mut rng = Rng::new(0x0004_8256);
+    let stride = QType::Q8_0.row_bytes(hd);
+    let mut v = random_rows(QType::Q8_0, start + 256, hd, &mut rng);
+    for block in v.chunks_exact_mut(34).step_by(3) {
+        block[1] |= 0x80;
+    }
+    let ps = start + 256 + 7;
+    for len in [4, 32, 128, 252, 255, 256] {
+        let mut probs = vec![0x7e00u16; ps * cols];
+        for row in probs.chunks_exact_mut(ps) {
+            for h in &mut row[start..start + len] {
+                // Include subnormals and keep every position active.
+                *h = 1 + (rng.next_u64() % 0x3c00) as u16;
+            }
+        }
+        let mut reference = vec![f32::NAN; cols * hd];
+        let mut actual = reference.clone();
+        let mut scratch = vec![0.; 2 * len * cols];
+        for (fast, out) in [(false, &mut reference), (true, &mut actual)] {
+            let kernel = if fast {
+                ffi::oxe_pv_q8_fast
+            } else {
+                ffi::oxe_pv_q8
+            };
+            scratch.fill(f32::NAN);
+            // SAFETY: both kernels receive complete Q8 rows and padded
+            // probability columns through start + len, and full fast scratch.
+            unsafe {
+                kernel(
+                    hd as c_int,
+                    v.as_ptr(),
+                    stride as i64,
+                    start as c_int,
+                    (start + len) as c_int,
+                    probs.as_ptr(),
+                    ps as i64,
+                    cols as c_int,
+                    out.as_mut_ptr(),
+                    scratch.as_mut_ptr(),
+                )
+            }
+        }
+        for (i, (&got, &want)) in actual.iter().zip(&reference).enumerate() {
+            assert!(got.is_finite());
+            assert_eq!(got.to_bits(), want.to_bits(), "len={len} i={i}");
+        }
+    }
+}
+
 /// P1c: `oxe_pv_q8_fast` with exact zero-probability position skipping matches `oxe_pv_q8`
 /// bit-for-bit across all-zero, sparse (95% zero), mixed +0/-0, and dense probability chunks.
 #[test]
@@ -2782,7 +2834,7 @@ fn pv_q8_fast_sparse_zero_skip_bitwise() {
             }
             quantize_act(ActType::Q8_0, &vf, &mut v[p * rb..(p + 1) * rb]);
         }
-        for &ncol in &[1usize, 3, 4, 8, 12, 16] {
+        for &ncol in &[1usize, 3, 4, 8, 12, 16, 48] {
             let ps = np + 16;
             let nc4 = ncol.div_ceil(4) * 4;
             let mut scr_ref = vec![0f32; np * nc4];
