@@ -849,7 +849,7 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
         return;
     }
     device uint *scores=storage+t*16384;
-    threadgroup uint totals[8], threshold;
+    threadgroup uint totals[8];
     for(uint i=tid/32;i<n;i+=8) {
         float4 dots=0;
         uint lane=tid%32;
@@ -859,21 +859,55 @@ kernel void step_indices(device const float4 *q,device const half4 *k,device uin
         dots=max(simd_sum(dots),float4(0.f));
         if(!lane) scores[i]=as_type<uint>(dots.x+dots.y+dots.z+dots.w);
     }
-    if(!tid) { threshold=0; }
-    threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-    for(int b=30;b>=0;--b) {
-        uint test=threshold|(1u<<b), count=0;
-        for(uint j=tid;j<n;j+=256) count+=scores[j]>=test;
-        count=simd_sum(count);
-        if(tid%32==0) totals[tid/32]=count;
-        threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
-        if(!tid) {
-            uint num=0;
-            for(uint j=0;j<8;++j) num+=totals[j];
-            if(num>=512) threshold=test;
+    // Narrow the boundary bucket five bits at a time. Each SIMD group
+    // owns one histogram. All groups derive the same next bucket, so
+    // there is no serial threshold update or device fence per round.
+    threadgroup atomic_uint bins[256];
+    threadgroup uint boundary[32];
+    threadgroup_barrier(mem_flags::mem_device);
+    uint prefix=0, fixedBits=0, remaining=512, lane=tid%32;
+    for(int shift=27;;shift=max(0,shift-5)) {
+        atomic_store_explicit(bins+tid,0u,memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for(uint j=tid;j<n;j+=256) {
+            uint value=scores[j];
+            if((value&fixedBits)==prefix)
+                atomic_fetch_add_explicit(bins+(tid/32)*32+((value>>shift)&31),1u,memory_order_relaxed);
         }
-        threadgroup_barrier(mem_flags::mem_device|mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint count=0;
+        for(uint g=0;g<8;++g)
+            count+=atomic_load_explicit(bins+g*32+31-lane,memory_order_relaxed);
+        uint above=simd_prefix_exclusive_sum(count);
+        bool owner=above<remaining && remaining<=above+count;
+        prefix|=simd_sum(owner ? (31-lane)<<shift : 0u);
+        fixedBits=UINT_MAX<<shift;
+        remaining-=simd_sum(owner ? above : 0u);
+        uint size=simd_sum(owner ? count : 0u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(!shift) break;
+        if(size<=32) {
+            // Only the score matters here. select_pools resolves equal
+            // scores by original pool index and emits in physical order.
+            if(!tid) atomic_store_explicit(bins,0u,memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for(uint j=tid;j<n;j+=256) {
+                uint value=scores[j];
+                if((value&fixedBits)==prefix)
+                    boundary[atomic_fetch_add_explicit(bins,1u,memory_order_relaxed)]=value;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint v=lane<size ? boundary[lane] : 0;
+            for(uint width=2;width<=32;width*=2)
+                for(uint d=width/2;d;d/=2) {
+                    uint peer=simd_shuffle_xor(v,d);
+                    v=((lane&width)!=0)==((lane&d)!=0) ? max(v,peer) : min(v,peer);
+                }
+            prefix=simd_sum(lane+1==remaining ? v : 0u);
+            break;
+        }
     }
+    uint threshold=prefix;
     uint above=0;
     for(uint j=tid;j<n;j+=256) above+=scores[j]>threshold;
     above=simd_sum(above);
@@ -1082,8 +1116,44 @@ inline uint step_rank(uint bits) {
            (bits&0x80000000u ? ~bits : bits^0x80000000u);
 }
 
-// Each SIMD group emits a sorted list. No global top-k member can be
-// below rank k within its own stripe. 31 * 8192 covers the 248320 head.
+// Rank first, then smaller token ID. Rank zero pads short lists and is
+// strictly below every finite FP32 rank, including negative zero.
+inline uint2 step_better(uint2 a,uint2 b) {
+    return a.x>b.x || (a.x==b.x && a.y<b.y) ? a : b;
+}
+inline uint2 step_order(uint2 a,uint2 b,bool high) {
+    return (a.x>b.x || (a.x==b.x && a.y<b.y))==high ? a : b;
+}
+inline uint2 step_sort32(uint2 a,uint lane) {
+    for(uint w=2;w<=32;w*=2)
+        for(uint d=w/2;d;d/=2)
+            a=step_order(a,simd_shuffle_xor(a,d),bool(lane&w)==bool(lane&d));
+    return a;
+}
+inline uint2 step_merge32(uint2 a,uint lane) {
+    for(uint d=16;d;d/=2)
+        a=step_order(a,simd_shuffle_xor(a,d),!(lane&d));
+    return a;
+}
+// Each SIMD group holds a descending 64-entry list in two registers
+// per lane. Reverse the second input and retain the upper bitonic half.
+inline void step_merge64(thread uint2 &a,thread uint2 &b,uint2 c,uint2 d,uint lane) {
+    uint2 x=step_better(a,simd_shuffle_xor(d,31));
+    uint2 y=step_better(b,simd_shuffle_xor(c,31));
+    a=step_merge32(step_better(x,y),lane);
+    b=step_merge32(step_order(x,y,false),lane);
+}
+// Insert the next winner from every lane in parallel. Once no lane
+// beats the kth entry all remaining candidates are dominated.
+inline bool step_insert(thread uint2 &a,thread uint2 &b,uint2 v,uint k,uint lane) {
+    uint2 cut=simd_shuffle(k<=32 ? a : b,(k-1)%32);
+    if(!simd_any(v.x>cut.x || (v.x==cut.x && v.y<cut.y))) return false;
+    uint2 next=step_sort32(v,lane);
+    if(k<=32) a=step_merge32(step_better(a,simd_shuffle_xor(next,31)),lane);
+    else step_merge64(a,b,next,uint2(0),lane);
+    return true;
+}
+
 kernel void step_topk_stripe(device const uint *x, device uint2 *lists, constant uint &k,
                              uint2 p [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     x+=p.y*248320;
@@ -1093,17 +1163,24 @@ kernel void step_topk_stripe(device const uint *x, device uint2 *lists, constant
         uint i=base+j*8192;
         ranks[j]=i<248320 ? step_rank(x[i]) : 0;
     }
-    for(uint r=0;r<k;++r) {
+    uint2 a=0,b=0;
+    for(uint r=0;r<min(k,31u);++r) {
         uint best=0,idx=0;
         for(uint j=0;j<31;++j) if(ranks[j]>best) { best=ranks[j]; idx=j; }
-        uint high=simd_max(best);
-        uint winner=simd_min(best==high ? base+idx*8192 : UINT_MAX);
-        if(!lane) lists[(p.y*256+p.x)*k+r]=uint2(high,winner);
-        if((winner&31)==lane) ranks[idx]=0;
+        if(!step_insert(a,b,uint2(best,base+idx*8192),k,lane)) break;
+        ranks[idx]=0;
     }
+    lists+=(p.y*256+p.x)*k;
+    if(lane<k) lists[lane]=a;
+    if(lane+32<k) lists[lane+32]=b;
 }
 
-// Merge 256 sorted lists. Advance just the list that supplied the winner.
+inline uint2 step_hit(uint2 entry) {
+    uint high=entry.x;
+    return uint2(high==UINT_MAX ? 0x7fc00000u :
+        (high&0x80000000u ? high^0x80000000u : ~high),entry.y);
+}
+
 kernel void step_topk_merge(device const uint2 *lists, device uint2 *hits, constant uint &k,
                             uint t [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint cursor[8];
@@ -1112,6 +1189,7 @@ kernel void step_topk_merge(device const uint2 *lists, device uint2 *hits, const
         cursor[j]=(t*256+lane+j*32)*k;
         head[j]=lists[cursor[j]];
     }
+    uint2 a=0,b=0;
     for(uint r=0;r<k;++r) {
         uint2 best=head[0];
         uint idx=0;
@@ -1120,12 +1198,12 @@ kernel void step_topk_merge(device const uint2 *lists, device uint2 *hits, const
                 best=head[j]; idx=j;
             }
         }
-        uint high=simd_max(best.x);
-        uint winner=simd_min(best.x==high ? best.y : UINT_MAX);
-        if(!lane) hits[t*k+r]=uint2(high==UINT_MAX ? 0x7fc00000u :
-            (high&0x80000000u ? high^0x80000000u : ~high),winner);
-        if(best.y==winner && r+1<k) head[idx]=lists[++cursor[idx]];
+        if(!step_insert(a,b,best,k,lane)) break;
+        if(r+1<k) head[idx]=lists[++cursor[idx]];
     }
+    hits+=t*k;
+    if(lane<k) hits[lane]=step_hit(a);
+    if(lane+32<k) hits[lane+32]=step_hit(b);
 }
 
 // Parallelize independent eight-key products. Store the matrix fragments

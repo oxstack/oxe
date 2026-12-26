@@ -12,7 +12,7 @@ static Chain &step_chain() {
 }
 
 static const StepPipelines &stepPipelines() {
-    static const StepPipelines pipes(step_chain().lib);
+    static const StepPipelines pipes(step_chain());
     return pipes;
 }
 

@@ -470,7 +470,7 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
         // Verify final and partial stripes, ties across SIMD groups,
         // watched logits and non-multiple-of-8192 vocabulary length.
         for(unsigned k : {8u,16u,32u,64u}) {
-            constexpr unsigned width=248320,rows=4;
+            constexpr unsigned width=248320,rows=6;
             auto x=buffer(rows*width),partial=buffer(rows*256);
             auto ids=buffer(rows),tokens=buffer(rows),watch=buffer(rows);
             auto data=static_cast<float *>(x.contents);
@@ -485,6 +485,12 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             data[width+256]=data[width+8192]=2;
             data[2*width+8192]=data[2*width+32]=3;
             std::fill(data+3*width,data+4*width,-1.f);
+            // Force repeated advances in a single merge lane. Nonfinite
+            // ranks must precede every finite rank and trigger host fallback.
+            for(unsigned j=0;j<64;++j) data[4*width+j*1024]=float(64-j);
+            data[5*width+33]=-INFINITY;
+            data[5*width+7]=NAN;
+            data[6*width-1]=INFINITY;
             auto cmd=[queue commandBuffer];
             auto enc=[cmd computeCommandEncoder];
             auto bind=[&](NSString *name) {
@@ -524,14 +530,19 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
                 std::vector<unsigned> order(width);
                 for(unsigned i=0;i<width;++i) order[i]=i;
                 std::partial_sort(order.begin(),order.begin()+k,order.end(),[&](unsigned a,unsigned b) {
+                    if(!std::isfinite(row[a]) || !std::isfinite(row[b]))
+                        return std::isfinite(row[a])==std::isfinite(row[b]) ? a<b : !std::isfinite(row[a]);
                     if(row[a]==row[b] && std::signbit(row[a])!=std::signbit(row[b]))
                         return !std::signbit(row[a]);
                     return row[a]==row[b] ? a<b : row[a]>row[b];
                 });
                 for(unsigned i=0;i<k;++i) {
                     auto hit=static_cast<unsigned *>(hits.contents)+2*(t*k+i);
-                    assert(hit[1]==order[i] && !memcmp(hit,row+order[i],4));
+                    assert(hit[1]==order[i]);
+                    if(!std::isfinite(row[order[i]])) assert(hit[0]==0x7fc00000u);
+                    else assert(!memcmp(hit,row+order[i],4));
                 }
+                if(t==5) continue; // argmax has a separate finite-input contract
                 assert(static_cast<unsigned *>(ids.contents)[t]==std::max_element(row,row+width)-row);
                 assert(static_cast<float *>(watch.contents)[t]==(t+1<rows ? row[input[t+1]] : -INFINITY));
             }
@@ -731,6 +742,24 @@ kernel void check_stripes(device const uchar *w,device uint *errors,
             }
             for(unsigned j=0;j<n%4;++j) { ++count; assert(ids[count]==4*pools+j); }
             assert(ids[0]==count);
+        }
+        // Check the complete ordered mask against a CPU sort for both
+        // dispersed and tightly clustered scores, including partial groups.
+        for(unsigned pools:{513,1024,4097,16384}) {
+            std::mt19937 rng(pools);
+            std::vector<unsigned> order(pools);
+            for(unsigned i=0;i<pools;++i) {
+                order[i]=i;
+                keys[i*128]=float(rng()%4096)/64;
+            }
+            std::partial_sort(order.begin(),order.begin()+512,order.end(),[&](unsigned a,unsigned b) {
+                return keys[a*128]==keys[b*128] ? a<b : keys[a*128]>keys[b*128];
+            });
+            std::sort(order.begin(),order.begin()+512);
+            run(@"step_indices",{q,pk,mask,scores,paths,pk},4*pools-1);
+            auto ids=static_cast<unsigned *>(mask.contents);
+            assert(ids[0]==2048);
+            for(unsigned i=0;i<2048;++i) assert(ids[1+i]==4*order[i/4]+i%4);
         }
         // Exhaust the tie budget one lane before a SIMD boundary.
         // A late winner in a partial group must displace the 512th zero,
