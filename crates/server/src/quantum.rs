@@ -144,6 +144,7 @@ impl Round<'_> {
                 if group[0].slot.gp.cancelled() {
                     return Err(GenError::Cancelled);
                 }
+                let _batch = crate::telemetry::batch(group.len());
                 step(group, telemetry)?;
                 if group.len() > 1 {
                     self.counters.steps.fetch_add(1, Ordering::Relaxed);

@@ -1093,7 +1093,8 @@ struct LayerPool {
     map: Vec<i32>,     // expert -> slot (-1 = absent)
     owner: Vec<i32>,   // slot -> expert (-1 = empty)
     stamp: Vec<u64>,   // last protect stamp touching this slot
-    state: Vec<AtomicU8>,
+    state: Arc<[AtomicU8]>,
+    warm_latch: Arc<AtomicBool>,
     cnt: Vec<u32>,       // LFU demand count per expert
     hot_score: Vec<u32>, // aged prefill token-demand score for zero-copy hot-tier placement
     hot_age_tick: u64,
@@ -1235,7 +1236,8 @@ impl LayerPool {
             map: vec![-1; EXPERTS],
             owner: vec![-1; n],
             stamp: vec![0; n],
-            state,
+            state: state.into(),
+            warm_latch: Arc::default(),
             cnt: vec![0; EXPERTS],
             hot_score: vec![0; EXPERTS],
             hot_age_tick: 0,
@@ -1328,6 +1330,7 @@ impl LayerPool {
         }
         if self.warm_cursor == EXPERTS {
             self.all_warm = true;
+            self.warm_latch.store(true, Release);
         }
     }
 
@@ -1461,7 +1464,7 @@ impl LayerPool {
             self.metal_set = MetalResidency::default();
             self.metal_view = MetalExpertView::default();
         }
-        for st in &self.state {
+        for st in self.state.iter() {
             let mut spins = 0u32;
             while st.load(Acquire) == PENDING {
                 spins += 1;
@@ -1475,6 +1478,7 @@ impl LayerPool {
         self.vault = None;
         self.verify_stamp = None;
         self.all_warm = false;
+        self.warm_latch.store(false, Release);
         self.warm_cursor = 0;
         self.alloc_cursor = 0;
         self.tick = 0;
@@ -2777,7 +2781,61 @@ pub enum WarmStepStatus {
     Complete,
 }
 
+/// Only atomics escape the pool owner. Status readers never borrow the
+/// mutable LFU maps, wait for prewarming or interrupt the graph.
+#[derive(Default)]
+pub struct ExpertMonitor {
+    layers: Vec<LayerReadings>,
+    w4a8: AtomicU64,
+}
+
+struct LayerReadings {
+    slots: Arc<[AtomicU8]>,
+    warm: Arc<AtomicBool>,
+}
+
+impl ExpertMonitor {
+    fn new(pools: &[LayerPool]) -> Self {
+        Self {
+            layers: pools
+                .iter()
+                .map(|p| LayerReadings {
+                    slots: p.state.clone(),
+                    warm: p.warm_latch.clone(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Minimum READY slots per layer and number of latched all-warm layers.
+    pub fn residency(&self) -> (usize, usize, usize) {
+        let mut warm = 0;
+        let resident = self
+            .layers
+            .iter()
+            .map(|layer| {
+                let ready = layer
+                    .slots
+                    .iter()
+                    .filter(|s| s.load(Acquire) == READY)
+                    .count();
+                warm += usize::from(ready == EXPERTS && layer.warm.load(Acquire));
+                ready
+            })
+            .min()
+            .unwrap_or(0);
+        (resident, warm, self.layers.len())
+    }
+
+    /// Distinct layers with a successful routed W4A8 wave since load.
+    pub fn w4a8_layers(&self) -> usize {
+        self.w4a8.load(Relaxed).count_ones() as usize
+    }
+}
+
 pub(crate) struct PrewarmCtl {
+    monitor: Arc<ExpertMonitor>,
     #[cfg(target_os = "linux")]
     collapse: Mutex<Option<sched::thp::Worker>>,
     #[cfg(target_os = "linux")]
@@ -2802,6 +2860,7 @@ impl PrewarmCtl {
             collapse: Mutex::new(None),
             #[cfg(target_os = "linux")]
             streamed_x_plus: false,
+            monitor: Arc::default(),
             pauses: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
             in_step: AtomicBool::new(false),
@@ -4275,6 +4334,7 @@ impl Qwen4Experts {
             eprintln!("qwen4-r4: cold vault {mode}, budget {vault_bytes} B from quota remainder");
         }
         residency::start(&geom, &pools);
+        let monitor = Arc::new(ExpertMonitor::new(&pools));
         Ok(Box::new(Self {
             attn: attn::Planner::from_env(),
             stq,
@@ -4286,6 +4346,7 @@ impl Qwen4Experts {
             io,
             io_thread: Some(io_thread),
             prewarm: Arc::new(PrewarmCtl {
+                monitor,
                 #[cfg(target_os = "linux")]
                 streamed_x_plus: sched::calibrated_x_plus() && quota < EXPERTS,
                 ..PrewarmCtl::new()
@@ -4375,6 +4436,10 @@ impl Qwen4Experts {
             total_sidecar_bytes,
             cache_bytes: cache_bytes + vault_bytes,
         }))
+    }
+
+    pub fn monitor(&self) -> Arc<ExpertMonitor> {
+        self.prewarm.monitor.clone()
     }
 
     pub fn is_fully_resident(&self) -> bool {
@@ -4714,7 +4779,7 @@ impl Qwen4Experts {
         if max_inflight < usize::MAX {
             let mut pending = 0usize;
             'scan: for p in pools.iter() {
-                for st in &p.state {
+                for st in p.state.iter() {
                     if st.load(Acquire) == PENDING {
                         pending += 1;
                         if pending >= max_inflight {
@@ -7599,6 +7664,10 @@ impl Qwen4Experts {
             }
         }
         self.barrier.wait(nth);
+        if ith == 0 && w.is_w4a8 && !w.failed.load(Acquire) {
+            // The unpack barrier has retired every worker, including failures.
+            self.prewarm.monitor.w4a8.fetch_or(1 << c.il, Relaxed);
+        }
         if w.failed.load(Acquire) {
             if ith == 0 {
                 // Unpack errors can originate on any worker. Invalidate once
@@ -11890,7 +11959,7 @@ mod mid_verify_tests {
             base_off: 0,
         };
         let mark_ready = |p: &LayerPool| {
-            for st in &p.state {
+            for st in p.state.iter() {
                 if st.load(Acquire) == PENDING {
                     st.store(READY, Release);
                 }
@@ -12035,12 +12104,21 @@ mod mid_verify_tests {
             "anonymous CPU slot page must be pre-touched"
         );
         assert!(!fresh.is_warm_complete());
-        for st in &fresh.state {
+        let monitor = ExpertMonitor::new(std::slice::from_ref(&fresh));
+        assert_eq!(monitor.residency(), (0, 0, 1));
+        for st in &fresh.state[..227] {
+            st.store(READY, Release);
+        }
+        assert_eq!(monitor.residency(), (227, 0, 1));
+        for st in &fresh.state[227..] {
             st.store(READY, Release);
         }
         assert!(fresh.is_warm_complete());
+        assert_eq!(monitor.residency(), (256, 1, 1));
         assert!(fresh.all_warm);
         assert_eq!(fresh.warm_cursor, EXPERTS);
+        fresh.release_cpu_pages();
+        assert_eq!(monitor.residency(), (hot_n, 0, 1));
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -13104,7 +13182,7 @@ mod tests {
             base_off: 0,
         };
         let mark_all_ready = |p: &LayerPool| {
-            for st in &p.state {
+            for st in p.state.iter() {
                 if st.load(Acquire) == PENDING {
                     st.store(READY, Release);
                 }
@@ -13350,7 +13428,7 @@ mod tests {
         };
         let io = IoQueue::new();
         let mark_all_ready = |p: &LayerPool| {
-            for st in &p.state {
+            for st in p.state.iter() {
                 if st.load(Acquire) == PENDING {
                     st.store(READY, Release);
                 }
@@ -13547,7 +13625,7 @@ mod tests {
             assert!(!ent.is_npu_zero_copy());
             unsafe { *(ent.ptr as *mut u8) = (e as u8).wrapping_add(7) };
         }
-        for st in &pool.state {
+        for st in pool.state.iter() {
             if st.load(Acquire) == PENDING {
                 st.store(READY, Release);
             }
@@ -16995,7 +17073,7 @@ mod tests {
         for e in [0, 0, 1] {
             pool.lookup(e, 1, 1, ReqClass::Demand, false, false, -1, &geom, &io);
         }
-        for st in &pool.state {
+        for st in pool.state.iter() {
             st.store(READY, Release);
         }
         pool.release_cpu_pages();
@@ -17037,7 +17115,7 @@ mod tests {
         };
         let io = IoQueue::new();
         let mark_ready = |p: &LayerPool| {
-            for st in &p.state {
+            for st in p.state.iter() {
                 if st.load(Acquire) == PENDING {
                     st.store(READY, Release);
                 }

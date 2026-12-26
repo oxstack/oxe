@@ -60,6 +60,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         println!("{line}");
     }
+    for line in runtime_lines(&snapshot) {
+        println!("{line}");
+    }
     if let Some(latin) = snapshot.latin_vocab_only {
         println!(
             "English-only boost  Qwen4 {}  Nano {}",
@@ -171,6 +174,21 @@ fn accelerator_line(names: &[String]) -> String {
     }
 }
 
+fn runtime_lines(snapshot: &ControlStatus) -> Vec<String> {
+    let hw = &snapshot.hardware;
+    let mut lines = hw
+        .engine
+        .throughput
+        .as_ref()
+        .and_then(|t| t.runtime.as_ref())
+        .map(|runtime| runtime.lines())
+        .unwrap_or_default();
+    if let Some(event) = hw.desktop_reclaim {
+        lines.push(event.to_string());
+    }
+    lines
+}
+
 fn status_line(snapshot: &ControlStatus) -> String {
     format!(
         "{:?}  {}",
@@ -247,11 +265,13 @@ fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
                 .throughput
                 .as_ref()
                 .and_then(throughput_line);
-            match (tty, throughput) {
-                (true, Some(throughput)) => writeln!(out, "\x1b[2J\x1b[H{line}\n{throughput}"),
-                (true, None) => writeln!(out, "\x1b[2J\x1b[H{line}"),
-                (false, Some(throughput)) => writeln!(out, "{line}  ·  {throughput}"),
-                (false, None) => writeln!(out, "{line}"),
+            let mut lines = vec![line];
+            lines.extend(throughput);
+            lines.extend(runtime_lines(&snapshot));
+            if tty {
+                writeln!(out, "\x1b[2J\x1b[H{}", lines.join("\n"))
+            } else {
+                writeln!(out, "{}", lines.join("  ·  "))
             }
         };
         if let Err(e) = write.and_then(|()| out.flush()) {
@@ -425,6 +445,51 @@ mod tests {
             "Available accelerators · Hexagon CDSP"
         );
         assert_eq!(accelerator_line(&[]), "AI chip status unavailable");
+    }
+
+    #[test]
+    fn human_status_omits_missing_measurements_and_survives_json_round_trip() {
+        let mut value = serde_json::json!({"hardware":{"silicon":"test","os":"linux","available_accelerators":[]},
+            "state":"Ready","active_requests":0,"queued_requests":0});
+        let old: ControlStatus = serde_json::from_value(value.clone()).unwrap();
+        assert!(runtime_lines(&old).is_empty());
+        assert!(serde_json::to_value(old).unwrap()["hardware"]
+            .get("desktop_reclaim")
+            .is_none());
+        value["hardware"]["throughput"] = serde_json::json!({"phase":"idle","active_requests":0,
+            "prompt_tokens":0,"prompt_total":0,"cached_tokens":0,"generated_tokens":0,
+            "runtime":{"cascade":{"tool_sam":{"proposed":4,"accepted":3}},
+            "experts":{"resident":256,"total":256,"all_warm":40,"layers":40},
+            "moe":{"w4a8_layers":30,"native_cpu_layers":10},
+            "ttft":{"last_ms":72,"ema_ms":60},"first_tool_call":{"last_ms":121,"ema_ms":134},
+            "batch":{"active":0,"peak":8}}});
+        value["hardware"]["desktop_reclaim"] = serde_json::json!({"freed_mib":2890,"before_mib":23000,
+            "after_mib":25890,"elapsed_ms":1020,"oxe_swap_bytes":0});
+        let snapshot: ControlStatus = serde_json::from_value(value).unwrap();
+        let text = runtime_lines(&snapshot).join("\n");
+        for field in [
+            "256/256",
+            "40/40",
+            "30 W4A8",
+            "10 native/CPU",
+            "ToolSam  3/4 accepted (75.0%)",
+            "72 ms",
+            "EMA 60 ms",
+            "121 ms",
+            "EMA 134 ms",
+            "B=0",
+            "peak 8",
+            "2890 MiB",
+            "23000 → 25890",
+            "1020 ms",
+            "swap=0",
+        ] {
+            assert!(text.contains(field), "{field} missing from {text}");
+        }
+        let json = serde_json::to_value(snapshot).unwrap();
+        let cascade = &json["hardware"]["throughput"]["runtime"]["cascade"];
+        assert_eq!(cascade["tool_sam"]["rate"], 0.75);
+        assert!(cascade.get("mtp").is_none());
     }
 
     #[test]

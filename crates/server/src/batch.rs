@@ -1517,7 +1517,7 @@ fn admit_primary_slot<E: Engine>(
         return Ok(None);
     }
     let t0 = Instant::now();
-    let mut telemetry = Turn::start(n, t0);
+    let mut telemetry = Turn::start(n, t0, &req.gp);
     let reuse = taint_reuse(req.gp.fast_mode);
     let mut cache_n = 0usize;
     let mut resume_src = "cold";
@@ -1838,7 +1838,7 @@ fn admit_extra_slot<E: Engine>(
     let strict_t1_tail = w.strict_t1_tail;
     let oxe = downcast_oxe_mut(&mut w.engine);
 
-    let mut telemetry = Turn::start(n, t0);
+    let mut telemetry = Turn::start(n, t0, &req.gp);
     let splits = cold_splits(w.msg_split, strict_t1_tail, &req);
     let key = cow_request(oxe, &req, w.ubatch, strict_t1_tail, &splits);
     let pooled = key.as_ref().filter(|_| fork.is_none()).and_then(|key| {
@@ -2467,6 +2467,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
 
         peak_slots = peak_slots.max(active.len());
         // 4. Single-slot (`B = 1`) zero-overhead fast path!
+        let _batch = crate::telemetry::batch(active.len());
         if active.len() == 1 {
             if in_multi_slot_mode {
                 // Seamlessly return from multi-slot back to full-width B=1 fast path.
@@ -2564,6 +2565,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
         let mut status = [SlotStep::Continue; MAX_BATCH_SEQS];
         for (active, slot_status) in active.chunks_mut(width).zip(status.chunks_mut(width)) {
             let b = active.len();
+            let mut from_sam = [false; MAX_BATCH_SLOTS];
             let (sam_cap, neural_cap) = spec.budgets(engine_max_lanes, b);
             let grants = (st.batch.shared_verify
                 && batch_mode == FastMode::Strict
@@ -2593,7 +2595,7 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                 ends[i + 1] = start + 1;
                 let hint = slot.sibling_hint.take();
                 if slot.greedy_spec_ok() && cap > 0 {
-                    oxe.propose_bounded_drafts(
+                    from_sam[i] = oxe.propose_bounded_drafts(
                         slot.draft_mut(),
                         anchor,
                         pos,
@@ -2692,6 +2694,9 @@ fn drive_oxe_batch<E: Engine>(st: &Arc<State<E>>, w: &mut Worker<E>) {
                             slot_status[s] = SlotStep::Cancelled;
                         }
                     }
+                }
+                if from_sam[s] {
+                    crate::telemetry::sam((chain.len() - 1) as u64, (keep_counts[s] - 1) as u64);
                 }
                 slot.all_tokens.extend_from_slice(&chain[..keep_counts[s]]);
             }
@@ -2860,6 +2865,7 @@ fn step_single_slot_fast<E: Engine>(
     };
     let pos0 = w.engine.n_past();
     let spec_before = w.engine.spec_counters();
+    let checkpoint = w.engine.cascade_checkpoint();
 
     let adaptive = slot.adaptive.report.mode != "off";
     let costs = adaptive.then(|| w.engine.spec_times());
@@ -2889,6 +2895,7 @@ fn step_single_slot_fast<E: Engine>(
         }
         match result {
             Ok(Some((extra, g_vec))) => {
+                checkpoint.record(w.engine.cascade_checkpoint());
                 let spec_after = w.engine.spec_counters();
                 if let Some((d, v)) = costs {
                     let (draft, verify) = w.engine.spec_times();
@@ -3029,6 +3036,7 @@ fn step_single_slot_fast<E: Engine>(
                 w.engine.adaptive_limit(usize::MAX);
             }
             if let Some((out, rows)) = tree? {
+                checkpoint.record(w.engine.cascade_checkpoint());
                 let after = w.engine.spec_counters();
                 if let Some((d, v)) = costs {
                     let (draft, verify) = w.engine.spec_times();

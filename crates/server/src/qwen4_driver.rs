@@ -151,7 +151,14 @@ fn emit_verified(
     watchdog: usize,
 ) -> Result<bool, GenError> {
     let pos = slot.prompt.len() + slot.tokens.len() - 1;
-    slot.draft_n += (chain.tokens.len() - 1) as u64;
+    let proposed = chain.tokens.len().saturating_sub(1) as u64;
+    let accepted = rows.len().saturating_sub(1) as u64;
+    if chain.neural == 0 {
+        crate::telemetry::sam(proposed, accepted);
+    } else {
+        crate::telemetry::mtp(proposed, accepted);
+    }
+    slot.draft_n += proposed;
     for (i, row) in rows.iter().enumerate() {
         if !emit(slot, tok, row, pos + i + 1, ctx, watchdog)? {
             return Ok(false);
@@ -265,7 +272,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                         Ok(mut chat) => {
                             chat.set_prefill_cancel(req.gp.cancel.clone());
                             let start = Instant::now();
-                            let telemetry = Turn::start(req.prompt.len(), start);
+                            let telemetry = Turn::start(req.prompt.len(), start, &req.gp);
                             joining = Some(Joining {
                                 req,
                                 chat,
@@ -348,6 +355,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 blocked = false;
                 finish(slot, Err(GenError::Cancelled));
             }
+            let _batch = crate::telemetry::batch(peers.len() + usize::from(primary.is_some()));
             let result = if peers.is_empty() && (!reset_primary || primary.is_none()) {
                 let Some(slot) = primary.as_mut() else {
                     continue;

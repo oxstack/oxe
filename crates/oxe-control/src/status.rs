@@ -1,7 +1,29 @@
 use serde::{Deserialize, Serialize};
 
+/// Last desktop reclaim observed by this supervisor, independent of child lifetime.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopReclaim {
+    pub freed_mib: u64,
+    pub before_mib: u64,
+    pub after_mib: u64,
+    pub elapsed_ms: u64,
+    pub oxe_swap_bytes: u64,
+}
+
+impl std::fmt::Display for DesktopReclaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Desktop reclaim  +{} MiB · {} → {} MiB in {} ms · oxe swap={} B",
+            self.freed_mib, self.before_mib, self.after_mib, self.elapsed_ms, self.oxe_swap_bytes
+        )
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct HardwareSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_reclaim: Option<DesktopReclaim>,
     pub silicon: String,
     pub os: String,
     pub total_bytes: Option<u64>,
@@ -91,6 +113,8 @@ impl Eq for LastThroughput {}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThroughputTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<RuntimeTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub silicon: Option<serde_json::Value>,
     pub phase: ThroughputPhase,
     pub active_requests: usize,
@@ -108,7 +132,8 @@ pub struct ThroughputTelemetry {
 
 impl PartialEq for ThroughputTelemetry {
     fn eq(&self, other: &Self) -> bool {
-        self.silicon == other.silicon
+        self.runtime == other.runtime
+            && self.silicon == other.silicon
             && self.phase == other.phase
             && self.active_requests == other.active_requests
             && self.prompt_tokens == other.prompt_tokens
@@ -122,6 +147,139 @@ impl PartialEq for ThroughputTelemetry {
 }
 
 impl Eq for ThroughputTelemetry {}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpertResidency {
+    /// Minimum number of READY expert slots across the routed layers.
+    pub resident: usize,
+    pub total: usize,
+    pub all_warm: usize,
+    pub layers: usize,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MoeCoverage {
+    pub w4a8_layers: usize,
+    pub native_cpu_layers: usize,
+}
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchWidth {
+    pub active: usize,
+    pub peak: usize,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Latency {
+    pub last_ms: u64,
+    pub ema_ms: u64,
+}
+
+#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Acceptance {
+    pub accepted: u64,
+    pub proposed: u64,
+}
+
+impl Acceptance {
+    pub fn rate(self) -> Option<f64> {
+        (self.proposed > 0).then(|| self.accepted as f64 / self.proposed as f64)
+    }
+}
+
+// Derive the ratio from the same pair of counters on both sides of the wire.
+impl Serialize for Acceptance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let rate = self.rate();
+        let mut stage =
+            serializer.serialize_struct("Acceptance", 2 + usize::from(rate.is_some()))?;
+        stage.serialize_field("accepted", &self.accepted)?;
+        stage.serialize_field("proposed", &self.proposed)?;
+        if let Some(rate) = rate {
+            stage.serialize_field("rate", &rate)?;
+        }
+        stage.end()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cascade {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sam: Option<Acceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_sam: Option<Acceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dflash2: Option<Acceptance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp: Option<Acceptance>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experts: Option<ExpertResidency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe: Option<MoeCoverage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cascade: Option<Cascade>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<BatchWidth>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft: Option<Latency>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_tool_call: Option<Latency>,
+}
+
+impl RuntimeTelemetry {
+    /// Keep units and missing measurements consistent across the local clients.
+    pub fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(e) = self.experts {
+            lines.push(format!(
+                "Experts  {}/{} resident per layer · {}/{} layers all_warm",
+                e.resident, e.total, e.all_warm, e.layers
+            ));
+        }
+        if let Some(m) = self.moe {
+            lines.push(format!(
+                "MoE layers  {} W4A8 · {} native/CPU",
+                m.w4a8_layers, m.native_cpu_layers
+            ));
+        }
+        if let Some(b) = self.batch {
+            lines.push(format!("Batch  B={} · peak {}", b.active, b.peak));
+        }
+        if let Some(c) = &self.cascade {
+            for (name, stage) in [
+                ("SAM", c.sam),
+                ("ToolSam", c.tool_sam),
+                ("DFlash2", c.dflash2),
+                ("MTP", c.mtp),
+            ] {
+                if let Some(s) = stage {
+                    if let Some(rate) = s.rate() {
+                        lines.push(format!(
+                            "{name}  {}/{} accepted ({:.1}%)",
+                            s.accepted,
+                            s.proposed,
+                            100. * rate
+                        ));
+                    }
+                }
+            }
+        }
+        for (name, sample) in [
+            ("TTFT", self.ttft),
+            ("First tool call", self.first_tool_call),
+        ] {
+            if let Some(l) = sample {
+                lines.push(format!("{name}  {} ms · EMA {} ms", l.last_ms, l.ema_ms));
+            }
+        }
+        lines
+    }
+}
 
 mod rate {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -162,6 +320,22 @@ pub struct EngineTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acceptance_only_includes_a_rate_for_measured_proposals() {
+        assert_eq!(
+            serde_json::to_value(Acceptance::default()).unwrap(),
+            serde_json::json!({"accepted":0,"proposed":0})
+        );
+        assert_eq!(
+            serde_json::to_value(Acceptance {
+                accepted: 0,
+                proposed: 4
+            })
+            .unwrap(),
+            serde_json::json!({"accepted":0,"proposed":4,"rate":0.0})
+        );
+    }
 
     #[test]
     fn legacy_engine_telemetry_and_rounded_throughput() {
