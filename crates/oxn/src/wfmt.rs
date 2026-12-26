@@ -470,8 +470,8 @@ fn pack_grouped_row(strip: &mut [u8], lane: usize, row: &[f32], grid: &[(f32, f3
     {
         for (part, values) in group.chunks_exact(size).enumerate() {
             let (scale, base) = if fit { fit_grid(values) } else { (scale, base) };
-            let mult = (scale * to_fixed).round() as i16;
-            let offset = (base * to_fixed).round() as i16;
+            let mult = (scale * to_fixed).round().clamp(-32768.0, 32767.0) as i16;
+            let offset = (base * to_fixed).round().clamp(-32768.0, 32767.0) as i16;
             let meta = 512 + 128 * part + 2 * lane;
             tile[meta..meta + 2].copy_from_slice(&mult.to_le_bytes());
             tile[meta + 64..meta + 66].copy_from_slice(&offset.to_le_bytes());
@@ -1690,6 +1690,16 @@ mod tests {
             pack_w8a8_worker_row(&mut actual, row, &data, &mut scratch);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn grouped_w4a8_saturates_affine_coefficients() {
+        // A narrow occupied range can put the original grid far outside
+        // the representable Q7 interval relative to the row peak.
+        let mut strip = vec![0; 640 + 256];
+        pack_grouped_row(&mut strip, 0, &[1.; 32], &[(4., -3.)], false);
+        assert_eq!(&strip[512..514], &i16::MAX.to_le_bytes());
+        assert_eq!(&strip[576..578], &i16::MIN.to_le_bytes());
     }
 
     #[test]

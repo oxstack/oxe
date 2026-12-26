@@ -1292,7 +1292,27 @@ pub const fn moe_matrix_bytes(kind: u32, o: u32, k: u32) -> usize {
     (o / 32) as usize * moe_strip32_bytes(kind, k) as usize
 }
 
-/// Exact VTCM bytes needed by Wave 12 W4A8 `oxn_moe_w4a8_run` (`oxn_moe_ffn_vtcm_need_w4a8`).
+#[test]
+fn w4a8_vtcm_matches_c_overlay_planner() {
+    // Values from oxn_moe_ffn_vtcm_need_w4a8_ex(..., overlay_rg=1).
+    // Cover both sides of the overlay, padded rows and double buffering.
+    for (k, ff, rows, gu, dn, double, coarse, grouped) in [
+        (2048, 512, 1, 4, 4, false, 1_157_120, 1_222_656),
+        (2048, 512, 3, 8, 16, true, 3_065_856, 3_196_928),
+        (512, 2048, 1, 4, 4, false, 1_286_144, 1_351_680),
+        (2560, 640, 8, 8, 16, true, 5_838_848, 6_002_688),
+    ] {
+        for (kind, expected) in [(MOE_KIND_W4A8, coarse), (MOE_KIND_W4A8_GROUPED, grouped)] {
+            assert_eq!(
+                moe_ffn_vtcm_need_ex(k, ff, kind, kind, rows, gu, dn, 0, double),
+                expected
+            );
+        }
+    }
+}
+
+/// VTCM bytes for coarse W4A8 with the raw input and gate buffers overlaid,
+/// matching `oxn_moe_ffn_vtcm_need_w4a8` in `oxn_moe_check.h`.
 #[inline]
 pub const fn moe_ffn_vtcm_need_w4a8(
     k: u32,
@@ -1317,8 +1337,8 @@ const fn w4a8_vtcm(
     const fn au2048(v: u64) -> u64 {
         (v + 2047) & !2047
     }
-    let r64_cap = ((r_cap + 1) >> 1) as u64;
     let r = r_cap as u64;
+    let r64_cap = r.div_ceil(2);
     let nkt_k = (k / 32) as u64;
     let nkt_ff = (ff / 32) as u64;
     let cg = c_gu as u64;
@@ -1327,11 +1347,18 @@ const fn w4a8_vtcm(
     let gu_strip = moe_strip32_bytes(kind, k) as u64;
     let dn_strip = moe_strip32_bytes(kind, ff) as u64;
     let act_ub = au2048(r64_cap * nkt_k * 2048);
-    let act_sc = au2048(r64_cap * 64 * 4);
-    let raw_sz = au2048(r * nkt_k * 2048);
-    let gbuf_sz = au2048(r * nkt_ff * 2048);
+    // Match oxn_moe_ffn_vtcm_need_w4a8_ex with overlay_rg=1. FP16
+    // input rows get 128 bytes of padding at a 4 KiB bank boundary.
+    let row = 2 * k as u64;
+    let raw_row = if row.is_multiple_of(4096) {
+        row + 128
+    } else {
+        row
+    };
+    let raw_sz = au2048(r * 32 * raw_row);
+    let gbuf_sz = au2048(r64_cap * (nkt_ff * 4096 + 2048));
+    let rg_sz = if raw_sz > gbuf_sz { raw_sz } else { gbuf_sz };
     let mid_ub = au2048(r64_cap * nkt_ff * 2048);
-    let mid_sc = au2048(r64_cap * 64 * 4);
     let s_gu = cg * gu_strip;
     let s_dn = cd * dn_strip;
     let s_blk_sz = au2048((if s_gu > s_dn { s_gu } else { s_dn }) + 128);
@@ -1343,12 +1370,9 @@ const fn w4a8_vtcm(
     let out_slot = au2048(2 * r64_cap * c_max * 2048);
     let o_blk_sz = au2048(r * c_max * 2048);
     let n_act = if dbl_abuf { 2 } else { 1 };
-    8192 + 32768
-        + n_act * (act_ub + act_sc)
-        + raw_sz
-        + gbuf_sz
+    8192 + n_act * act_ub
+        + rg_sz
         + mid_ub
-        + mid_sc
         + 2 * s_blk_sz
         + 2 * w_blk_sz
         + 3 * sc_sz
