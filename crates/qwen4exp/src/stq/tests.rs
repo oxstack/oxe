@@ -24,7 +24,7 @@ fn random(seed: &mut u32) -> u8 {
     *seed ^= *seed << 5;
     *seed as u8
 }
-const RATES: [Rate; 3] = [Rate::Two, Rate::TwoAndHalf, Rate::Three];
+const RATES: [Rate; 4] = Rate::ALL;
 
 #[cfg(qsa_asm)]
 #[test]
@@ -425,4 +425,44 @@ fn clamped_fisher_reconstruction() {
         )
         .unwrap()
     });
+}
+
+#[test]
+fn fourth_bit_roundtrip() {
+    let rate = Rate::ThreeAndHalf;
+    let mut bytes = [0; 56];
+    let mut seed = 1507;
+    let x = [std::array::from_fn(|_| random(&mut seed) as i8)];
+    let mut expected = [0; 4];
+    for (row, sum) in expected.iter_mut().enumerate() {
+        let src = std::array::from_fn(|_| random(&mut seed) as i8 as f32);
+        let paths = search(rate, &src, 1., &mut bytes, row);
+        for (lane, path) in paths.into_iter().enumerate() {
+            let mut state = 0;
+            for step in 0..8 {
+                let choice = ((path >> (step * 4)) & 15) as usize;
+                if step % 2 == 0 {
+                    assert!(choice < 8);
+                }
+                let level = rate.levels()[2 * choice + state];
+                *sum += i32::from(level) * i32::from(x[0][4 * step + lane]);
+                state = choice & 1;
+            }
+        }
+    }
+    assert!(bytes[48..].iter().any(|&x| x != 0));
+    let mut actual = [[0; 4]];
+    dot(rate, &bytes, &x, &mut actual);
+    assert_eq!(actual[0], expected);
+    let mut weighted = vec![0.125; 4 * FF_EXP];
+    let payload = pack_weighted(
+        Format::V2,
+        rate,
+        &mut weighted,
+        FF_EXP,
+        None,
+        Some(&[1.; 4]),
+    )
+    .unwrap();
+    assert_eq!(payload.len(), 4 * 232);
 }

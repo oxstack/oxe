@@ -2,6 +2,7 @@
 //! adapted from NeMo E17. Qwen uses SwiGLU with paired gate/up rows in v2.
 use crate::qwen4_experts::{EXPERTS, FF_EXP, LAYERS, N_EMBD, TOP_K};
 use half::f16;
+mod calibration;
 #[path = "../../stq_fisher.rs"]
 mod fisher;
 mod kernel;
@@ -77,7 +78,7 @@ pub(crate) fn allocations() -> usize {
 
 pub(crate) use store::checkpoint;
 pub(crate) use store::Sidecar;
-pub use store::{check_mapped_fallback, pack, pack_format, pack_profile, Format};
+pub use store::{check_mapped_fallback, pack, pack_calibrated, pack_format, pack_profile, Format};
 
 const MATRIX: usize = N_EMBD * FF_EXP;
 
@@ -201,7 +202,7 @@ fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) -> [u
     for t in 0..8 {
         let mut best = [[f32::INFINITY; 4]; 2];
         let mut next = [[0u32; 4]; 2];
-        for q in 0..if rate.wide(t) { 8 } else { 4 } {
+        for q in 0..rate.branches(t) {
             for prev in 0..2 {
                 let d = q & 1;
                 update(
@@ -222,13 +223,18 @@ fn search(rate: Rate, x: &[f32; 32], scale: f32, w: &mut [u8], row: usize) -> [u
     for (lane, &p) in paths.iter().enumerate() {
         let i = row * 4 + lane;
         for t in 0..8 {
-            let q = (p >> (4 * t)) as u8 & 7;
+            let q = (p >> (4 * t)) as u8 & 15;
             w[i + 16 * (t / 4)] |= (q & 3) << (2 * (t % 4));
             match rate {
                 Rate::TwoAndHalf if t % 2 == 1 => {
                     w[32 + i % 8] |= (q >> 2) << (t / 2 + 4 * (i / 8))
                 }
-                Rate::Three => w[32 + i] |= (q >> 2) << t,
+                Rate::Three | Rate::ThreeAndHalf => {
+                    w[32 + i] |= ((q >> 2) & 1) << t;
+                    if rate == Rate::ThreeAndHalf && t % 2 == 1 {
+                        w[48 + i % 8] |= (q >> 3) << (t / 2 + 4 * (i / 8));
+                    }
+                }
                 _ => {}
             }
         }
@@ -243,7 +249,7 @@ fn fit(values: &[f32; 32], paths: [u32; 4], rate: Rate, stats: &mut [f32; 2]) {
     for (lane, path) in paths.into_iter().enumerate() {
         let mut state = 0;
         for t in 0..8 {
-            let q = ((path >> (4 * t)) & 7) as usize;
+            let q = ((path >> (4 * t)) & 15) as usize;
             let level = lut[2 * q + state] as f32;
             stats[0] += values[t * 4 + lane] * level;
             stats[1] += level * level;
@@ -273,7 +279,20 @@ fn pack_weighted(
     importance: Option<&[f64]>,
 ) -> Result<Vec<u8>, String> {
     let paired = up.is_some();
-    let mut result = vec![0; src.len() / 512 * rate.tile() * if paired { 2 } else { 1 }];
+    if !cols.is_power_of_two()
+        || cols < 128
+        || src.is_empty()
+        || !src.len().is_multiple_of(cols)
+        || !(src.len() / cols).is_multiple_of(if paired { 2 } else { 4 })
+        || up.as_ref().is_some_and(|x| x.len() != src.len())
+        || importance.is_some_and(|x| x.len() != src.len() / cols)
+    {
+        return Err("invalid STQ matrix shape".into());
+    }
+    let len = (src.len() / if paired { 256 } else { 512 })
+        .checked_mul(rate.tile())
+        .ok_or("STQ matrix too large")?;
+    let mut result = vec![0; len];
     let mut extra = up.unwrap_or_default().chunks_exact_mut(cols);
     let rows = src
         .chunks_exact_mut(cols)
@@ -556,8 +575,7 @@ fn budget(
     target: Option<f64>,
 ) -> Result<usize, String> {
     use store::record_bytes;
-    let mut bytes =
-        store::OVERHEAD + rates.len() + rates.iter().copied().map(record_bytes).sum::<usize>();
+    let mut bytes = store::indexed_bytes(rates)?;
     if let Some(gb) = target {
         if !gb.is_finite() || gb <= 0. {
             return Err("expected positive finite decimal GB".into());

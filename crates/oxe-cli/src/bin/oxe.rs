@@ -461,7 +461,7 @@ fn cmd_npu_f32_check(_a: &Args) {
 fn usage_line() -> String {
     let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe chat [model] [prompt] [--endpoint URL]\n       oxe mesh --help\n       oxe image --help\n       oxe tune MODEL.gguf\n       oxe pack-fitq2 MODEL [--output-rotation] [--hessian H.oxh] --out DIR|MODEL.fitq2 [--sqnr-db 22 | --rco-budget-bpw N | --rco-budget-gib N | --profile fast|turbo] [--rco-draft-weight W]\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
+        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe chat [model] [prompt] [--endpoint URL]\n       oxe mesh --help\n       oxe image --help\n       oxe tune MODEL.gguf\n       oxe pack-fitq2 MODEL [--output-rotation] [--hessian H.oxh] --out DIR|MODEL.fitq2 [--sqnr-db 22 | --rco-budget-bpw N | --rco-budget-gib N | --target-bpw 3.0..3.5 | --profile fast|turbo|resident-32g-3|resident-32g-3.5] [--rco-draft-weight W]\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
         names.join("|")
     )
 }
@@ -3815,78 +3815,7 @@ fn main() {
                 return;
             }
             Some("pack-fitq2") => {
-                use fitq::rco::Budget;
-                let mut options = raw[1..].to_vec();
-                let output_rotation =
-                    if let Some(i) = options.iter().position(|s| s == "--output-rotation") {
-                        options.remove(i);
-                        true
-                    } else {
-                        false
-                    };
-                let (args, draft_weight) = match options.as_slice() {
-                    [rest @ .., flag, v] if flag == "--rco-draft-weight" => (
-                        rest,
-                        Some(
-                            v.parse::<f64>()
-                                .unwrap_or_else(|_| die("invalid draft weight")),
-                        ),
-                    ),
-                    args => (args, None),
-                };
-                let (args, budget) = match args {
-                    [rest @ .., flag, v] if flag == "--profile" => (
-                        rest,
-                        Some(Budget::Bpw(match v.as_str() {
-                            "fast" => 3.5,
-                            "turbo" => 2.5,
-                            _ => die("unknown profile"),
-                        })),
-                    ),
-                    [rest @ .., flag, v]
-                        if flag == "--rco-budget-bpw" || flag == "--rco-budget-gib" =>
-                    {
-                        let n = v.parse().unwrap_or_else(|_| die("invalid budget"));
-                        (
-                            rest,
-                            Some(if flag.ends_with("bpw") {
-                                Budget::Bpw(n)
-                            } else {
-                                Budget::Gib(n)
-                            }),
-                        )
-                    }
-                    a => (a, None),
-                };
-                let budget = match (budget, draft_weight) {
-                    (Some(Budget::Bpw(x)), Some(w)) => Some(Budget::JointBpw(x, w)),
-                    (Some(Budget::Gib(x)), Some(w)) => Some(Budget::JointGib(x, w)),
-                    (b, None) => b,
-                    _ => die("draft weighting requires an RCO budget"),
-                };
-                let (args, gate) = match args {
-                    [rest @ .., flag, value] if flag == "--sqnr-db" => (
-                        rest,
-                        Some(value.parse::<f64>().unwrap_or_else(|_| die("invalid SQNR"))),
-                    ),
-                    args => (args, None),
-                };
-                let (model, h, out) = match args {
-                    [m, f, o] if f == "--out" => (m, None, o),
-                    [m, a, d, f, o] if a == "--hessian" && f == "--out" => {
-                        (m, Some(std::path::Path::new(d)), o)
-                    }
-                    _ => die("expected pack-fitq2 MODEL [--output-rotation] [--hessian H.oxh] --out DIR|MODEL.fitq2 [--sqnr-db 22 | --rco-budget-bpw N | --rco-budget-gib N | --profile fast|turbo] [--rco-draft-weight W]"),
-                };
-                return fitq_cmd::pack_budget(
-                    model.as_ref(),
-                    h,
-                    out.as_ref(),
-                    gate,
-                    budget,
-                    output_rotation,
-                )
-                .unwrap_or_else(|e| die(&e.to_string()));
+                return fitq_cmd::run(&raw[1..]).unwrap_or_else(|e| die(&e.to_string()));
             }
             Some("spec-train") => return teacher(&raw[1..], true).unwrap_or_else(|e| die(&e)),
             Some("cache") if raw.get(1).is_some_and(|v| v == "calibrate") => {

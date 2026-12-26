@@ -1,5 +1,5 @@
 // Adapted from NeMo E17. Distinct symbols allow both engines in one binary.
-// All widths M=1..8 and rates 4/5/6, keeping the low-branch inner loop that
+// All widths M=1..8 and rates 4/5/6/7, keeping the low-branch inner loop that
 // avoids branch/fcvtl stalls on Oryon-1 while eliminating multi-pass decode for M=2,3,5,6,7.
 #ifdef __APPLE__
 #define QROWS _oxe_qwen4_rows_
@@ -8,6 +8,7 @@
 #endif
 .text
 .arch armv8.2-a+dotprod
+#include "stq_high.S.inc"
 .macro inputs m, off
     ldr q0,[x1,#(\off)]
 .if \m >= 2
@@ -56,7 +57,7 @@
     ushr v27.16b,v25.16b,#6
 .endif
 .endif
-.if (\rate == 6) || ((\rate == 5) && (\lane & 1))
+.if (\rate >= 6) || ((\rate == 5) && (\lane & 1))
 .if \rate == 5
     .set hi, (\t / 2)
 .else
@@ -72,7 +73,11 @@
     bit v28.16b,v31.16b,v30.16b
 .endif
 .endif
+.if (\rate == 7) && (\lane & 1)
+    stq_high v28,\t,15,2
+.else
     tbl v31.16b,{v24.16b},v28.16b
+.endif
     sdot v16.4s,v31.16b,v0.4b[\lane]
 .if \m >= 2
     sdot v17.4s,v31.16b,v1.4b[\lane]
@@ -367,6 +372,7 @@ QROWS\m\()_\rate:
     rows \width,4
     rows \width,5
     rows \width,6
+    rows \width,7
 .endr
 #ifndef __APPLE__
 .section .note.GNU-stack,"",%progbits

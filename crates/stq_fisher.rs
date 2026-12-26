@@ -44,14 +44,14 @@ pub(super) fn pack_row(
     r: usize,
 ) {
     let mut best = f64::INFINITY;
-    let mut chosen = [0u8; 4 * 48];
+    let mut chosen = [0u8; 4 * 56];
     let mut scale = initial;
     // Symmetric log spacing assigns 3/5 trials to the two clamp
     // endpoints and four trials at neutral importance.
     let trials = (4. + weight.ln() / 1.5_f64.ln()).round() as usize;
     for &factor in &[1., 0.9, 1.1, 1.2, 0.8][..trials] {
         let seed = initial.to_f32() * factor;
-        let mut paths = [0u8; 4 * 48];
+        let mut paths = [0u8; 4 * 56];
         let mut levels = [0.; 128];
         for (b, (block, values)) in paths
             .chunks_exact_mut(rate.bytes())

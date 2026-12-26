@@ -735,3 +735,69 @@ impl Matrix<'_> {
         }
     }
 }
+
+#[test]
+fn resident_rco_views_and_admission() -> std::io::Result<()> {
+    use crate::fitq_admission::{FitqAdmissionEstimate, FitqExpertResidency};
+    use fitq::{code::CodeId, pack::Writer, rco::Budget};
+    let tmp = tempfile::tempdir()?;
+    let out = tmp.path().join("pack");
+    std::fs::write(
+        tmp.path().join("config.json"),
+        br#"{"model_type":"qwen4_moe","text_config":{}}"#,
+    )?;
+    let mut writer = Writer::new(&out)?;
+    writer.checkpoint(&tmp.path().join("model.safetensors"), None)?;
+    let budget = Budget::Resident(3.5);
+    let names = [
+        "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
+        "model.language_model.layers.0.mlp.experts.0.up_proj.weight",
+        "model.language_model.layers.0.mlp.experts.0.down_proj.weight",
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.layers.0.mlp.shared_expert.up_proj.weight",
+        "lm_head.weight",
+    ];
+    writer.start_budget(budget)?;
+    for pass in 0..2 {
+        for (i, name) in names.iter().enumerate() {
+            writer.tensor_rows(name, 128, 128, None, |r, x| {
+                for (j, v) in x.iter_mut().enumerate() {
+                    *v = (((r * 199 + j * 103 + r * j) % 251) as f32 - 125.)
+                        * [0.0001, 0.001, 0.01, 0.002, 0.002, 0.002][i];
+                }
+                Ok(())
+            })?;
+        }
+        if pass == 0 {
+            writer.solve_rco(budget)?;
+        }
+    }
+    writer.finish()?;
+    let model = FitqModel::open(&out, false)?;
+    let views = model.load()?;
+    let audit = &model.manifest()["meta"]["rco"];
+    let active = model.active_weights()?;
+    let admission =
+        FitqAdmissionEstimate::new(active, FitqExpertResidency::Resident, 2048, 1 << 20, true)?;
+    assert_eq!(audit["payload_bytes"], admission.resident);
+    let expert_bytes = active.experts + 3 * (128 * 4 + 16) + 16;
+    assert_eq!(audit["budgeted_bytes"], expert_bytes);
+    assert!(expert_bytes <= audit["limit_bytes"].as_u64().unwrap());
+    assert_eq!(audit["limit_bytes"], 3 * 128 * 128 * 7 / 16);
+    for name in names {
+        assert_eq!(audit["tensors"][name]["output_rotation"], true);
+        assert_eq!(views.descriptor(name)?.rot_out, 128);
+    }
+    for name in &names[3..] {
+        assert_eq!(views.matrix(name)?.plan.code, CodeId::Fq6);
+    }
+    let row = [
+        views.matrix(names[0])?,
+        views.matrix(names[1])?,
+        views.matrix(names[2])?,
+    ];
+    assert!(row[0].plan.code.spec().tile_bytes < row[2].plan.code.spec().tile_bytes);
+    #[cfg(feature = "npu-prefill")]
+    crate::fitq_npu_prefill::expert(&row, &[0; 128 * 64], &[1.; 64])?;
+    Ok(())
+}

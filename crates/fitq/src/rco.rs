@@ -3,13 +3,88 @@
 //! frontier retains only strict improvements at increasing payload sizes.
 use crate::{check, code::CodeId, invalid, Result};
 use std::collections::BTreeMap;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Budget {
+    /// Exact whole-payload cap, with signed output rotations and no raw promotions.
+    Mixed(f64),
+    /// Same policy for routed experts only. Fixed weights are reported separately.
+    Resident(f64),
     Bpw(f64),
     Gib(f64),
     JointBpw(f64, f64),
     JointGib(f64, f64),
 }
+impl Budget {
+    pub fn mixed(self) -> bool {
+        matches!(self, Self::Mixed(_) | Self::Resident(_))
+    }
+    pub(crate) fn routed_only(self) -> bool {
+        matches!(self, Self::Resident(_))
+    }
+    pub(crate) fn limit(self, weights: usize) -> Result<usize> {
+        match self {
+            Self::Mixed(x) | Self::Resident(x) => mixed_bytes(weights, x),
+            Self::Bpw(x) | Self::JointBpw(x, _) => {
+                if (3.0..=3.5).contains(&x) {
+                    return mixed_bytes(weights, x);
+                }
+                floor_bytes(x * weights as f64 / 8.)
+            }
+            Self::Gib(x) | Self::JointGib(x, _) => floor_bytes(x * 1073741824.),
+        }
+    }
+}
+
+fn floor_bytes(bytes: f64) -> Result<usize> {
+    check(bytes.is_finite() && bytes >= 1. && bytes < usize::MAX as f64)?;
+    Ok(bytes.floor() as usize)
+}
+
+/// Floor the decimal rate once, without passing the weight count through
+/// f64. In [3, 3.5] the shortest round-trip decimal has at most 17 digits,
+/// so its product with a 64-bit count fits u128.
+pub fn mixed_bytes(weights: usize, bpw: f64) -> Result<usize> {
+    if !(3.0..=3.5).contains(&bpw) {
+        return Err(std::io::Error::other("target bpw must be 3.0..3.5"));
+    }
+    let decimal = bpw.to_string();
+    let digits = decimal.split_once('.').map_or(0, |(_, f)| f.len());
+    let numerator = decimal
+        .replace('.', "")
+        .parse::<u128>()
+        .map_err(|_| invalid())?;
+    let scale = 10u128.pow(digits as u32);
+    let limit = (weights as u128 * numerator) / (8 * scale);
+    check(limit > 0)?;
+    usize::try_from(limit).map_err(|_| invalid())
+}
+
+/// KL(original || reconstructed) for a rotated one-hot projection.
+/// Work in log space so even a very small reconstructed probability is finite.
+pub fn divergence<const N: usize>(original: [f64; N], reconstructed: [f64; N]) -> f64 {
+    let log_probs = |mut v: [f64; N]| {
+        let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        for x in &mut v {
+            *x -= max;
+        }
+        let z = v.iter().map(|x| x.exp()).sum::<f64>().ln();
+        v.map(|x| x - z)
+    };
+    log_probs(original)
+        .into_iter()
+        .zip(log_probs(reconstructed))
+        .map(|(a, b)| a.exp() * (a - b))
+        .sum::<f64>()
+        .max(0.)
+}
+
+/// Convert KL to the same sum scale as reconstruction error. Near uniform
+/// logits KL is approximately half the mean centred squared error. The
+/// second term also charges common shifts that softmax cannot see.
+pub fn distortion(kl_sum: f64, squared_error: f64, classes: usize) -> f64 {
+    classes as f64 * kl_sum + 0.5 * squared_error
+}
+
 type Choice = Option<CodeId>;
 type Ladder = Vec<(usize, f64, Choice)>;
 #[derive(Default)]
@@ -17,6 +92,8 @@ pub(crate) struct Plan {
     pub measuring: bool,
     pub selected: BTreeMap<String, Choice>,
     weights: usize,
+    pub budget: Option<Budget>,
+    byte_limit: usize,
     ladders: Vec<(usize, String, i32, Ladder)>,
 }
 impl Plan {
@@ -30,6 +107,8 @@ impl Plan {
     ) -> Result<()> {
         check(
             self.ladders.len() < 262144
+                && !ladder.is_empty()
+                && count > 0
                 && ladder
                     .iter()
                     .all(|&(_, err, _)| err.is_finite() && err >= 0.),
@@ -47,13 +126,12 @@ impl Plan {
             }
             _ => 1.,
         };
-        let bytes = match budget {
-            Budget::Bpw(x) | Budget::JointBpw(x, _) => x * self.weights as f64 / 8.,
-            Budget::Gib(x) | Budget::JointGib(x, _) => x * 1073741824.,
-        };
-        check(bytes.is_finite() && bytes >= 1. && bytes < usize::MAX as f64)?;
-        let limit = bytes.floor() as usize;
-        self.ladders.sort_by_key(|x| x.0);
+        let limit = budget.limit(self.weights)?;
+        self.byte_limit = limit;
+        self.budget = Some(budget);
+        // The resident preset uses layer-local tables for native Qwen4.
+        let group = |name: &str, layer| sign_layer(budget, name, layer);
+        self.ladders.sort_by_key(|x| (x.0, group(&x.1, x.2)));
         let last: [i32; 2] = std::array::from_fn(|i| {
             self.ladders
                 .iter()
@@ -65,13 +143,14 @@ impl Plan {
         let mut minimum = 0usize;
         let mut prev = None;
         let mut remaining = 0usize;
-        for (k, _, _, ladder) in &self.ladders {
+        for (k, name, layer, ladder) in &self.ladders {
+            let key = (*k, group(name, *layer));
             let cheapest = ladder.iter().min_by_key(|v| v.0).ok_or_else(invalid)?;
             minimum = minimum.checked_add(cheapest.0).ok_or_else(invalid)?;
             remaining = remaining.checked_add(cheapest.0).ok_or_else(invalid)?;
-            if cheapest.2.is_some() && prev != Some(*k) {
+            if cheapest.2.is_some() && prev != Some(key) {
                 minimum = minimum.checked_add(k / 8).ok_or_else(invalid)?;
-                prev = Some(*k);
+                prev = Some(key);
             }
         }
         if minimum > limit {
@@ -94,7 +173,10 @@ impl Plan {
         let mut frontier = vec![(0usize, false, 0., 0usize)];
         for (i, (k, name, layer, ladder)) in self.ladders.iter().enumerate() {
             remaining -= ladder.iter().map(|v| v.0).min().ok_or_else(invalid)?;
-            let shared = self.ladders.get(i + 1).is_some_and(|next| next.0 == *k);
+            let shared = self
+                .ladders
+                .get(i + 1)
+                .is_some_and(|next| next.0 == *k && group(&next.1, next.2) == group(name, *layer));
             let factor = sensitivity(name, *layer, last, draft_weight);
             let mut next = Vec::new();
             for &(used, paid, loss, parent) in &frontier {
@@ -107,10 +189,12 @@ impl Plan {
                     else {
                         continue;
                     };
+                    let candidate = loss + err * factor;
+                    check(candidate.is_finite())?;
                     next.push((
                         shared && (paid || code.is_some()),
                         total,
-                        loss + err * factor,
+                        candidate,
                         parent,
                         code,
                     ));
@@ -137,6 +221,101 @@ impl Plan {
             node = parent;
         }
         self.measuring = false;
+        Ok(())
+    }
+
+    // Recount the emitted parts before signing. Signs belong to the
+    // budget if any selected tensor references them, exactly once.
+    pub fn summarize(&self, root: &mut serde_json::Value) -> Result<()> {
+        use crate::validate::{num, obj, shape, string};
+        use serde_json::json;
+        use std::collections::BTreeSet;
+        let Some(budget) = self.budget else {
+            return Ok(());
+        };
+        let records = &root["tensors"];
+        let audit = &root["meta"]["rco"]["tensors"];
+        let mut signs = BTreeSet::new();
+        for (name, &code) in &self.selected {
+            let record = &records[name];
+            if let Some(id) = code {
+                check(record["code"] == id.name())?;
+                signs.insert(string(&record["sign_in"])?);
+            } else {
+                check(record["kind"] == "exact")?;
+            }
+        }
+        let mut used = 0usize;
+        let mut total = 0usize;
+        let mut weights = 0usize;
+        let mut charged = 0usize;
+        let mut probes = 0usize;
+        let (mut kl, mut power, mut error, mut loss) = (0., 0., 0., 0.);
+        for (name, r) in obj(records)? {
+            let row = &audit[name];
+            let bytes = num(&row["bytes"])?;
+            total = total.checked_add(bytes).ok_or_else(invalid)?;
+            let count = if r["kind"] == "signs" {
+                0
+            } else {
+                shape(&r["shape"])?
+                    .into_iter()
+                    .try_fold(1usize, usize::checked_mul)
+                    .ok_or_else(invalid)?
+            };
+            weights = weights.checked_add(count).ok_or_else(invalid)?;
+            if r["kind"] == "packed" {
+                probes = probes.checked_add(count / 16).ok_or_else(invalid)?;
+                kl += row["kl_sum"].as_f64().ok_or_else(invalid)?;
+                power += row["signal"].as_f64().ok_or_else(invalid)?;
+                error += row["squared_error"].as_f64().ok_or_else(invalid)?;
+                loss += row["distortion"].as_f64().ok_or_else(invalid)?;
+            }
+            if self.selected.contains_key(name) || signs.contains(name.as_str()) {
+                used = used.checked_add(bytes).ok_or_else(invalid)?;
+                charged = charged.checked_add(count).ok_or_else(invalid)?;
+            }
+        }
+        check(
+            used <= self.byte_limit
+                && charged == self.weights
+                && charged > 0
+                && (budget.routed_only() || used == total)
+                && [kl, power, error, loss].iter().all(|x: &f64| x.is_finite()),
+        )?;
+        let meta = &mut root["meta"]["rco"];
+        meta["scope"] = json!(if budget.routed_only() {
+            "routed"
+        } else {
+            "all"
+        });
+        match budget {
+            Budget::Gib(x) | Budget::JointGib(x, _) => meta["target_gib"] = json!(x),
+            Budget::Bpw(x) | Budget::JointBpw(x, _) | Budget::Mixed(x) | Budget::Resident(x) => {
+                meta["target_bpw"] = json!(x)
+            }
+        }
+        if let Budget::JointGib(_, w) | Budget::JointBpw(_, w) = budget {
+            meta["draft_weight"] = json!(w);
+        }
+        meta["limit_bytes"] = json!(self.byte_limit);
+        meta["budgeted_bytes"] = json!(used);
+        meta["budgeted_weights"] = json!(charged);
+        meta["budgeted_bpw"] = json!(8. * used as f64 / charged as f64);
+        meta["fixed_bytes"] = json!(total - used);
+        meta["payload_bytes"] = json!(total);
+        meta["weights"] = json!(weights);
+        meta["weighted_bpw"] = json!(8. * total as f64 / weights as f64);
+        meta["packed_quality"] = json!({
+            "probes":probes,"kl_sum":kl,"signal":power,"squared_error":error,"distortion":loss,
+            "sqnr_db":10. * (power.max(1e-200) / error.max(1e-200)).log10()
+        });
+        eprintln!(
+            "RCO {} {used}/{} bytes, {:.6} bpw, {total} payload bytes",
+            meta["scope"],
+            self.byte_limit,
+            8. * used as f64 / charged as f64
+        );
         Ok(())
     }
 
@@ -195,7 +374,7 @@ impl Plan {
 
 fn sensitivity(name: &str, layer: i32, last: [i32; 2], draft_weight: f64) -> f64 {
     let draft = name.starts_with("drafter.");
-    let edge = layer >= 0 && (layer < 2 || layer >= last[usize::from(draft)] - 1);
+    let edge = layer >= 0 && (layer < 2 || layer >= last[usize::from(draft)].saturating_sub(1));
     let mut factor = if protected(name) { 4. } else { 1. };
     if edge {
         factor *= 2.;
@@ -245,6 +424,13 @@ fn rco_joint_draft_acceptance() {
 }
 
 pub(crate) fn packed_bytes(n: usize, k: usize, id: CodeId, output_rotation: bool) -> Result<usize> {
+    check(
+        n > 0
+            && k > 0
+            && n.is_multiple_of(if output_rotation { 128 } else { 16 })
+            && k.is_multiple_of(128)
+            && n.checked_mul(k).is_some(),
+    )?;
     let streams = (n / 16)
         .checked_mul(k / 16)
         .and_then(|tiles| tiles.checked_mul(id.spec().tile_bytes));
@@ -252,6 +438,16 @@ pub(crate) fn packed_bytes(n: usize, k: usize, id: CodeId, output_rotation: bool
         .and_then(|b| b.checked_add(if output_rotation { n / 8 } else { 0 }))
         .and_then(|b| b.checked_add(streams?))
         .ok_or_else(invalid)
+}
+
+pub(crate) fn routed(name: &str) -> bool {
+    !name.starts_with("mtp.")
+        && !protected(name)
+        && (name.contains("expert") || name.contains("_exps."))
+}
+
+fn sign_layer(budget: Budget, name: &str, layer: i32) -> Option<i32> {
+    (budget.routed_only() && name.starts_with("model.language_model.layers.")).then_some(layer)
 }
 
 fn protected(name: &str) -> bool {
@@ -262,6 +458,9 @@ fn protected(name: &str) -> bool {
         "shared",
         "shexp",
         "router",
+        "lm_head",
+        "output.weight",
+        "readout",
         "q_proj",
         "k_proj",
         "v_proj",
@@ -333,4 +532,59 @@ fn reject_bad_distortion_before_charging_weights() {
     }
     assert_eq!(plan.weights, 0);
     assert!(protected("blk.3.Q_Proj"));
+}
+
+#[test]
+fn mixed_overflow_and_full_routed_bank() {
+    for bad in [f64::NAN, f64::INFINITY, -1., 2.999, 3.5001] {
+        assert!(mixed_bytes(usize::MAX, bad).is_err());
+    }
+    assert_eq!(
+        mixed_bytes(usize::MAX, 3.5).unwrap(),
+        (usize::MAX as u128 * 7 / 16) as usize
+    );
+    assert_eq!(mixed_bytes(80_000, 3.4999).unwrap(), 34_999);
+    assert!(packed_bytes(usize::MAX - 127, 128, CodeId::Fq6, true).is_err());
+    let mut p = Plan::default();
+    p.add(
+        "a",
+        0,
+        128,
+        usize::MAX,
+        vec![(usize::MAX, 1., Some(CodeId::Fq3))],
+    )
+    .unwrap();
+    assert!(p.add("b", 0, 128, 1, vec![(1, 0., None)]).is_err());
+    assert!(p.solve(Budget::Mixed(3.5)).is_err());
+    for bpw in [3., 3.5] {
+        let mut p = Plan::default();
+        for i in 0..30720 {
+            let layer = i / 768;
+            let name = format!("model.language_model.layers.{layer}.mlp.experts.{i}");
+            let (n, k) = if i % 3 == 0 { (2048, 512) } else { (512, 2048) };
+            let ladder = codes(&name)
+                .iter()
+                .map(|&code| {
+                    let bytes = packed_bytes(n, k, code, true).unwrap();
+                    (bytes, (i % 7 + 1) as f64 / bytes as f64, Some(code))
+                })
+                .collect();
+            p.add(&name, layer, k, n * k, ladder).unwrap();
+        }
+        p.solve(Budget::Resident(bpw)).unwrap();
+        let mut bytes = 40 * (512 + 2048) / 8;
+        for (name, code) in &p.selected {
+            let i = name.rsplit('.').next().unwrap().parse::<usize>().unwrap();
+            let (n, k) = if i % 3 == 0 { (2048, 512) } else { (512, 2048) };
+            bytes += packed_bytes(n, k, code.unwrap(), true).unwrap();
+        }
+        assert_eq!(p.weights, 32_212_254_720);
+        let cap = if bpw == 3. {
+            12_079_595_520
+        } else {
+            14_092_861_440
+        };
+        assert_eq!(p.byte_limit, cap);
+        assert!(bytes <= cap && cap - bytes < 65536);
+    }
 }

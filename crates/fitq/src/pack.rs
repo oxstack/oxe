@@ -4,7 +4,7 @@ mod beam;
 use crate::{
     check,
     code::{CodeId, CodeSpec, K0, K1},
-    invalid, reference, rotation,
+    invalid, rco, reference, rotation,
     validate::*,
     Result,
 };
@@ -151,11 +151,12 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
     })
 }
 
-#[derive(Default)]
+#[derive(Default, Debug, PartialEq)]
 struct Score {
     power: f64,
     error: f64,
     kl: f64,
+    loss: f64,
 }
 impl Score {
     fn quality(&self, count: usize) -> (f64, f64) {
@@ -210,6 +211,7 @@ fn encode_block(
         score.power += stripe.power;
         score.error += stripe.error;
         score.kl += stripe.kl;
+        score.loss += stripe.loss;
     };
     for (batch, rows) in w.chunks(k * 16 * jobs).enumerate() {
         if jobs == 1 {
@@ -274,9 +276,9 @@ impl MatrixSource<'_> {
         id: CodeId,
         mut file: Option<&mut fs::File>,
         max_values: usize,
-    ) -> Result<(f64, f64)> {
+    ) -> Result<Score> {
         let (n, k) = (self.n, self.k);
-        let count = mul(n, k)?;
+        mul(n, k)?;
         let rows = (max_values / k / 128).max(1) * 128;
         let mut buf = vec![0.; rows.min(n) * k];
         let mut score = Score::default();
@@ -317,7 +319,13 @@ impl MatrixSource<'_> {
                 )?;
             }
         }
-        Ok(score.quality(count))
+        check(
+            score.loss.is_finite()
+                && score.kl.is_finite()
+                && score.error.is_finite()
+                && score.power.is_finite(),
+        )?;
+        Ok(score)
     }
 }
 
@@ -327,6 +335,7 @@ struct Stripe {
     power: f64,
     error: f64,
     kl: f64,
+    loss: f64,
 }
 fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Stripe> {
     let c = id.spec();
@@ -376,7 +385,7 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
             // Mean KL across rotated one-hot inputs within each 16-row stripe.
             for col in 0..16 {
                 let logits = |reconstructed: bool| {
-                    let mut v: [f64; 16] = std::array::from_fn(|row| {
+                    std::array::from_fn::<_, 16, _>(|row| {
                         let i = row * 16 + col;
                         let y = if reconstructed {
                             decoded[i] as f64 - c.centre as f64
@@ -384,20 +393,9 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
                             target[i]
                         };
                         y * scales[row] as f64 * c.unit as f64
-                    });
-                    let max = v.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    for x in &mut v {
-                        *x -= max
-                    }
-                    let z = v.iter().map(|x| x.exp()).sum::<f64>().ln();
-                    v.map(|x| x - z)
+                    })
                 };
-                let divergence = logits(false)
-                    .into_iter()
-                    .zip(logits(true))
-                    .map(|(a, b)| a.exp() * (a - b))
-                    .sum::<f64>()
-                    .max(0.);
+                let divergence = rco::divergence(logits(false), logits(true));
                 kl += divergence;
                 weighted_kl += divergence * h.map_or(1., |d| d[j + col] as f64);
             }
@@ -424,6 +422,7 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
                 power,
                 error,
                 kl,
+                loss: rco::distortion(weighted_kl, loss, 16),
             });
         }
         if pass == 2 || h.is_none() {
@@ -517,7 +516,14 @@ impl Writer<'_> {
                 && !name.starts_with("__fitq_")
                 && self.root["tensors"].get(name).is_none(),
         )?;
-        let group = if name.contains(".experts.") || name.contains(".expert.") {
+        let group = if r["role"] == "table" {
+            "table"
+        } else if r["kind"] != "signs"
+            && (name.starts_with("experts.")
+                || name.contains(".experts.")
+                || name.contains(".expert.")
+                || name.contains("_exps."))
+        {
             "expert"
         } else {
             "core"
@@ -565,6 +571,15 @@ impl Writer<'_> {
             digest.update(data);
             p.file.write_all(data)?;
         }
+        if self.plan.budget.is_some() {
+            let packed = parts
+                .iter()
+                .try_fold(0usize, |n, p| n.checked_add(p.3.len()))
+                .ok_or_else(invalid)?;
+            let row = &mut self.root["meta"]["rco"]["tensors"][name];
+            row["bytes"] = json!(packed);
+            row["output_rotation"] = json!(r["rot_out"] == 128);
+        }
         self.root["meta"]["tensor_sha256"][name] = json!(format!("{:x}", digest.finalize()));
         self.root["tensors"][name] = r;
         Ok(())
@@ -593,8 +608,20 @@ impl Writer<'_> {
     pub fn start_rco(&mut self) {
         self.plan.measuring = true;
     }
-    pub fn solve_rco(&mut self, budget: crate::rco::Budget) -> Result<()> {
-        self.plan.solve(budget)
+    pub fn start_budget(&mut self, budget: rco::Budget) -> Result<()> {
+        if budget.mixed() {
+            budget.limit(8)?;
+            self.output_rotation(true);
+        }
+        self.plan.budget = Some(budget);
+        self.start_rco();
+        Ok(())
+    }
+    pub fn solve_rco(&mut self, budget: rco::Budget) -> Result<()> {
+        check(self.plan.measuring && self.plan.budget.map_or(!budget.mixed(), |b| b == budget))?;
+        self.plan.solve(budget)?;
+        self.root["meta"]["rco"] = json!({"tensors":{}});
+        Ok(())
     }
     pub fn tensor(
         &mut self,
@@ -655,15 +682,20 @@ impl Writer<'_> {
             .nth(1)
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(-1);
+        let resident = self.plan.budget.is_some_and(rco::Budget::routed_only);
+        let mixed = self.plan.budget.is_some_and(rco::Budget::mixed);
+        let fixed = resident && !rco::routed(name);
+        if fixed && self.plan.measuring {
+            return Ok(());
+        }
+        let lower = name.to_ascii_lowercase();
         let keep = [
             "norm",
             "selector_predecessor",
             "selector_successor",
             "conv_base",
             "router",
-            "mtp",
             "embed",
-            "gate.weight",
             "gate_inp",
             "wte",
             "tok_embeddings",
@@ -672,8 +704,23 @@ impl Writer<'_> {
             "shared_expert_gate",
         ]
         .iter()
-        .any(|s| name.to_ascii_lowercase().contains(s));
+        .any(|s| lower.contains(s))
+            || (lower.contains("mtp") && !(resident && name.contains(".mlp.experts.")))
+            || (lower.contains("gate.weight") && !(mixed && rco::routed(name)))
+            || (mixed
+                && [
+                    "hyper_connection",
+                    ".ple.",
+                    ".in_proj_a.",
+                    ".in_proj_b.",
+                    "model.visual.",
+                ]
+                .iter()
+                .any(|s| name.contains(s)));
         let selected = self.plan.selected.get(name).copied();
+        if !self.plan.measuring && self.plan.budget.is_some() {
+            check(fixed || selected.is_some())?;
+        }
         let mut ladder = vec![(size, 0., None)];
         let head =
             name.contains("lm_head") || name == "output.weight" || name == "drafter.output.weight";
@@ -695,7 +742,12 @@ impl Writer<'_> {
                     h,
                     rotate,
                 };
-                let codes: &[CodeId] = if head && rotate && self.gate.is_none() {
+                if mixed {
+                    // Never turn a packable expert into a raw promotion. The
+                    // native expert callback requires a projection descriptor.
+                    ladder.clear();
+                }
+                let codes: &[CodeId] = if fixed || (head && rotate && self.gate.is_none()) {
                     &[CodeId::Fq6]
                 } else if self.plan.measuring || selected.is_some() {
                     crate::rco::codes(name)
@@ -710,12 +762,11 @@ impl Writer<'_> {
                     let mut file = (!self.plan.measuring)
                         .then(|| fs::File::create_new(&temp))
                         .transpose()?;
-                    let (sqnr, kl) = src.stream(id, file.as_mut(), 1 << 22)?;
+                    let score = src.stream(id, file.as_mut(), 1 << 22)?;
+                    let (sqnr, kl) = score.quality(mul(n, k)?);
                     drop(file);
                     if self.plan.measuring {
-                        let loss = (kl + 10f64.powf(-sqnr / 10.)) * (n * k) as f64;
-                        check(loss.is_finite())?;
-                        ladder.push((length, loss, Some(id)));
+                        ladder.push((length, score.loss, Some(id)));
                         continue;
                     }
                     eprintln!("{name} {} SQNR {:.4} dB", id.name(), sqnr);
@@ -727,13 +778,35 @@ impl Writer<'_> {
                             fs::remove_file(&temp)?;
                             return Ok(());
                         }
-                    } else if selected.is_none() && sqnr < 22. {
+                    } else if selected.is_none() && !fixed && sqnr < 22. {
                         fs::remove_file(&temp)?;
                         continue;
                     }
-                    let signs = format!("fitq_signs.{k}");
+                    if self.plan.budget.is_some() {
+                        self.root["meta"]["rco"]["tensors"][name] = json!({
+                            "kl_sum":score.kl, "sqnr_db":sqnr, "signal":score.power,
+                            "squared_error":score.error, "distortion":score.loss
+                        });
+                    }
+                    let signs = if resident && name.starts_with("model.language_model.layers.") {
+                        let group = if fixed { "core" } else { "experts" };
+                        format!("L{layer}.in.{group}.k{k}")
+                    } else if resident && name.starts_with("mtp.") {
+                        format!("L40.in.mtp.k{k}")
+                    } else if resident && head {
+                        format!("head.in.core.k{k}")
+                    } else if resident && fixed {
+                        format!("fitq_core_signs.{k}")
+                    } else {
+                        format!("fitq_signs.{k}")
+                    };
                     if self.root["tensors"].get(&signs).is_none() {
-                        self.add(&signs,json!({"kind":"signs","n":k,"block":128,"shape":[k],"layer":layer,"role":"core"}),&[("bits","U32",vec![k/32],&vec![0;k/8])])?;
+                        let role = if mixed { "signs" } else { "core" };
+                        self.add(
+                            &signs,
+                            json!({"kind":"signs","n":k,"block":128,"shape":[k],"layer":layer,"role":role}),
+                            &[("bits","U32",vec![k/32],&vec![0;k/8])],
+                        )?;
                     }
                     let payload = map(&temp)?;
                     check(payload.len() == length)?;
@@ -750,7 +823,7 @@ impl Writer<'_> {
                         vec![k / 16, n / 16, id.spec().tile_bytes / 4],
                         streams,
                     ));
-                    self.add(name,json!({"kind":"packed","code":id.name(),"shape":dims,"layer":layer,"role":"core","effort":"4","tile_order":"input_major","rot_in":128,"rot_out":if rotate{128}else{1},"sign_in":signs}),&parts)?;
+                    self.add(name,json!({"kind":"packed","code":id.name(),"shape":dims,"layer":layer,"role":if mixed && head {"head"}else{"core"},"effort":"4","tile_order":"input_major","rot_in":128,"rot_out":if rotate{128}else{1},"sign_in":signs}),&parts)?;
                     drop(payload);
                     return fs::remove_file(&temp);
                 }
@@ -787,7 +860,7 @@ impl Writer<'_> {
         };
         self.add(
             name,
-            json!({"kind":"exact","dtype":dt,"shape":dims,"layer":layer,"role":"core"}),
+            json!({"kind":"exact","dtype":dt,"shape":dims,"layer":layer,"role":if !mixed {"core"} else if name.contains("ngram_embedding.shard_") {"table"}else{"native"}}),
             &[("data", dt, dims, data)],
         )?;
         if raw.is_none() {
@@ -850,8 +923,8 @@ pub fn pack_options(
         tensors.push((num(&offsets[0])?, num(&offsets[1])?, name, t));
     }
     tensors.sort_by_key(|v| v.0);
-    if budget.is_some() {
-        writer.start_rco();
+    if let Some(b) = budget {
+        writer.start_budget(b)?;
     }
     for pass in 0..=usize::from(budget.is_some()) {
         let mut pos = 0;
@@ -980,6 +1053,7 @@ impl<'a> Writer<'a> {
     pub fn finish(mut self) -> Result<()> {
         check(!self.plan.measuring)?;
         self.flush()?;
+        self.plan.summarize(&mut self.root)?;
         let mut root = self.root.take();
         root["meta"]["weights_sha256"] = json!(identity(&root, true)?);
         root["meta"]["signature"] = json!("0".repeat(64));
@@ -1132,6 +1206,7 @@ mod tests {
         };
         let score = source.stream(p.plan.code, Some(&mut tmp), 128 * k)?;
         assert_eq!(score, source.stream(p.plan.code, None, n * k)?);
+        let score = score.quality(n * k);
         tmp.rewind()?;
         let mut bytes = Vec::new();
         tmp.read_to_end(&mut bytes)?;
@@ -1347,6 +1422,78 @@ mod tests {
             assert_eq!(y.map(f32::to_bits), z.map(f32::to_bits));
         }
     }
+    #[test]
+    fn all_codes_mixed_folder() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("mixed");
+        let mut writer = Writer::new(&out)?;
+        let budget = rco::Budget::Mixed(3.5);
+        writer.start_budget(budget)?;
+        let w = fixture();
+        let raw: Vec<_> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let mut rates = CodeId::RCO.to_vec();
+        rates.extend([CodeId::Fq2; 2]);
+        let name = |i| format!("layers.0.experts.{i}.gate_proj.weight");
+        // Pin one candidate per matrix to exercise even dominated codes.
+        // The separate quality tests solve the unrestricted ladders.
+        for (i, &id) in rates.iter().enumerate() {
+            writer.plan.add(
+                &name(i),
+                0,
+                128,
+                w.len(),
+                vec![(rco::packed_bytes(16, 128, id, false)?, 0., Some(id))],
+            )?;
+        }
+        writer.solve_rco(budget)?;
+        for i in 0..rates.len() {
+            writer.tensor(&name(i), "F32", vec![16, 128], &raw, None)?;
+        }
+        writer.finish()?;
+        let folder = crate::container_v2::Folder::open_with_options(&out, Default::default())?;
+        let q: [i8; 128] = std::array::from_fn(|i| (i * 31) as i8);
+        for (i, &id) in rates.iter().enumerate() {
+            let key = name(i);
+            let p = folder
+                .mapped(folder.shard_for(&key).unwrap())
+                .unwrap()
+                .projection(&key)?;
+            let expected = encode(&w, 128, id, None)?;
+            assert_eq!(p.plan.code, id);
+            assert_eq!(p.scales, expected.scales);
+            assert_eq!(p.weights, expected.streams);
+            let mut dots = [0i32; 16];
+            for (j, tile) in p.weights.chunks_exact(id.spec().tile_bytes).enumerate() {
+                for (k, v) in reference::decode(id, tile, 256)?.into_iter().enumerate() {
+                    dots[k / 16] += (2 * i32::from(v) - (2. * id.spec().centre) as i32)
+                        * i32::from(q[16 * j + k % 16]);
+                }
+            }
+            let y: [f32; 16] =
+                std::array::from_fn(|r| dots[r] as f32 * p.scales[r] * p.plan.unit / 256.);
+            for (row, actual) in decode(&expected).as_chunks::<128>().0.iter().zip(y) {
+                let value: f64 = row
+                    .iter()
+                    .zip(q)
+                    .map(|(x, v)| x * f64::from(v) / 128.)
+                    .sum();
+                assert!((value - f64::from(actual)).abs() < 1e-4);
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                let a = crate::activation::Activation128 {
+                    q,
+                    scale: 1. / 128.,
+                    sum: q.into_iter().map(i32::from).sum(),
+                };
+                let mut native = [0.; 16];
+                p.project(&[a], &mut native, crate::cpu::Backend::Auto)?;
+                assert!(native.iter().zip(y).all(|(v, w)| (v - w).abs() < 1e-4));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn rco_expert_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
