@@ -35,6 +35,17 @@ static unsigned checkArchive(Chain &chain,bool step) {
 
 int main(int argc,char **argv) {
     @autoreleasepool {
+        if(argc==2 && !strcmp(argv[1],"--partial")) {
+            // Seed each empty cache with one valid entry. The next normal
+            // run must repair both files and retain their existing entries.
+            for(auto chain:{&native_chain(),&step_chain()}) {
+                assert(chain->cache.writing);
+                assert(chain->pipeline("qsa"));
+                chain->cache.finish();
+                assert([NSFileManager.defaultManager fileExistsAtPath:chain->cache.url.path]);
+            }
+            return 0;
+        }
         using Clock=std::chrono::steady_clock;
         auto start=Clock::now();
         bool prefill=fg_metal_chain_prepare();

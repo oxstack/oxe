@@ -168,11 +168,20 @@ struct QwenArchive {
         if(archive) {
             auto desc=[MTLComputePipelineDescriptor new];
             desc.computeFunction=fn;
-            if(!writing || [archive addComputePipelineFunctionsWithDescriptor:desc error:nil]) {
+            auto lookup=[&]() {
                 desc.binaryArchives=@[archive];
-                auto pipe=[dev newComputePipelineStateWithDescriptor:desc
+                return [dev newComputePipelineStateWithDescriptor:desc
                     options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
-                if(pipe) return pipe;
+            };
+            if(!writing) {
+                if(auto pipe=lookup()) return pipe;
+                // A readable archive can lack a descriptor. Extend the opened
+                // archive so earlier hits survive the atomic replacement.
+                desc.binaryArchives=nil;
+            }
+            if([archive addComputePipelineFunctionsWithDescriptor:desc error:nil]) {
+                writing=true;
+                if(auto pipe=lookup()) return pipe;
             }
             // Unavailable archive or entry. Compile normally for this process.
             archive=nil;
@@ -224,11 +233,30 @@ struct Chain {
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
         auto shader=[NSString stringWithUTF8String:source];
-        lib=[dev newLibraryWithSource:shader options:opt error:&err];
-        // Include host-only switches that change the set of prepared functions.
-        if(lib) cache.open(dev,shader,opt,step ?
+        NSString *variant=step ?
             [NSString stringWithFormat:@"step/%d/%d/%d/%d",densePanel8(),batchQsaEnabled(),
-             int(stepTiles()),int(stepSchedule())] : @"chain");
+             int(stepTiles()),int(stepSchedule())] : @"chain";
+#ifdef QWEN_EMBED_STEP
+        // The offline step library has exactly one macro enabled. Custom
+        // variants and incompatible devices still use the source below.
+        if(step && macros.count==1 && macros[@"QWEN_STEP_TILES"]) {
+            static const char bytes[] =
+#include "step_binary.h"
+            ;
+            constexpr size_t length=sizeof(bytes)-1;
+            auto data=dispatch_data_create(bytes,length,nullptr,^{});
+            lib=[dev newLibraryWithData:data error:nil];
+            if(lib) {
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(bytes,CC_LONG(length),digest);
+                auto hash=[NSData dataWithBytes:digest length:sizeof digest];
+                variant=[variant stringByAppendingFormat:@"/%@",[hash base64EncodedStringWithOptions:0]];
+            }
+        }
+#endif
+        if(!lib) lib=[dev newLibraryWithSource:shader options:opt error:&err];
+        // Include host-only switches that change the set of prepared functions.
+        if(lib) cache.open(dev,shader,opt,variant);
         if (!lib) fprintf(stderr,"Qwen4 Metal chain: %s\n",err.localizedDescription.UTF8String);
     }
     id<MTLComputePipelineState> pipeline(const char *name) {

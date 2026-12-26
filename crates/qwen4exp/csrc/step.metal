@@ -1181,7 +1181,7 @@ inline bool step_insert(thread uint2 &a,thread uint2 &b,uint2 v,uint k,uint lane
     if(!simd_any(v.x>cut.x || (v.x==cut.x && v.y<cut.y))) return false;
     uint2 next=step_sort32(v,lane);
     if(k<=32) a=step_merge32(step_better(a,simd_shuffle_xor(next,31)),lane);
-    else step_merge64(a,b,next,uint2(0),lane);
+    else step_merge64(a,b,next,uint2(0,UINT_MAX),lane);
     return true;
 }
 

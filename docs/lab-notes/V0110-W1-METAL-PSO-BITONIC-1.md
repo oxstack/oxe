@@ -3,7 +3,16 @@
 Baseline [4bf3f7c1](https://github.com/oxstack/oxe/commit/4bf3f7c161ce288fb7ec349a33eed5eb6fc22cd2),
 macOS arm64, Apple M4 Pro, 48 GiB. Development measurements only.
 
-**The live no-regression gate is unresolved.** The final 32-token
+**Keep open. The live no-regression gate remains unresolved.** See the
+[review follow-up](#review-follow-up) for the current step-only build.
+Median startup with populated archives fell from 708.332 to 315.637 ms.
+All 2,304 measured strict IDs matched. The original binary itself produced
+the divergent 128-token relaxed outputs. Mixed 4K Turbo decode rose 0.86%
+overall and fell 0.47% on first visits. Strict 4K warm decode fell 3.80%.
+
+### Earlier results at `55012fb8`
+
+The original 32-token
 comparison matched all 768 strict candidate IDs. Median strict 16K warm
 decode rose 7.11% and 16K sampled decode rose 9.47%. Median strict 4K
 cold decode fell 8.76%. All nine isolated QSA comparisons improved. No
@@ -26,7 +35,7 @@ source, device, architecture, OS build, language and math settings, sorted
 shader macros and the host switches that select step functions. Publication
 uses a unique temporary file and rename after the complete pipeline set
 succeeds. The cache contains shader binaries only. A missing or unreadable
-archive is rebuilt. An unavailable entry falls back to normal compilation.
+archive is rebuilt. A missing entry is repaired when possible, with normal compilation as fallback.
 
 For sparse QSA, one SIMD group per complete pool computes scores in
 the original lane and head order. The encoder orders score writes before
@@ -174,8 +183,8 @@ comparisons matched, including fixed-seed sampling. The four greedy cases
 also matched the plain reference. The sampled comparison tests one seed
 and cannot establish distributional equality on its own. B2 produced
 `c1babf485d77` instead of `06f5d47b1915` on the 16K turbo warm edit. Its
-mean accepted length was 1.17 versus 1.07 on A1 and A2. The cause of this
-relaxed-mode difference is unresolved. The table shows the baseline hash.
+mean accepted length was 1.17 versus 1.07 on A1 and A2. The review follow-up below tests baseline drift.
+This run did not capture token-level traces. The table shows the baseline hash.
 
 | Mode | Prefix | Request | Prefill A → B | Decode A → B | Output SHA-256 prefix |
 |---|---:|---|---:|---:|---|
@@ -307,6 +316,185 @@ B improved all three isolated medians against both A and C. The
 mixed-session turbo loss did not reproduce here. This does not prove
 the loss is absent for the original request order. Keep the original
 observations and avoid a blanket speedup or zero-regression claim.
+
+## Review follow-up
+
+### Startup and hardening
+
+The release build tries to compile the default step library with the
+optional Metal toolchain (Metal 3.2, safe math and precise FP32 functions).
+The embedded library digest also enters the archive key. Custom macro
+sets, unavailable tools and library load failures retain runtime compilation.
+The prefill library keeps the original runtime source. Both libraries use
+the pipeline archive. Missing descriptors in a readable archive are added
+and the file is replaced atomically. A failed queue allocation can retry
+under the QSA lock. The step encoder rejects sample widths above 64 before
+allocating lists and bitonic padding uses the last possible ID.
+
+For the archive test above add `-DQWEN_EMBED_STEP` when the build produced
+`step_binary.h`. First run `XDG_CACHE_HOME="$tmp" "$tmp/check" --partial`
+in an empty temporary directory. This seeds just one function per file.
+The normal check repaired the pair in 633.784 ms and reopened 88 + 149
+PSOs independently with fail-on-miss. A second launch took 43.322 ms.
+`OXE_METAL_STEP_TILES=auto` exercised the source fallback. The unavailable
+cache check also passed.
+
+In the dual-library experiment, loading both offline libraries from files
+took 0.323–0.364 ms combined on repeats. This excludes device setup and
+PSOs. First archive population took 4,605.772 ms in the file probe and
+5,000.871 ms with embedding. A new empty directory after driver warm-up
+took 583.474 ms. The two-library experiment is excluded from the final
+build. All 12 decode medians improved in that mixed-session run, but
+pooled prefill medians fell from 742.20 to 739.67 at 4K and 719.81 to
+718.45 at 16K. Only step precompilation was retained for further testing.
+
+A new empty directory with the final step-only build took 873.093 ms,
+then 41.879 ms on immediate restart. System caches were never cleared.
+The final process startup block ran after compilation stopped, with a
+populated archive and the same timer boundaries as above. The median
+fell 55.44%. The remaining variability is mostly in chain source loading.
+
+| ms | A1 | B1 | B2 | A2 | B3 | A3 | A4 | B4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Total | 734.141 | 316.532 | 40.800 | 708.081 | 314.742 | 708.583 | 40.260 | 323.659 |
+
+Each B process independently reopened all 237 entries after timing. Step
+preparation took 5.129, 4.889, 4.619 and 5.056 ms. The earlier sub-0.4 ms
+number applies only to loading files in the dual-library probe.
+
+### Why relaxed outputs can differ
+
+Two fresh launches of **the same unmodified baseline** used the same
+prompt hashes, model, seed, modes, thermal category and request order.
+After one strict 4K cold prime, run Turbo 4K, strict 4K including sampling,
+Fast 16K and Turbo 16K. Use cold then append in each case, 128 outputs
+except for Turbo 16K with 32. Both runs used resident Metal prefill
+confirmed by 40-layer dispatch logs. The second run overlapped compilation
+during the long prompts. This diagnostic tests timing sensitivity and
+contributes no throughput observations.
+
+| Baseline vs baseline | Output hash 1 | Output hash 2 | First differing offset (zero-based) | Token IDs 1 / 2 |
+|---|---|---|---:|---|
+| Fast 16K cold | d0c971ca8901 | 97a8331e7ae1 | 48 | 2423 / 8790 |
+| Fast 16K append | 0962d401dc90 | e76dabdd4249 | 12 | 421 / 314 |
+| Turbo 16K cold | ee8b88689014 | ee8b88689014 | — | — |
+| Turbo 16K append | 06f5d47b1915 | ebcae102993f | 8 | 7374 / 1716 |
+
+The same baseline produced both 122 and 128 Fast append tokens, including
+the exact hash pair in the original sustained comparison. In the first
+randomized block it also produced both earlier 128-token Turbo pairs
+(cold `0fb67be89b74` and `d31f406507ce`, append `9031b2990833` and
+`410b8a4b93ca`).
+
+In addition, the two A1 launches from the dual-library and step-only
+blocks used the same baseline executable and request sequence, with
+nominal thermal state during both Fast 16K requests. Cold output switched
+from `d0c971ca8901` to `9d972929a065` and append switched from
+`0962d401dc90` to `e76dabdd4249`. These are both original sustained
+Fast hash pairs. The first differing offsets and IDs matched the table.
+
+The mechanism is visible with `OXE_MTP_TREE_TRACE=1`. In
+`crates/server/src/qwen4_engine.rs`, measured draft and verify costs feed
+`marginal_verify_ms` and the cumulative survival cutoff during MTP tree
+construction. The request-level adaptive drafter reported off. The
+internal width decision still uses time. The configured relaxation margin
+stays fixed. A tree can only relax into a proposed child. At a leaf
+`walk_verified_tree_path_relaxed_v2` emits the target winner. An accepted
+child consumes a draft token and can continue the walk.
+
+For the Fast append, the traces agree through offset 8. The next
+`mtp-tree` width/commit counts are 4/4 and 3/3. In the first run offset 12
+is the terminal target token. In the second, a new 4/4 cycle starts at
+11 and offset 12 is its first accepted draft. The Fast cold offset 48
+is inside a 4/4 cycle rooted at 45 versus the terminal token of a 3/1
+cycle rooted at 47. For Turbo append the cycles rooted at 6 are 2/2 and
+3/3. Offset 8 is respectively the terminal target and an accepted draft.
+Thus the same binary can change relaxed output at the draft boundary.
+This also explains why identical strict outputs can have different
+draft counts. These traces do not log each rejected logit. The earlier
+32-token `c1babf485d77` observation preserved only a digest, so its
+exact branch cannot be recovered. Timing can change which path is taken
+on either build. No inference of identical relaxed distributions follows.
+
+### Randomized mixed sessions
+
+Use the live protocol above, 128-token cap and tree tracing. Start each
+process at nominal macOS thermal state, wait for all experts, prime once
+with strict 4K cold and omit that prime. Check thermal state before and
+after each request, pausing before a group if above fair. Require the
+resident chain log for each cold prompt, zero cold cache reuse and
+exactly N reused tokens on append. An exploratory baseline launch
+starting directly at Fast 16K lacked the resident prefill log and was
+excluded. No measured sequence ran concurrently with a build.
+
+Python `random.Random(799)` samples both orders from `["AB","BA"]`,
+then shuffles the product of (strict, fast, turbo) and (4K, 16K, 4K)
+once per pair. Preserve order within pairs, append after each cold
+request and run the separate seeded sample after each strict append.
+
+- A1/B1 ran T4 S4 F16 T4 F4 S16 F4 S4 T16.
+- B2/A2 ran F16 T4 T4 S16 S4 T16 F4 F4 S4.
+
+The second 4K visit can use longer copy proposals even with cold prompt
+reuse disabled. Keep first visits and repeats separate when comparing
+to an isolated run. Rates below are tokens/s. All prefill values cover
+the entire prompt. Warm denotes decode after the one-token append.
+
+All 84 measured requests passed the cache and input checks. The 18
+strict candidate responses matched all 2,304 baseline IDs including 768
+sampled IDs and matched the earlier sustained strict reference. Thermal
+state transitioned from nominal to fair in all four processes, never
+higher. All 4K Turbo visits were nominal. A1 crossed during strict 16K
+append and B1 during the following sample. B2 crossed during the first
+strict 4K sample and A2 during the preceding append. These are coarse
+thermal categories. They cannot guarantee fixed GPU clocks.
+
+| Final step-only build | Median A → B | First 4K visit | Repeat 4K visit |
+|---|---:|---:|---:|
+| strict 4096 prefill | 738.56 → 731.05 (-1.02%) | 744.03 → 731.05 (-1.74%) | 736.98 → 730.38 (-0.89%) |
+| strict 4096 cold decode | 155.04 → 154.60 (-0.28%) | 155.30 → 155.52 (+0.14%) | 155.04 → 152.67 (-1.53%) |
+| strict 4096 warm decode | 113.27 → 108.97 (-3.80%) | 79.78 → 77.11 (-3.34%) | 146.82 → 143.59 (-2.20%) |
+| strict 4096 sample prefill | 741.02 → 743.06 (+0.28%) | 745.35 → 747.08 (+0.23%) | 732.08 → 713.82 (-2.49%) |
+| strict 4096 sample decode | 88.92 → 90.43 (+1.70%) | 75.92 → 76.14 (+0.30%) | 102.00 → 104.09 (+2.05%) |
+| strict 16384 prefill | 704.16 → 727.30 (+3.29%) | — | — |
+| strict 16384 cold decode | 68.49 → 74.02 (+8.09%) | — | — |
+| strict 16384 warm decode | 62.31 → 65.63 (+5.33%) | — | — |
+| strict 16384 sample prefill | 718.33 → 724.66 (+0.88%) | — | — |
+| strict 16384 sample decode | 74.83 → 73.63 (-1.60%) | — | — |
+| fast 4096 prefill | 729.45 → 731.81 (+0.32%) | 729.45 → 722.71 (-0.92%) | 729.62 → 731.81 (+0.30%) |
+| fast 4096 cold decode | 119.30 → 120.07 (+0.64%) | 85.50 → 85.43 (-0.09%) | 153.22 → 154.82 (+1.04%) |
+| fast 4096 warm decode | 110.09 → 113.16 (+2.79%) | 67.31 → 79.28 (+17.79%) | 145.54 → 147.30 (+1.21%) |
+| fast 16384 prefill | 695.10 → 717.70 (+3.25%) | — | — |
+| fast 16384 cold decode | 74.67 → 82.39 (+10.33%) | — | — |
+| fast 16384 warm decode | 66.61 → 77.98 (+17.06%) | — | — |
+| turbo 4096 prefill | 746.41 → 743.00 (-0.46%) | 750.65 → 707.80 (-5.71%) | 736.90 → 747.02 (+1.37%) |
+| turbo 4096 cold decode | 120.33 → 121.36 (+0.86%) | 85.01 → 84.61 (-0.47%) | 155.38 → 156.59 (+0.78%) |
+| turbo 4096 warm decode | 112.50 → 112.80 (+0.27%) | 78.93 → 79.10 (+0.22%) | 145.91 → 146.88 (+0.66%) |
+| turbo 16384 prefill | 694.79 → 712.88 (+2.60%) | — | — |
+| turbo 16384 cold decode | 73.10 → 75.04 (+2.66%) | — | — |
+| turbo 16384 warm decode | 70.51 → 73.46 (+4.18%) | — | — |
+
+Four 4K observations per build and two 16K observations per build. The
+4K first and repeat columns each have two observations per build. The
+median over both visits mixes normal generation with copy-heavy runs.
+For Turbo 4K, first-visit cold decode was 85.54 → 86.53 and 84.48 → 82.69.
+Repeat decode was 155.62 → 156.19 and 155.13 → 156.99. The first-visit
+prefill loss includes a B2 prompt taking 6,065.565 ms with 5,216.040 ms
+in the GPU chain. A2 took 5,484.021 ms with 5,204.685 ms on GPU. Most of
+this difference was outside the chain. The isolated three-way win did
+not consistently repeat.
+
+All final Turbo 16K output hashes matched. Fast A1/B1 took opposite
+paths from the original divergent pair. Fast A2/B2 cold matched, then
+append diverged at offset 72 (2468 versus 1067, 122 versus 128 tokens).
+These relaxed throughput rows measure different continuations.
+
+The two experiments embedded byte-identical step libraries (1,729,796
+bytes, SHA-256 `4450c9aa685c49695b1c6857b9753373409952775142790bd538b06a26f3b3a4`).
+The step library passed the same 3,750-mask comparison against baseline,
+including every score and ordered index. The final build keeps the step
+startup improvement. The mixed-session measurements do not establish
+zero regression or attribute the 4K losses to a specific kernel.
 
 ## Checks
 

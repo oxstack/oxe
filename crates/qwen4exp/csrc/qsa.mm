@@ -84,7 +84,9 @@ extern "C" bool fg_metal_qsa(ggml_tensor *dst) {
             pipeline=[dev newComputePipelineStateWithFunction:fn error:nil];
         }
         if (pipeline.device!=dev || pipeline.threadExecutionWidth!=32) return false;
-        static id<MTLCommandQueue> queue=[dev newCommandQueue];
+        static id<MTLCommandQueue> queue=nil;
+        if (!queue) queue=[dev newCommandQueue];
+        if (!queue) return false;
         auto cmd=[queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
         if (!enc) return false;

@@ -445,7 +445,7 @@ bool fg_metal_step(MetalStep *&ctx,RecurrentLayer *layers,const PleView &ple,
         std::lock_guard guard(chain.lock);
         auto dev=chain.dev;
         unsigned rows=in.rows,base=in.pos;
-        if(!chain.lib || !rows || rows>MaxRows || !dev.hasUnifiedMemory ||
+        if(!chain.lib || !rows || rows>MaxRows || in.sampleK>64 || !dev.hasUnifiedMemory ||
            dev.recommendedMaxWorkingSetSize<(28ull<<30)) return false;
         const auto &pipes=stepPipelines();
         if(!pipes.ready) return false;
