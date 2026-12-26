@@ -2528,6 +2528,7 @@ impl<T> std::ops::Deref for Line<T> {
 struct SpinBarrier {
     count: Line<AtomicU32>,
     gen: Line<AtomicU32>,
+    #[cfg(target_os = "linux")]
     waiters: Line<AtomicU32>,
 }
 #[test]
@@ -2550,6 +2551,7 @@ fn expert_barrier_wrap_and_park() {
                 });
             }
         });
+        #[cfg(target_os = "linux")]
         assert_eq!(barrier.waiters.load(Relaxed), 0);
     }
 }
