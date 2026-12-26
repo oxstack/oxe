@@ -3567,7 +3567,9 @@ impl Qwen4NpuPrefill {
     }
 
     pub(crate) fn grouped_verify(&self) -> bool {
-        self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) == 3
+        // A request on an older skeleton or with mirrors disabled must
+        // leave the native prefill scheduler unchanged.
+        self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) == 3 && self.moe_w4a8_active()
     }
 
     /// True when `OXE_QWEN4_VERIFY_HMX` enables concurrent `M=4..31` HMX+CPU verify split.

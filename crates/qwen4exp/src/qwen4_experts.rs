@@ -3659,7 +3659,6 @@ impl Qwen4Experts {
         )
     }
 
-    #[cfg_attr(feature = "npu-prefill", expect(clippy::manual_checked_ops))]
     fn open_inner(
         weights: &gguf::qwen4::Weights,
         model_path: &Path,
@@ -15557,6 +15556,8 @@ mod tests {
             state: &state,
             ..Entry::EMPTY
         };
+        // Match the overlap policy used by plan_moe_waves on this host.
+        let pct = resolve_moe_pct(std::env::var("OXE_NPU_MOE_PCT").ok().as_deref(), true, 12);
         let mut reference = Vec::new();
         for (quota, rotation) in [(256, 0), (235, 37), (244, 129)] {
             let mut ids: Vec<u32> = (0..250).collect();
@@ -15565,7 +15566,7 @@ mod tests {
                 sort_by_pairs(&mut ids, &buckets);
                 ids.len()
             } else {
-                streaming_hmx_prefix(&mut ids, &buckets, 80, quota - 12)
+                streaming_hmx_prefix(&mut ids, &buckets, pct, quota - 12)
             };
             assert!(prefix > 4);
             let pairs: Vec<_> = ids.iter().map(|&id| buckets[id as usize].clone()).collect();
@@ -15584,7 +15585,7 @@ mod tests {
             } else {
                 assert_eq!(members.len(), prefix);
                 assert_eq!(members, reference);
-                assert_eq!(streaming_hmx_prefix(&mut ids, &buckets, 80, prefix - 1), 0);
+                assert_eq!(streaming_hmx_prefix(&mut ids, &buckets, pct, prefix - 1), 0);
             }
         }
     }
@@ -17493,6 +17494,9 @@ mod tests {
             let _guard = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::Off);
             let npu_off = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
             assert!(!npu_off.moe_w4a8_active());
+            npu_off.use_grouped_verify_for_test();
+            assert!(!npu_off.grouped_verify());
+            assert!(!npu_off.verify_hmx_enabled());
             assert_eq!(
                 resolve_layer_moe_dispatch(&g_q4k, &npu_off, true),
                 Some((

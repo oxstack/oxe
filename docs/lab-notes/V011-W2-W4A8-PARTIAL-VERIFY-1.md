@@ -44,3 +44,49 @@ rows. Only resident experts can enter the mirror. Strict verify is disabled
 for this kernel. Neither `auto` nor `on` selects kind 8. Keep verify HMX
 off by default on Snapdragon X Plus. Snapdragon X Elite needs independent
 committed throughput and strict parity measurements before promotion.
+
+## Server on Snapdragon X Plus
+
+Private v73 builds, four DSP sessions, six CPU threads, 2048 context,
+512 ubatch, DFlash2 BF16 depth 7, greedy, no prompt reuse. Each fresh
+server used the 61-token `tools/bench/v011_qual.py` prompt and generated
+32 tokens per request. Production admission preserves all 256 native
+slots before mirroring. To exercise the surplus on this desktop, the
+candidate used the existing `T2B_BENCH=6` ceiling. All runs had 86 native
+slots per layer. The expert limits were 6215 MiB for the baseline and
+zero case, 7168 MiB for partial and grouped. Swap was disabled for each
+isolated server. Another build was active on the shared machine.
+
+Each process ran plain strict, speculative strict, three fast requests,
+then speculative strict again. Values are median committed decode tok/s.
+
+| Build / verify | Prepared | CPU tail | Plain | Strict | Fast |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| b0076ba9 / off | 0 | 40 | 7.766 | 13.830 | 12.723 |
+| Candidate / off | 0 | 40 | 7.653 | 17.332 | 17.066 |
+| Candidate / off × 2 | 7 | 33 | 8.035 | 16.499 | 16.608 |
+| Candidate / grouped × 2 | 4 | 36 | 7.617 | 13.679 | 13.858 |
+
+All 18 strict responses matched exactly, including after fast requests.
+For every 32 × 248320 FP32 logit trace, `OXE_TRIPLE_AUDIT=1` gave SHA-256
+`307a3b78c4863b6c06e603fa24685ec66b3affe53b1c8b0ee7fd965c00cd9204`.
+Adaptive draft sizing produced zero and 20 routed calls in the two grouped
+runs. These medians describe the workload and cannot establish kernel speed.
+
+To exercise the kernel, set `OXE_DFLASH2_CONF_THRESH=0.001` on both sides
+and run off, grouped, grouped, off. Each process ran fast twice then
+strict. Both grouped processes dispatched 56 MoE calls at widths 4 and 6,
+with 792 expert submissions, 599 hot hits and zero retries or failures
+per process.
+
+| Verify | Committed fast tok/s in run order | Median | Draft tokens accepted |
+| --- | --- | ---: | ---: |
+| Off | 13.80, 23.59, 8.60, 22.12 | 17.960 | 96/128 |
+| Grouped | 8.44, 11.46, 8.78, 11.38 | 10.080 | 92/136 |
+
+**Performance gate failed.** Median throughput fell 43.87%. All four
+grouped fast completions differed from the off token sequence. All four
+following strict completions matched the same strict trace above. This
+measures the entire verify split, including dense offload and first-touch
+packing. It does not isolate HVX cost or establish general logit fidelity
+for relaxed requests.
