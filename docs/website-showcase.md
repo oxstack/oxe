@@ -2,7 +2,7 @@
 
 ## Homepage
 ### Code locally on Snapdragon and Mac
-Run Qwen4 locally with **oxe v0.10.1** on Snapdragon X Linux and Apple Silicon macOS. In the v0.10.0 benchmark, Qwen4 reached **134.43 tok/s** on lossless warm edits on Snapdragon X Elite Linux.
+Run Qwen4 locally with **oxe v0.10.2** on Snapdragon X Linux and Apple Silicon macOS. In the v0.10.0 benchmark, Qwen4 reached **134.43 tok/s** on lossless warm edits on Snapdragon X Elite Linux.
 
 [Explore oxe](/oxe)
 
@@ -11,7 +11,7 @@ Run Qwen4 locally with **oxe v0.10.1** on Snapdragon X Linux and Apple Silicon m
 Keep your code on your machine. On Snapdragon X Elite Linux, Qwen4 handled lossless `:strict` warm edits at **61.67×** the throughput of llama.cpp v1.2.0 in the v0.10.0 benchmark.
 
 - [Compare results](#benchmarks)
-- [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg)
+- [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg)
 - [Linux & CLI](#quickstart)
 
 ## Benchmarks
@@ -557,13 +557,15 @@ Parallel KV prefetch reduced median Qwen4-35B-A3B UD-Q4_K_S cold conversation pr
 ### Install oxe and a model
 #### macOS (Apple Silicon · recommended)
 
-[Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
+[Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
 
 Inside Arcade, start the local engine, pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, and connect coding agents. Open **Settings** to add `oxe` to Terminal (`Install 'oxe' in Terminal`), enable login services, and install signed updates with **Install & Restart**.
 
 #### Linux & CLI installer
 
-[Download OXE Arcade for ARM64 Linux](https://github.com/oxstack/oxe/releases/download/v0.10.1/oxe-arcade-v0.10.1-linux-aarch64.tar.gz) for the desktop app.
+[Download OXE Arcade for ARM64 Linux](https://github.com/oxstack/oxe/releases/download/v0.10.2/oxe-arcade-v0.10.2-linux-aarch64.tar.gz) for the desktop app.
+
+- **Linux desktop headroom.** In v0.10.2, `OXE_DESKTOP_RECLAIM=auto` uses cgroup v2 to move cold desktop pages into swap before model launch, protect the compositor and audio memory floors, and keep `oxe.service` at `MemorySwapMax=0`. This helps keep 35B MoE models fully resident on 32 GiB Linux desktops. [#796](https://github.com/oxstack/oxe/pull/796)
 
 Use `oxe pull auto` to register a model and any required drafter, then `oxe run auto` to chat. Run `oxe start --check` to probe hardware and time a short reply. The `oxe serve` router handles concurrent requests and supports native Anthropic `/v1/messages` alongside OpenAI routes. Universal GGUF expands architecture support. Compatible Hugging Face safetensors and MLX-4bit checkpoints can also load from local directories.
 
@@ -584,7 +586,7 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions \
 ```
 
 - **Snapdragon X Elite and X Plus · Linux arm64** — The Open-LLVM Hexagon v73 build needs no vendor SDK. The device still needs firmware, the matching shell and FastRPC.
-- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/download/v0.10.1/OXE-Arcade-v0.10.1-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
+- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
 - **Apple Silicon · Linux** — [Linux preview and setup](../README.md#apple-silicon-linux-preview)
 
 #### Update or try the preview
