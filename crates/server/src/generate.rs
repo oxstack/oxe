@@ -3599,6 +3599,13 @@ impl<E: Engine> Worker<E> {
             }
             self.spill_sessions();
         }
+        // A strict prefix must also match the cold backend schedule. Check
+        // once after all live, RAM and persistent candidates have resolved.
+        if n_cached > 0 && !self.engine.can_extend_prefix(prompt.len()) {
+            self.cache.reset(&mut self.engine);
+            self.live_blocks.clear();
+            n_cached = 0;
+        }
         self.req_restore_ms = t_resume.elapsed().as_secs_f64() * 1e3;
         // P2b: resume_src (design sec. 7): where the reused prefix came from
         let src = if n_cached == 0 {

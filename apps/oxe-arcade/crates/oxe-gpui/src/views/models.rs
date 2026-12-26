@@ -1,5 +1,46 @@
 use super::*;
 
+// Installed checkpoints can have any configured alias. Group the variants
+// by base ID, and keep the route selection in the normal Playground picker.
+fn fitq_cards(rows: &[Json], curated: &[Json]) -> Vec<Json> {
+    let mut cards = Vec::new();
+    for row in rows {
+        if row["format"] != "fitq2" || row["advertised"] == false || row["kind"] == "image" {
+            continue;
+        }
+        let Some(id) = row["base_id"].as_str().or_else(|| row["id"].as_str()) else {
+            continue;
+        };
+        if curated.iter().chain(&cards).any(|c| c["id"] == id) {
+            continue;
+        }
+        let resident = row["resident_weight_bytes"]
+            .as_u64()
+            .map(|b| b.div_ceil(1 << 20));
+        cards.push(json!({"id":id,"name":id,"format":"fitq2","kind":"text",
+            "estimate":{"resident_mib":resident},
+            "summary":if row["residency_mode"]=="streamed-experts" {"Streamed experts"}else{"Resident weights"}
+        }));
+    }
+    cards
+}
+
+#[::core::prelude::v1::test]
+fn native_cards_preserve_aliases_and_skip_hidden_or_duplicate_routes() {
+    let rows = json!([
+        {"id":"custom:strict","base_id":"custom","format":"fitq2","resident_weight_bytes":5<<20,"residency_mode":"streamed-experts"},
+        {"id":"custom:fast","base_id":"custom","format":"fitq2"},
+        {"id":"qwen4-fitq2","format":"fitq2"},
+        {"id":"offline","format":"fitq2","advertised":false},
+        {"id":"fitq2-gguf"}
+    ]);
+    let cards = fitq_cards(rows.as_array().unwrap(), &[json!({"id":"qwen4-fitq2"})]);
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["id"], "custom");
+    assert_eq!(cards[0]["summary"], "Streamed experts");
+    assert_eq!(cards[0]["estimate"]["resident_mib"], 5);
+}
+
 impl OxeArcadeView {
     pub(super) fn cartridge(&self, i: usize, spec: &Json, cx: &Cx) -> Div {
         let p = self.p;
@@ -35,7 +76,14 @@ impl OxeArcadeView {
         let available = self.local()["available_memory_bytes"]
             .as_u64()
             .map(|b| b as f32 / 1073741824.);
+        let native = spec["format"] == "fitq2"
+            || self
+                .snapshot
+                .iter()
+                .flat_map(|s| &s.models)
+                .any(|r| r["format"] == "fitq2" && (r["id"] == id || r["base_id"] == id));
         let fit = match available {
+            _ if native && ram == 0 => ("Local text model", color),
             _ if ram == 0 => ("Image model", color),
             _ if self.snapshot.as_ref().is_some_and(|s| s.control.is_some()) => {
                 let fit = self
@@ -69,13 +117,14 @@ impl OxeArcadeView {
             .child(
                 row()
                     .justify_between()
-                    .child(label(format!("MODEL   /   0{}", i + 1), p.muted))
+                    .child(label(format!("MODEL   /   {:02}", i + 1), p.muted))
                     .child(row().gap_1().children(
                         (0..8).map(|_| div().w(px(3.)).h(px(14.)).bg(rgb(p.line)).rounded_sm()),
                     ))
                     .child(div().w(px(26.)).h(px(9.)).bg(rgb(p.canvas)).rounded_sm()),
             )
             .child(title(name.clone()).text_size(px(18.)))
+            .children(native.then(|| badge(p, "FITQ 2.0")))
             .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)))
             .children(
                 self.snapshot
@@ -100,7 +149,11 @@ impl OxeArcadeView {
                 )
                 .child(meter(available.unwrap_or_default() / ram as f32, color))
                 .child(label(
-                    format!("Estimated model memory · {ram} GiB"),
+                    if spec["format"] == "fitq2" {
+                        format!("Resident weights · ≤ {ram} GiB")
+                    } else {
+                        format!("Estimated model memory · {ram} GiB")
+                    },
                     p.muted,
                 ))
         }
@@ -135,14 +188,14 @@ impl OxeArcadeView {
         let p = self.p;
         let busy = self.transfer.as_ref().is_some_and(ActivePull::active);
         let inspect = if busy || self.image_pending {
-            muted_key(p, "Inspect Image")
+            muted_key(p, "Inspect")
         } else {
-            div().child(key(p, "Inspect Image", false, cx, |v, _, cx| {
-                v.image_setup(false, cx)
+            div().child(key(p, "Inspect", false, cx, |v, _, cx| {
+                v.local_setup(false, cx)
             }))
         };
         let mut card = panel(p)
-            .child(title("Add / Inspect Image Model").text_size(px(17.)))
+            .child(title("Add a FITQ 2.0 or image model").text_size(px(17.)))
             .child(row().child(field(p, &self.image_pointer)).child(inspect));
         if self.image_pending {
             return card.child(label("Working…", p.secondary));
@@ -153,10 +206,34 @@ impl OxeArcadeView {
             .filter(|(source, _)| source == self.image_pointer.read(cx).value().trim())
         else {
             return card.child(label(
-                "Local checkpoint or Hugging Face repository · headers only",
+                "Local FITQ 2.0 folder, image checkpoint or image repository",
                 p.muted,
             ));
         };
+        if report["model"]["format"] == "fitq2" {
+            let mut info = row().child(badge(p, "FITQ 2.0")).child(label(
+                format!(
+                    "{} · {} MiB required",
+                    report["model"]["architecture"]
+                        .as_str()
+                        .unwrap_or("Text model"),
+                    report["required_bytes"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .div_ceil(1 << 20)
+                ),
+                p.secondary,
+            ));
+            if !busy {
+                let action = if report["residency_mode"] == "streamed-experts" {
+                    "Register streamed"
+                } else {
+                    "Register"
+                };
+                info = info.child(key(p, action, true, cx, |v, _, cx| v.local_setup(true, cx)));
+            }
+            return card.child(info);
+        }
         if let Some(family) = report["family"].as_str() {
             let badge = |text: String| {
                 label(text, p.accent)
@@ -196,7 +273,7 @@ impl OxeArcadeView {
                 ));
             if !busy && report["local"] == true && report["readiness"] == "RunnableNow" {
                 info = info.child(key(p, "Register", true, cx, |v, _, cx| {
-                    v.image_setup(true, cx)
+                    v.local_setup(true, cx)
                 }));
             }
             card = card.child(info);
@@ -246,7 +323,9 @@ impl OxeArcadeView {
             offline = CATALOG.iter().map(|c| json!(c)).collect::<Vec<_>>();
             &offline
         };
-        for (i, chunk) in specs.chunks(2).enumerate() {
+        let mut local = fitq_cards(self.snapshot.as_ref().map_or(&[], |s| &s.models), specs);
+        local.extend_from_slice(specs);
+        for (i, chunk) in local.chunks(2).enumerate() {
             grid = grid.child(row().items_stretch().flex_wrap().children(
                 chunk.iter().enumerate().map(|(n, spec)| {
                     div()

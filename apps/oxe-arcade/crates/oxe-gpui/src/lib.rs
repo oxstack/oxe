@@ -1822,7 +1822,7 @@ impl OxeArcadeView {
             client::submit_with_agent(&http, &base, master.as_deref(), path, payload, tx)
         });
     }
-    fn image_setup(&mut self, register: bool, cx: &mut Context<Self>) {
+    fn local_setup(&mut self, register: bool, cx: &mut Context<Self>) {
         let input = self.image_pointer.read(cx).value().trim().to_owned();
         if self.transfer.as_ref().is_some_and(ActivePull::active)
             || self.image_pending
@@ -1830,13 +1830,22 @@ impl OxeArcadeView {
         {
             return;
         }
-        if register
-            && !self.image_result.as_ref().is_some_and(|(source, r)| {
+        let action = if register {
+            let Some((_, report)) = self.image_result.as_ref().filter(|(source, r)| {
                 source == &input && r["local"] == true && r["readiness"] == "RunnableNow"
-            })
-        {
-            return;
-        }
+            }) else {
+                return;
+            };
+            if report["model"]["format"] == "fitq2" {
+                client::LocalAction::RegisterFitq {
+                    streamed: report["residency_mode"] == "streamed-experts",
+                }
+            } else {
+                client::LocalAction::RegisterImage
+            }
+        } else {
+            client::LocalAction::Inspect
+        };
         self.image_pending = true;
         let endpoint = self.settings.endpoint.clone();
         self.image_result = None;
@@ -1845,7 +1854,7 @@ impl OxeArcadeView {
             let source = input.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { client::image_setup(&input, register) })
+                .spawn(async move { client::local_setup(&input, action) })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.image_pending = false;

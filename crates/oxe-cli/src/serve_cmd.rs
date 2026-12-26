@@ -66,7 +66,7 @@ pub(crate) const FORWARD_HEADERS: &[(&str, &str)] = &[
 ];
 
 const USAGE: &str = "\
-usage: oxe serve [[--model] GGUF_OR_CHECKPOINT] [--fitq-preverified] [--streamed-experts [--hot-experts-bytes N]] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
+usage: oxe serve [[--model] GGUF_OR_CHECKPOINT] [--fitq-preverified] [--draft-model FITQ2_FOLDER] [--streamed-experts [--hot-experts-bytes N]] [--fair-quantum-ms N] [--mesh-gguf MODEL@IP] [--allow-empty] [--config PATH] [--listen 127.0.0.1:8090] [--allow-remote] [--api-key-file PATH]
 
 Concurrent chats take turns every 250 ms by default. Use --fair-quantum-ms 0 for FIFO.
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
@@ -430,10 +430,13 @@ pub fn run(args: &[String]) -> ! {
             }
             "--fitq-preverified" => preverified = true,
             "--streamed-experts" => fitq_args.push(args[i].clone()),
-            "--hot-experts-bytes" => {
-                fitq_args.push(args[i].clone());
+            flag @ ("--hot-experts-bytes"
+            | "--draft-model"
+            | "--spec-type"
+            | "--spec-draft-n-max") => {
+                fitq_args.push(flag.to_owned());
                 i += 1;
-                fitq_args.push(value(args, i, "--hot-experts-bytes").to_owned());
+                fitq_args.push(value(args, i, flag).to_owned());
             }
             "--model" if direct.is_none() => {
                 i += 1;
@@ -3317,6 +3320,18 @@ impl Host {
         for r in &self.public {
             let model = &self.cfg.models[&r.child];
             let mut entry = row(&r.alias, model);
+            if let Some(format) = &r.fitq_format {
+                entry["format"] = json!(format);
+                entry["resident_weight_bytes"] = json!(r.fitq_weights);
+                entry["residency_mode"] =
+                    json!(
+                        if model.arguments.iter().any(|a| a == "--streamed-experts") {
+                            "streamed-experts"
+                        } else {
+                            "resident"
+                        }
+                    );
+            }
             if model.image() {
                 let edit = self.editable_images.contains(&r.base);
                 entry["supports_edit"] = json!(edit);

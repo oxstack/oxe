@@ -88,3 +88,19 @@ fn ladder_and_edited_seam() {
         assert_eq!(copy.draft(5, 128).is_some(), remaining == 12);
     }
 }
+
+impl ContextCopy {
+    pub(super) fn transfer(
+        &mut self,
+        io: &mut fitq::state::Transfer<'_>,
+        tokens: &[u32],
+    ) -> std::io::Result<()> {
+        let mut level = [self.level as u8];
+        io.bytes(&mut level)?;
+        if io.loading() {
+            self.history.extend_from_slice(tokens);
+            self.level = usize::from(level[0]).min(WIDTHS.len() - 1);
+        }
+        Ok(())
+    }
+}

@@ -227,7 +227,11 @@ fn admission_report_refuses_unknown_architecture_with_reason() {
         (vec!["--ctx", "999999"], "trained context"),
         (
             vec!["--ctx", "4096", "--engine", "stub"],
-            "--engine stub: expected --engine oxe, nemochonk or qwen4",
+            "--engine stub: expected --engine oxe, fitq2, nemochonk or qwen4",
+        ),
+        (
+            vec!["--ctx", "4096", "--engine", "fitq2"],
+            "FITQ options require a FITQ model",
         ),
     ] {
         let out = admission(&mini, &extra);

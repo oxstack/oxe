@@ -286,7 +286,7 @@ fn resolved_turn_checkpoints(checkpoints: usize, turn_checkpoints: usize) -> usi
     turn_checkpoints.min(checkpoints.saturating_sub(4))
 }
 
-/// FITQ2 disables prompt caching, so message boundaries add work without reuse.
+/// FITQ2 uses a stable grid for strict prompt arithmetic and snapshot reuse.
 fn resolved_msg_split(prefill_split: Option<bool>, engine: &str) -> bool {
     prefill_split.unwrap_or(engine != "fitq2")
 }
@@ -1163,23 +1163,22 @@ fn main() {
                         && cfg!(all(
                             feature = "flash",
                             target_arch = "aarch64",
-                            target_os = "linux"
+                            any(target_os = "linux", target_os = "macos")
                         )) =>
                 {
                     engine = "fitq2".into();
 
                     if multimodal
-                        || draft_model.as_deref().is_some_and(|s| s != "none")
                         || mtp_head.is_some()
                         || kv_quant.as_deref().is_some_and(|s| s != "q4_0")
                     {
-                        eprintln!("FITQ inference backend requires text serving, native or disabled MTP and mixed Q4_0 KV");
+                        eprintln!("FITQ inference requires text serving and the native KV layout");
                         std::process::exit(2);
                     }
                     kv_quant = None;
                 }
                 Ok(Some(_)) => {
-                    eprintln!("FITQ inference backend requires a FITQ2 directory on Linux ARM64 with feature flash");
+                    eprintln!("FITQ inference backend requires a FITQ2 directory on Linux ARM64 or Apple Silicon with feature flash");
                     std::process::exit(2)
                 }
                 Err(e) => {
@@ -1707,18 +1706,34 @@ fn main() {
                 None => None,
                 _ => prepare_flags::invalid("invalid FITQ prefill backend".into()),
             };
-            let depth = if spec_mtp == Some(false) {
+            let info = oxe_control::checkpoint::inspect(model.as_ref())
+                .unwrap_or_else(|e| prepare_flags::invalid(e.to_string()))
+                .unwrap_or_else(|| prepare_flags::invalid("missing FITQ2 manifest".into()));
+            let draft = draft_model
+                .as_deref()
+                .filter(|s| *s != "none")
+                .map(std::path::Path::new);
+            if force_dflash2 && draft.is_none() {
+                prepare_flags::invalid::<()>("FITQ DFlash2 requires --draft-model".into());
+            }
+            let depth = if spec_mtp == Some(false)
+                || (spec_mtp.is_none() && draft.is_none() && info.mtp_bytes == 0)
+            {
                 0
+            } else if let Some(d) = draft {
+                let limits = fitq::dflash::admission(d, n_ctx)
+                    .unwrap_or_else(|e| prepare_flags::invalid(e.to_string()));
+                draft_n_max.unwrap_or(5.min(limits.max_depth))
             } else {
-                draft_n_max.unwrap_or(5).min(8)
+                draft_n_max.unwrap_or(5)
             };
-            let eng = server::fitq_engine::Native::open(
+            let eng = server::fitq_engine::Native::open_with_draft(
                 model.as_ref(),
                 n_ctx,
                 prepare.fitq_threads(qwen4_decode, qwen4_batch),
                 mode,
                 fitq_preverified,
-                depth,
+                (depth, draft),
                 npu,
             )
             .unwrap_or_else(|e| {

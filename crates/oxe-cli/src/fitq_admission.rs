@@ -1,4 +1,4 @@
-//! Qwen4 FITQ memory bounds. Use the same padded context calculation as serve.
+//! Native FITQ admission uses the KV and staging layout of each serving graph.
 use super::{default_session_ram_bytes, qwen4_workspace_bytes, Parsed, SCHEMA};
 use oxe_control::checkpoint::{Checkpoint, MANIFEST};
 use serde_json::{json, Value};
@@ -19,12 +19,12 @@ fn companion(
         let draft = inspect(&path)
             .map_err(|e| e.to_string())?
             .ok_or("expected a FITQ drafter")?;
-        if !target.matches_draft(&draft) {
+        if !target.matches_draft(&draft) || (target.format == "fitq2" && draft.format != "fitq2") {
             return Err("FITQ DFlash2 config_sha256 mismatch".into());
         }
         return Ok(Some((path, draft.disk_bytes)));
     }
-    if target.config_sha256.is_none() {
+    if target.config_sha256.is_none() || (target.format == "fitq2" && !p.force_dflash2) {
         return Ok(None);
     }
     // Hub pulls are sibling directories. Never guess among several matches.
@@ -62,6 +62,7 @@ fn companion(
             }
             if let Ok(Some(draft)) = inspect(&candidate) {
                 if target.matches_draft(&draft)
+                    && (target.format != "fitq2" || draft.format == "fitq2")
                     && found.replace((candidate, draft.disk_bytes)).is_some()
                 {
                     return Err("multiple FITQ companions; specify --draft-model".into());
@@ -83,19 +84,37 @@ pub(super) fn report(
         return Err("DFlash2 is a companion, not a target".into());
     }
     let ctx = p.ctx.unwrap_or(16384);
-    if !(1..=1_048_576).contains(&ctx)
-        || !matches!(
-            target.architecture.as_str(),
-            "qwen4_moe" | "qwen4" | "qwen4exp"
-        )
+    use oxe_control::checkpoint::NativeFamily::*;
+    let native = target.format == "fitq2";
+    let family = if native {
+        target
+            .native_family()
+            .ok_or("unsupported FITQ2 text architecture")?
+    } else if matches!(
+        target.architecture.as_str(),
+        "qwen4_moe" | "qwen4" | "qwen4exp"
+    ) {
+        Qwen
+    } else {
+        return Err("unsupported FITQ architecture".into());
+    };
+    let max_ctx = if family == Mini { 524288 } else { 1048576 };
+    if !(1..=max_ctx).contains(&ctx)
+        || (family == Mini && p.streamed)
+        || (cfg!(target_os = "macos")
+            && native
+            && (p.streamed || p.npu_prefill.as_deref() == Some("device")))
+        || p.draft_n_max.is_some_and(|n| !(1..=8).contains(&n))
         || p.engine.as_deref() == Some("nemochonk")
+        || (p.engine.as_deref() == Some("qwen4") && family != Qwen)
         || p.cache_k.is_some()
         || p.cache_v.is_some()
         || p.mtp_head.is_some()
         || p.mtp_tune.is_some()
         || p.cpus.is_some()
         || p.prefill_cpus.is_some()
-        || p.ctx_checkpoints.is_some_and(|n| n != 2)
+        || p.ctx_checkpoints
+            .is_some_and(|n| n > 2 || (!native && n != 2))
         || p.ubatch.is_some_and(|n| !(1..=4096).contains(&n))
         || p.npu_prefill
             .as_deref()
@@ -103,22 +122,18 @@ pub(super) fn report(
     {
         return Err("unsupported FITQ architecture, context or launch options".into());
     }
-    // Native FITQ2 serving has no draft or persistent KV backend.
-    let text_only = target.format == "fitq2";
-    if text_only
-        && (p.draft_model.as_deref().is_some_and(|s| s != "none")
-            || p.multimodal
-            || p.kv_quant.as_deref().is_some_and(|s| s != "q4_0"))
+    if native
+        && (p.multimodal
+            || p.kv_quant
+                .as_deref()
+                .is_some_and(|s| family == Mini || s != "q4_0"))
     {
-        return Err(
-            "FITQ2 text serving requires native speculation or none and mixed Q4_0 KV".into(),
-        );
+        return Err("FITQ2 requires text serving and the native cache layout".into());
     }
-    let draft = if text_only {
-        None
-    } else {
-        companion(path, target, p)?
-    };
+    let draft = companion(path, target, p)?;
+    if p.force_dflash2 && draft.is_none() {
+        return Err("no matching FITQ DFlash2 companion".into());
+    }
     let mtp = draft.is_none() && target.mtp_bytes != 0 && p.spec_mtp != Some(false);
     if p.spec_mtp == Some(true) && draft.is_none() && !mtp {
         return Err("no matching FITQ speculative head".into());
@@ -127,7 +142,13 @@ pub(super) fn report(
         .disk_bytes
         .checked_sub(target.ple_bytes)
         .and_then(|n| n.checked_sub(if p.multimodal { 0 } else { target.vision_bytes }))
-        .and_then(|n| n.checked_sub(if mtp { 0 } else { target.mtp_bytes }))
+        .and_then(|n| {
+            n.checked_sub(if mtp || family != Qwen {
+                0
+            } else {
+                target.mtp_bytes
+            })
+        })
         .ok_or("invalid FITQ groups")?;
     let hot = if p.streamed {
         let limit = p.hot.unwrap_or(4 << 30);
@@ -155,41 +176,80 @@ pub(super) fn report(
     let quant = p
         .kv_quant
         .as_deref()
-        .unwrap_or(if text_only { "q4_0" } else { "q8_0" });
-    let v = match quant {
-        "q8_0" => 34,
-        "q4_0" => 18,
-        _ => return Err("FITQ requires q8_0 or q4_0 KV".into()),
-    };
-    let kv = match target.architecture.as_str() {
-        "nemochonk" => nemoexp::kv_budget_mode(if quant == "q4_0" {
-            nemoexp::KvMode::Tq4
-        } else {
-            nemoexp::KvMode::Fp8
-        }),
-        "minicpm" | "minicpm5" | "minicpm5_moe" => {
-            let (layers, heads, width) = target.attention_shape.unwrap_or((28, 8, 128));
-            layers * heads * width.div_ceil(32) * (34 + v)
-        }
-        // Ten global layers with a pooled key every four positions.
-        _ => 10 * (16 * (34 + v) + 64),
-    };
+        .unwrap_or(if native { "q4_0" } else { "q8_0" });
+    let staging = matches!(p.npu_prefill.as_deref(), Some("device" | "emu"))
+        || (cfg!(target_os = "linux") && matches!(p.npu_prefill.as_deref(), None | Some("auto")));
     let padded = (ctx as u64).next_multiple_of(2048);
-    let workspace = if text_only {
-        let extra = if mtp {
-            896 * padded + (68 << 20)
-        } else if !p.streamed && matches!(p.npu_prefill.as_deref(), Some("auto" | "device" | "emu"))
-        {
-            (209 << 20) + 40960
-        } else {
-            0
-        };
-        (2 << 30) + extra + (padded - (ctx as u64).next_multiple_of(256)) * kv
-    } else {
-        qwen4_workspace_bytes(ctx, false, false)
+    let (kv, workspace, layout) = match family {
+        Mini => {
+            let b =
+                model::fitq_minicpm5::Minicpm5FitqBudget::new(0, ctx).map_err(|e| e.to_string())?;
+            (
+                b.kv / ctx as u64,
+                b.workspace + if staging { 132 << 20 } else { 0 },
+                "f32",
+            )
+        }
+        Nano => (
+            nemoexp::kv_budget_mode(nemoexp::KvMode::Tq4),
+            nemoexp::RESERVE + (1 << 30) + if staging { 68 << 20 } else { 0 },
+            "tq4",
+        ),
+        Qwen if native => {
+            let kv = 8960;
+            let journal = match p.draft_n_max {
+                Some(k) if (mtp || draft.is_some()) && k > 5 => k as u64 * (80 << 20),
+                _ => 0,
+            };
+            let teacher = if mtp { 896 * padded + (68 << 20) } else { 0 };
+            let npu = if staging {
+                (209 << 20) + 40960 + if p.streamed { 128 << 20 } else { 0 }
+            } else {
+                0
+            };
+            (
+                kv,
+                (2 << 30)
+                    + journal
+                    + teacher
+                    + npu
+                    + (padded - (ctx as u64).next_multiple_of(256)) * kv,
+                "q4_0",
+            )
+        }
+        Qwen => {
+            let v = match quant {
+                "q8_0" => 34,
+                "q4_0" => 18,
+                _ => return Err("FITQ requires q8_0 or q4_0 KV".into()),
+            };
+            (
+                10 * (16 * (34 + v) + 64),
+                qwen4_workspace_bytes(ctx, false, false),
+                quant,
+            )
+        }
+    };
+    let mut depth = p.draft_n_max;
+    let draft_workspace = match &draft {
+        Some((dir, _)) if native => {
+            let limits =
+                fitq::dflash::admission(dir, ctx).map_err(|e| format!("FITQ DFlash2: {e}"))?;
+            if depth.is_some_and(|k| k > limits.max_depth) {
+                return Err(format!(
+                    "FITQ DFlash2 supports at most {} drafts per block",
+                    limits.max_depth
+                ));
+            }
+            depth.get_or_insert(5.min(limits.max_depth));
+            limits.workspace
+        }
+        _ if family == Mini && mtp => ctx as u64 * 2048 * 4,
+        _ => 0,
     };
     let scratch = workspace
-        .checked_add(session)
+        .checked_add(draft_workspace)
+        .and_then(|v| v.checked_add(session))
         .ok_or("FITQ workspace overflow")?;
     let budget = json!({
         "kv_bytes_per_position": kv,
@@ -212,7 +272,9 @@ pub(super) fn report(
     {
         return Err(format!("FITQ {mode} requires {required} bytes, only {limit} available; use --streamed-experts with a bounded --hot-experts-bytes or reduce context"));
     }
-    let engine = if target.architecture.starts_with("qwen4") {
+    let engine = if native {
+        "fitq2"
+    } else if family == Qwen {
         "qwen4"
     } else {
         "oxe"
@@ -233,15 +295,16 @@ pub(super) fn report(
         spec.into(),
         "--session-ram-bytes".into(),
         session.to_string(),
-        "--oxe-kv-quant".into(),
-        quant.into(),
         "--ctx-checkpoints".into(),
-        "2".into(),
+        p.ctx_checkpoints.unwrap_or(2).to_string(),
     ]);
+    if family != Mini {
+        arguments.extend(["--oxe-kv-quant".into(), quant.into()]);
+    }
     if let Some((path, _)) = &draft {
         arguments.extend(["--draft-model".into(), path.display().to_string()]);
     }
-    if let Some(depth) = p.draft_n_max {
+    if let Some(depth) = depth {
         arguments.extend(["--spec-draft-n-max".into(), depth.to_string()]);
     }
     if let Some(size) = p.ubatch {
@@ -277,7 +340,7 @@ pub(super) fn report(
             "expert_bytes": target.experts_bytes,
             "hot_experts_bytes": hot,
             "draft_bytes": draft_bytes,
-            "n_ctx_train": 1048576,
+            "n_ctx_train": max_ctx,"kv":layout,
         },
         "residency_mode": mode,
         "required_bytes": required,
@@ -294,7 +357,39 @@ pub(super) fn report(
 
 #[test]
 fn recursive_and_hybrid_budgets() {
-    for unsupported in ["minicpm", "minicpm5", "nemochonk"] {
+    for (arch, kv, stride) in [
+        ("minicpm5_moe", "f32", 57344),
+        (
+            "nemochonk",
+            "tq4",
+            nemoexp::kv_budget_mode(nemoexp::KvMode::Tq4),
+        ),
+    ] {
+        let target = Checkpoint {
+            architecture: arch.into(),
+            format: "fitq2".into(),
+            disk_bytes: 1 << 30,
+            ..Default::default()
+        };
+        let r = report(Path::new("model"), &target, &Parsed::default(), None, None).unwrap();
+        assert_eq!(r["engine"], "fitq2");
+        assert_eq!(r["model"]["kv"], kv);
+        let no_cache = Parsed {
+            ctx_checkpoints: Some(0),
+            ..Default::default()
+        };
+        let args = report(Path::new("model"), &target, &no_cache, None, None).unwrap();
+        assert!(args["arguments"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|pair| pair == ["--ctx-checkpoints", "0"]));
+        assert_eq!(
+            r["limits"]["allocation_budget"]["kv_bytes_per_position"],
+            stride
+        );
+    }
+    for unsupported in ["minicpm", "minicpm5", "unknown"] {
         let target = Checkpoint {
             architecture: unsupported.into(),
             format: "fitq2".into(),
@@ -321,21 +416,26 @@ fn recursive_and_hybrid_budgets() {
             ..Default::default()
         };
         let run = |p: &Parsed| report(Path::new("model"), &target, p, None, None).unwrap();
+        if cfg!(target_os = "macos") && backend == "device" {
+            continue;
+        }
+        let staging = if matches!(backend, "none" | "off")
+            || (cfg!(target_os = "macos") && backend == "auto")
+        {
+            0
+        } else {
+            (209u64 << 20) + 40960
+        };
         let r = run(&p);
         assert_eq!(r["speculative"], true);
         let budget = &r["limits"]["allocation_budget"];
         assert_eq!(
             budget["scratch_bytes"],
-            (2u64 << 30) + (68 << 20) + 896 * 4096
+            (2u64 << 30) + (68 << 20) + 896 * 4096 + staging
         );
         p.spec_mtp = Some(false);
         let r = run(&p);
         assert_eq!(r["speculative"], false);
-        let staging = if matches!(backend, "none" | "off") {
-            0
-        } else {
-            (209 << 20) + 40960
-        };
         assert_eq!(
             r["limits"]["allocation_budget"]["scratch_bytes"],
             (2u64 << 30) + staging
