@@ -20,6 +20,7 @@ mod vdraft;
 use model::dflash::horizon;
 use oxe_core::leviathan::{Distribution, Proposal};
 
+use crate::adaptive_drafter::Cascade;
 use crate::engine::{Engine, EngineError, FastMode, Result};
 use proposal_spans::{Source, Trie};
 use qwen4exp::graph::{active_threads, FgOptions, GraphCtx, GraphModel};
@@ -29,7 +30,19 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 pub fn native_mtp_depth(pin: Option<usize>) -> usize {
-    spec_tree::depth(pin, spec_tree::LINUX_ARM && spec_tree::budget().is_some())
+    mtp_limit(
+        spec_tree::depth(pin, spec_tree::LINUX_ARM && spec_tree::budget().is_some()),
+        false,
+        cfg!(target_vendor = "apple"),
+    )
+}
+
+fn mtp_limit(requested: usize, cascade: bool, apple: bool) -> usize {
+    if cascade || apple {
+        requested.min(3)
+    } else {
+        requested
+    }
 }
 
 // Marginal cost of an extra verify lane in a 256-expert MoE (~6 extra unique experts/layer +
@@ -1277,6 +1290,51 @@ impl Qwen4Mtp {
         }
     }
 
+    /// Save only the committed path. Each token receives its *parent's*
+    /// target residual. The draft root, when run, already wrote its exact cell.
+    fn commit_path(
+        &mut self,
+        pos: usize,
+        tokens: &[i32],
+        path: &[i32],
+        hidden: &[f32],
+        ran_root: bool,
+    ) {
+        debug_assert_eq!(tokens.len(), path.len());
+        let h = self.h_dim;
+        let row = |i: usize| &hidden[path[i] as usize * h..][..h];
+        let skip = usize::from(ran_root);
+        if self.synced && tokens.len() > skip {
+            let (start, ids, hh) = self
+                .pending_catchup
+                .get_or_insert_with(|| (pos + skip, Vec::new(), Vec::new()));
+            debug_assert_eq!(*start + ids.len(), pos + skip);
+            ids.extend_from_slice(&tokens[skip..]);
+            hh.reserve((tokens.len() - skip) * h);
+            for i in skip..tokens.len() {
+                hh.extend_from_slice(if i == 0 { &self.pending_h } else { row(i - 1) });
+            }
+        }
+        self.pending_h.copy_from_slice(row(path.len() - 1));
+        self.last_toks.clear();
+        self.last_toks.extend_from_slice(tokens);
+    }
+
+    fn trim_deferred(&mut self, cur_pos: usize, drop_n: usize) -> bool {
+        let Some((pos, ids, hh)) = &mut self.pending_catchup else {
+            return false;
+        };
+        if *pos + ids.len() != cur_pos || ids.len() < drop_n {
+            return false;
+        }
+        ids.truncate(ids.len() - drop_n);
+        hh.truncate(ids.len() * self.h_dim);
+        if ids.is_empty() {
+            self.pending_catchup = None;
+        }
+        true
+    }
+
     #[cfg(test)]
     fn effective_depth(&self, cap: usize, cost: &Qwen4SpecCost) -> usize {
         cost.best_mtp(&self.cum_accept, cap).0
@@ -2430,6 +2488,7 @@ struct Qwen4DFlash2 {
     ouroboros: model::dflash::OuroborosPool,
     episodic: model::episodic::EpisodicDraftMemory,
     copyro_bandit: model::dflash::CoPyroBandit,
+    cascade: Cascade,
     guard: model::dflash::DsparkGuard,
     copy_survivals: model::dflash::CopySurvivalEstimator,
     hot_vocab: DFlash2HotVocab,
@@ -2831,7 +2890,7 @@ fn metal_mtp_plan(
     sparse: bool,
     probs: &[f32; MTP_SPARSE_SUPPORT],
 ) -> (usize, bool) {
-    let limit = cap.min(4).min(slots.saturating_sub(1));
+    let limit = cap.min(3).min(slots.saturating_sub(1));
     if !sparse
         && limit >= 2
         && slots >= 5
@@ -3632,11 +3691,14 @@ impl Qwen4Engine {
         ctx: &mut GraphCtx,
         weights: &gguf::qwen4::Weights,
         path: &Path,
-        has_mtp: bool,
+        mtp_context: Option<usize>,
         streamed_width: Option<usize>,
         #[cfg(feature = "flash-npu")] npu: Option<&qwen4exp::npu_prefill::Qwen4NpuPrefill>,
     ) -> std::result::Result<Box<qwen4exp::qwen4_experts::Qwen4Experts>, String> {
-        let extra_buf = qwen4exp::qwen4_experts::Qwen4Experts::graph_reserve(ctx, has_mtp);
+        let extra_buf =
+            qwen4exp::qwen4_experts::Qwen4Experts::graph_reserve(ctx, mtp_context.is_some())
+                // blk.40 has a separate slab outside the target's state_bytes().
+                .saturating_add(mtp_context.map_or(0, |n| ctx.mtp_compact_bytes_at(n) as u64));
         #[cfg(feature = "flash-npu")]
         let exp_res = qwen4exp::qwen4_experts::Qwen4Experts::open_with_npu_for_executor(
             weights,
@@ -3893,19 +3955,24 @@ impl Qwen4Engine {
         // Drop clean mmap PTEs for `token_embd.weight` (already shadowed by `fg_tok_cache`)
         // and cold PLE shard pages right after loading.
         model.release_cold_mmap_pages();
-        // Skip loading blk.40 MTP completely when DFlash2 draft model is active (-593 MiB at 64K
-        // / -810 MiB at 256K!). Otherwise attach blk.40 MTP head before NPU registration.
-        let mtp_attached = if !use_dflash2 && spec_depth > 0 && cfg!(target_arch = "aarch64") {
-            match model.attach_qwen4_35b_mtp(&weights, extra_vocab_ids) {
-                Ok(attached) => attached,
-                Err(e) => {
-                    eprintln!("qwen4-mtp: disabled ({e})");
-                    false
+        // Qualify the extra head separately from native-only MTP. An opt-in
+        // never bypasses memory admission, even with a pinned draft depth.
+        let cascade = use_dflash2
+            && std::env::var("OXE_DFLASH2_MTP_CASCADE").as_deref() == Ok("1")
+            && qwen4exp::qwen4_experts::Qwen4Experts::admit_cascade(&weights, context);
+        let mtp_attached =
+            if (!use_dflash2 || cascade) && spec_depth > 0 && cfg!(target_arch = "aarch64") {
+                let ids = qwen4exp::mtp_vocab::startup_ids(path, extra_vocab_ids);
+                match model.attach_qwen4_35b_mtp(&weights, &ids) {
+                    Ok(attached) => attached,
+                    Err(e) => {
+                        eprintln!("qwen4-mtp: disabled ({e})");
+                        false
+                    }
                 }
-            }
-        } else {
-            false
-        };
+            } else {
+                false
+            };
         #[cfg(feature = "flash-npu")]
         let (npu, effective_npu_mode) = if let Some(mode) = npu_mode {
             match qwen4exp::npu_prefill::Qwen4NpuPrefill::open_for_cpus(
@@ -4042,7 +4109,8 @@ impl Qwen4Engine {
                 Ok(()) => {
                     qwen4exp::mtp_graph::set_verify_cache(true);
                     let h_dim = ctx.h_dim();
-                    let d = spec_depth.clamp(1, if spec_tree::budget().is_some() { 5 } else { 4 });
+                    let d = mtp_limit(spec_depth, use_dflash2, cfg!(target_vendor = "apple"))
+                        .clamp(1, if spec_tree::budget().is_some() { 5 } else { 4 });
                     eprintln!(
                         "qwen4-mtp: enabled built-in blk.40 head (depth={d}, h_dim={h_dim}, draft_vocab=16384)"
                     );
@@ -4139,7 +4207,7 @@ impl Qwen4Engine {
             sched::set_thread_affinity(0, &saved_affinity)
                 .map_err(|e| EngineError(format!("restore dflash2 affinity: {e}")))?;
             eprintln!(
-                "qwen4-dflash2: enabled {} (quant={}, vocab={}, hot_prefix={}, depth={max_d}, tree={tree_enabled}, hybrid_tree={hybrid_tree_enabled}, two_block={two_block_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; skipped blk.40 MTP)",
+                "qwen4-dflash2: enabled {} (quant={}, vocab={}, hot_prefix={}, depth={max_d}, tree={tree_enabled}, hybrid_tree={hybrid_tree_enabled}, two_block={two_block_enabled}, tap={}@{:?}, swa={}, causal={}, sam={}, {:.1} MiB, loaded in {:.0}ms; blk.40 MTP={})",
                 draft_path.display(),
                 df_model.quant.name(),
                 df_model.vocab_desc(),
@@ -4155,6 +4223,7 @@ impl Qwen4Engine {
                 sam_enabled,
                 df_model.weight_bytes() as f64 / (1024.0 * 1024.0),
                 t_ld.elapsed().as_secs_f64() * 1e3,
+                mtp.is_some(),
             );
             let tap_dim = df_model.tap_dim();
             let de = df_model.cfg.n_embd;
@@ -4167,6 +4236,7 @@ impl Qwen4Engine {
                 ouroboros: model::dflash::OuroborosPool::new(),
                 episodic: model::episodic::EpisodicDraftMemory::new(),
                 copyro_bandit: model::dflash::CoPyroBandit::new(),
+                cascade: Cascade::default(),
                 guard: model::dflash::DsparkGuard::new(),
                 copy_survivals: model::dflash::CopySurvivalEstimator::new(),
                 hot_vocab,
@@ -4238,7 +4308,7 @@ impl Qwen4Engine {
                 &mut ctx,
                 &weights,
                 path,
-                mtp.is_some(),
+                mtp.as_ref().map(|_| context),
                 streamed_width,
                 #[cfg(feature = "flash-npu")]
                 npu.as_deref(),
@@ -4544,8 +4614,10 @@ impl Qwen4Engine {
             pending_history: false,
             lookup: PromptLookup {
                 sources,
-                native_sam: (mtp.is_some() && model::dflash::sam_enabled_from_env())
-                    .then(model::dflash::SuffixAutomaton::new),
+                native_sam: (mtp.is_some()
+                    && dflash2.is_none()
+                    && model::dflash::sam_enabled_from_env())
+                .then(model::dflash::SuffixAutomaton::new),
                 ..PromptLookup::new()
             },
             mtp,
@@ -5133,96 +5205,80 @@ impl Qwen4Engine {
         #[cfg(feature = "flash-npu")]
         let _npu_lease =
             Self::prefill_lease(self._npu.as_deref(), self._experts.as_deref(), ids.len());
-        if let Some(m) = &mut self.mtp {
-            if m.synced {
-                let pos0 = self.ctx.pos();
-                let n = ids.len();
-                let h_dim = m.h_dim;
-                // Write a fresh prompt directly into the deferred catch-up allocation.
-                // Row zero holds the previous parent. The last row seeds the next draft.
-                let mut prompt = Vec::new();
-                let prompt_is_new = n > 1 && m.pending_catchup.is_none();
-                let hidden = if prompt_is_new {
-                    prompt.resize((n + 1) * h_dim, 0.0);
-                    prompt[..h_dim].copy_from_slice(&m.pending_h);
-                    &mut prompt[h_dim..]
-                } else {
-                    self.spec_hbuf.resize(n * h_dim, 0.0);
-                    &mut self.spec_hbuf[..]
-                };
-                if quiet {
+        if let Some(m) = self.mtp.as_mut().filter(|m| m.synced) {
+            let pos0 = self.ctx.pos();
+            let n = ids.len();
+            let h_dim = m.h_dim;
+            // Write a fresh prompt directly into the deferred catch-up allocation.
+            // Row zero holds the previous parent. The last row seeds the next draft.
+            let mut prompt = Vec::new();
+            let prompt_is_new = n > 1 && m.pending_catchup.is_none();
+            let hidden = if prompt_is_new {
+                prompt.resize((n + 1) * h_dim, 0.0);
+                prompt[..h_dim].copy_from_slice(&m.pending_h);
+                &mut prompt[h_dim..]
+            } else {
+                self.spec_hbuf.resize(n * h_dim, 0.0);
+                &mut self.spec_hbuf[..]
+            };
+            if quiet {
+                self.ctx
+                    .decode_h_quiet(&ids, n_threads, hidden)
+                    .map_err(EngineError)?;
+            } else if n == 1 && pos0 != 0 {
+                // Width-1 verify is graph-cached and runs via ex_run (unlike uncached decode_h).
+                let n_vocab = self.logits.len();
+                self.spec_lbuf.resize(n_vocab, 0.0);
+                let tv = std::time::Instant::now();
+                if rank > 0 {
                     self.ctx
-                        .decode_h_quiet(&ids, n_threads, hidden)
+                        .verify_topk(&ids, None, n_threads, rank, hidden)
                         .map_err(EngineError)?;
-                } else if n == 1 && pos0 != 0 {
-                    // Width-1 verify is graph-cached and runs via ex_run (unlike uncached decode_h).
-                    let n_vocab = self.logits.len();
-                    self.spec_lbuf.resize(n_vocab, 0.0);
-                    let tv = std::time::Instant::now();
-                    if rank > 0 {
-                        self.ctx
-                            .verify_topk(&ids, None, n_threads, rank, hidden)
-                            .map_err(EngineError)?;
-                        self.logits_dirty_row = Some(0);
-                    } else if let Some(out) = winner {
-                        let mut am = [-1];
-                        self.ctx
-                            .verify_argmax(&ids, n_threads, &mut am, hidden)
-                            .map_err(EngineError)?;
-                        *out = am[0] as u32;
-                        self.logits_dirty_row = Some(0);
-                    } else {
-                        self.ctx
-                            .verify(&ids, n_threads, &mut self.spec_lbuf, hidden)
-                            .map_err(EngineError)?;
-                    }
-                    self.spec_cost
-                        .observe_verify(1, tv.elapsed().as_secs_f64() * 1e3);
-                    self.ctx.commit(1).map_err(EngineError)?;
-                    if self.logits_dirty_row.is_none() {
-                        self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
-                    }
-                } else {
-                    // Verification requires existing state, even for a one-token prompt.
+                    self.logits_dirty_row = Some(0);
+                } else if let Some(out) = winner.as_deref_mut() {
+                    let mut am = [-1];
                     self.ctx
-                        .decode_h(&ids, n_threads, &mut self.logits, hidden)
+                        .verify_argmax(&ids, n_threads, &mut am, hidden)
                         .map_err(EngineError)?;
-                    if let Some(out) = winner {
-                        *out = crate::sampling::argmax(&self.logits);
-                    }
-                }
-                if !self.pending_history {
-                    self.lookup.extend(tokens);
-                }
-                let (parents, last) = hidden.split_at((n - 1) * h_dim);
-                if prompt_is_new {
-                    m.pending_h.copy_from_slice(last);
-                    prompt.truncate(n * h_dim);
-                    m.pending_catchup = Some((pos0, ids, prompt));
+                    *out = am[0] as u32;
+                    self.logits_dirty_row = Some(0);
                 } else {
-                    let (start, old_ids, hh) = m
-                        .pending_catchup
-                        .get_or_insert_with(|| (pos0, Vec::new(), Vec::new()));
-                    debug_assert_eq!(*start + old_ids.len(), pos0);
-                    old_ids.extend_from_slice(&ids);
-                    hh.reserve(n * h_dim);
-                    hh.extend_from_slice(&m.pending_h);
-                    hh.extend_from_slice(parents);
-                    m.pending_h.copy_from_slice(last);
+                    self.ctx
+                        .verify(&ids, n_threads, &mut self.spec_lbuf, hidden)
+                        .map_err(EngineError)?;
                 }
-                if !quiet {
-                    self.ctx.release_prefill_scratch();
-                    if tokens.len() >= 32 {
-                        self._model.release_cold_mmap_pages();
-                    }
+                self.spec_cost
+                    .observe_verify(1, tv.elapsed().as_secs_f64() * 1e3);
+                self.ctx.commit(1).map_err(EngineError)?;
+                if self.logits_dirty_row.is_none() {
+                    self.logits.copy_from_slice(&self.spec_lbuf[..n_vocab]);
                 }
-                #[cfg(feature = "flash-npu")]
-                drop(_npu_lease);
-                self.observe_workspace_sam(tokens);
-                return Ok(());
+            } else {
+                // Verification requires existing state, even for a one-token prompt.
+                self.ctx
+                    .decode_h(&ids, n_threads, &mut self.logits, hidden)
+                    .map_err(EngineError)?;
+                if let Some(out) = winner.as_deref_mut() {
+                    *out = crate::sampling::argmax(&self.logits);
+                }
             }
-        }
-        if quiet {
+            let (parents, last) = hidden.split_at((n - 1) * h_dim);
+            if prompt_is_new {
+                m.pending_h.copy_from_slice(last);
+                prompt.truncate(n * h_dim);
+                m.pending_catchup = Some((pos0, ids, prompt));
+            } else {
+                let (start, old_ids, hh) = m
+                    .pending_catchup
+                    .get_or_insert_with(|| (pos0, Vec::new(), Vec::new()));
+                debug_assert_eq!(*start + old_ids.len(), pos0);
+                old_ids.extend_from_slice(&ids);
+                hh.reserve(n * h_dim);
+                hh.extend_from_slice(&m.pending_h);
+                hh.extend_from_slice(parents);
+                m.pending_h.copy_from_slice(last);
+            }
+        } else if quiet {
             self.ctx
                 .decode_quiet(&ids, n_threads)
                 .map_err(EngineError)?;
@@ -5262,6 +5318,7 @@ impl Qwen4Engine {
         }
         if let Some(df) = &mut self.dflash2 {
             if cur_pos == 0 || tokens.len() > 1 {
+                df.cascade = Cascade::default();
                 df.guard.reset();
                 df.copy_survivals.reset();
             }
@@ -5315,6 +5372,110 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    fn run_mtp_root(
+        &mut self,
+        root_tok: i32,
+        toks_out: &mut [i32],
+        probs_out: &mut [f32],
+    ) -> Result<()> {
+        let pos = self.ctx.pos();
+        let fused_i0 = {
+            let m = self.mtp.as_mut().unwrap();
+            let can_fuse = matches!(
+                &m.pending_catchup,
+                Some((p0, ids, _)) if *p0 + ids.len() == pos && !ids.is_empty() && ids.len() < 6
+            );
+            if can_fuse {
+                m.pending_catchup.take()
+            } else {
+                None
+            }
+        };
+        if fused_i0.is_none() {
+            self.flush_mtp_catchup()?;
+            self.ctx.release_prefill_scratch();
+        }
+        let h_dim = self.mtp.as_ref().unwrap().h_dim;
+        let td = std::time::Instant::now();
+        let res = {
+            let m = self.mtp.as_mut().unwrap();
+            m.h_in.copy_from_slice(&m.pending_h);
+            if let Some((p0, mut fids, mut fhh)) = fused_i0 {
+                fids.push(root_tok);
+                fhh.extend_from_slice(&m.h_in);
+                self.ctx.mtp_step_topk(
+                    &fids,
+                    &fhh,
+                    p0,
+                    self.threads,
+                    toks_out.len(),
+                    toks_out,
+                    probs_out,
+                    &mut m.h_tree[..h_dim],
+                )
+            } else {
+                self.ctx.mtp_step_topk(
+                    &[root_tok],
+                    &m.h_in,
+                    pos,
+                    self.threads,
+                    toks_out.len(),
+                    toks_out,
+                    probs_out,
+                    &mut m.h_tree[..h_dim],
+                )
+            }
+        };
+        self.spec_cost
+            .observe_draft(td.elapsed().as_secs_f64() * 1e3);
+        res.map_err(EngineError)
+    }
+
+    /// Linear point proposals. Only the anchor sees the exact target parent.
+    /// Subsequent temporary blk.40 cells are overwritten by catch-up on commit.
+    fn cascade_chain(
+        &mut self,
+        vtoks: &mut [i32],
+        parents: &mut [i32],
+        survival: &mut [f32],
+    ) -> Result<usize> {
+        let pos = self.ctx.pos();
+        let cap = self.mtp.as_ref().unwrap().depth.min(3).min(vtoks.len() - 1);
+        let mut ids = [0];
+        let mut probs = [0.];
+        self.run_mtp_root(vtoks[0], &mut ids, &mut probs)?;
+        let m = self.mtp.as_mut().unwrap();
+        let h = m.h_dim;
+        survival[0] = 1.;
+        for i in 0..cap {
+            if i != 0 {
+                m.h_in.copy_from_slice(&m.h_tree[..h]);
+                self.ctx
+                    .mtp_step_topk(
+                        &vtoks[i..=i],
+                        &m.h_in,
+                        pos + i,
+                        self.threads,
+                        1,
+                        &mut ids,
+                        &mut probs,
+                        &mut m.h_tree[..h],
+                    )
+                    .map_err(EngineError)?;
+            }
+            if ids[0] as usize >= self.logits.len() || !probs[0].is_finite() {
+                return Err(EngineError("invalid blk.40 proposal".into()));
+            }
+            vtoks[i + 1] = ids[0];
+            parents[i + 1] = i as i32;
+            survival[i + 1] = survival[i] * probs[0];
+            if probs[0] < MTP_PROB_FLOOR || survival[i + 1] < MTP_CUM_PROB_FLOOR {
+                return Ok(i + 1);
+            }
+        }
+        Ok(cap)
+    }
+
     /// Run one 100% lossless Qwen4 DFlash2 speculative cycle:
     /// 1. O(1) Suffix Automaton (`live SAM` `min>=5`, fallback to scoped `WorkspaceSam` `min>=6`)
     ///    fast-path bypass (`0.00 ms` draft, up to `SAM-15` when `MAX_VERIFY=16` + lazy tap queue),
@@ -5365,6 +5526,12 @@ impl Qwen4Engine {
         };
         let avail = end.saturating_sub(pos + 1);
         let df = self.dflash2.as_ref().unwrap();
+        let cascade = triple.is_none()
+            && self.extent.is_none()
+            && self.mtp.as_ref().is_some_and(|m| m.synced);
+        let prefer_mtp = cascade && df.cascade.prefer_mtp();
+        let mut dflash_confidence = 0.;
+        let mut external_rows = self.logits.len();
         let df_depth = df.depth;
         let single_cap = df.model.cfg.max_draft_tokens();
         // Preserve the adaptive copy policy for the default one-block launch.
@@ -5507,6 +5674,7 @@ impl Qwen4Engine {
                     } else {
                         rows
                     };
+                    external_rows = eff_rows;
                     model::dflash::ExternalLmHead {
                         ty,
                         ptr,
@@ -5581,6 +5749,9 @@ impl Qwen4Engine {
                     || (matched >= 5 && df.sam_draft_buf.len() >= 8)
                     || df.sam_draft_buf.is_empty()
                 {
+                    return false;
+                }
+                if prefer_mtp {
                     return false;
                 }
                 let mut guard = df.guard.clone();
@@ -5684,7 +5855,9 @@ impl Qwen4Engine {
                     0.,
                 )
             } else {
-                let guard_dec = if adaptive {
+                let guard_dec = if prefer_mtp {
+                    model::dflash::GuardDecision::Cooldown
+                } else if adaptive {
                     df.guard.decide_horizon()
                 } else {
                     df.guard.decide()
@@ -5958,6 +6131,7 @@ impl Qwen4Engine {
                             // Probe the extra 3/4-token suffixes only after normal
                             // bypasses miss. These require the high-probability boost.
                             let head = dflash_head(&cand);
+                            dflash_confidence = head.map_or(0., |(_, p)| p);
                             let short = pending.or_else(|| {
                                 if !df.sam_enabled
                                     || !sam_len_matches
@@ -6352,8 +6526,27 @@ impl Qwen4Engine {
         }
         let used_sam = draft_arm == model::dflash::DraftArm::LinearCopy;
         let used_cheap_tree = draft_arm == model::dflash::DraftArm::CheapTree;
-        let used_neural = draft_arm == model::dflash::DraftArm::NeuralPlusHints
-            || (draft_arm == model::dflash::DraftArm::Plain && neural_ran);
+        // Do not replace copies or externally bound proposals. Use raw root
+        // confidence before calibration/grafting. DFlash2 and MTP share exactly
+        // one verifier and the same target-only sampling and commit walk.
+        let used_mtp = cascade
+            && !used_sam
+            && !used_cheap_tree
+            && Cascade::fallback(
+                n_draft,
+                dflash_confidence,
+                self.dflash2.as_ref().unwrap().conf_thresh,
+            );
+        if used_mtp {
+            n_draft = self.cascade_chain(&mut vtoks[..budget], &mut parents, &mut surv_arr)?;
+            surv_len = n_draft + 1;
+            fused_tree = None;
+            n_ep_edges = 0;
+        }
+        let used_hybrid = used_hybrid && !used_mtp;
+        let used_neural = !used_mtp
+            && (draft_arm == model::dflash::DraftArm::NeuralPlusHints
+                || (draft_arm == model::dflash::DraftArm::Plain && neural_ran));
 
         if surv_len == 0 && n_draft == 0 {
             eprintln!(
@@ -6700,17 +6893,31 @@ impl Qwen4Engine {
         }
         // Externally supplied linear blocks are attributed by the caller.
         if triple.is_none() {
-            if used_sam {
-                crate::telemetry::sam(n_draft as u64, accepted as u64);
+            use crate::telemetry::CascadeStage;
+            let stage = if used_mtp {
+                CascadeStage::Mtp
+            } else if copy_source == Some(model::dflash::LinearCopySource::ToolJump) {
+                CascadeStage::ToolSam
+            } else if used_sam || used_cheap_tree {
+                CascadeStage::Sam
             } else {
-                crate::telemetry::dflash2(n_draft as u64, accepted as u64);
-            }
+                CascadeStage::DFlash2
+            };
+            stage.record(n_draft, accepted);
         }
         self.spec_drafted += n_draft as u64;
         self.spec_accepted += accepted as u64;
 
         {
             let df = self.dflash2.as_mut().unwrap();
+            if used_mtp {
+                df.cascade.observe_mtp(accepted);
+            } else if cascade && used_neural {
+                let missed = argmaxes
+                    .last()
+                    .is_some_and(|&id| !df.model.covers_token(id, external_rows));
+                df.cascade.observe_dflash(missed, accepted);
+            }
             if let Some(src) = copy_source.filter(|_| !tiny_copy) {
                 df.copy_survivals.observe(src, n_draft, accepted);
             }
@@ -6799,7 +7006,7 @@ impl Qwen4Engine {
                 &parents[..n_active],
                 &all_am[..n_active],
             );
-            if let Some(arm) = copyro_arm {
+            if let Some(arm) = copyro_arm.filter(|_| !used_mtp) {
                 df.copyro_bandit.observe(arm, accepted);
             }
             df.model.observe_tokens(&argmaxes);
@@ -6833,6 +7040,26 @@ impl Qwen4Engine {
                 }
                 df.sam_drafted += n_draft as u64;
                 df.sam_accepted += accepted as u64;
+            }
+        }
+        if let Some(m) = self.mtp.as_mut().filter(|m| m.synced) {
+            let mut ids = [0; qwen4exp::mtp_graph::MAX_VERIFY];
+            for (id, &tok) in ids.iter_mut().zip(&committed_toks[..commit_m]) {
+                *id = tok as i32;
+            }
+            m.commit_path(
+                pos,
+                &ids[..commit_m],
+                &path[..commit_m],
+                &self.spec_hbuf,
+                used_mtp,
+            );
+            if m.pending_catchup
+                .as_ref()
+                .is_some_and(|(_, ids, _)| ids.len() >= MTP_CATCHUP_CHUNK)
+            {
+                self.flush_mtp_catchup()?;
+                self.ctx.release_prefill_scratch();
             }
         }
         self.observe_workspace_sam(&committed_toks[..1]);
@@ -7044,63 +7271,6 @@ impl Qwen4Engine {
         };
         let pl_max = max_draft.min(PL_MAX_DEPTH);
         // Fused catch-up and top-k root draft in blk.40.
-        let run_mtp_root = |this: &mut Self,
-                            root_tok: i32,
-                            toks_out: &mut [i32],
-                            probs_out: &mut [f32]|
-         -> Result<()> {
-            let fused_i0 = {
-                let m = this.mtp.as_mut().unwrap();
-                let can_fuse = matches!(
-                    &m.pending_catchup,
-                    Some((p0, ids, _)) if *p0 + ids.len() == pos && !ids.is_empty() && ids.len() < 6
-                );
-                if can_fuse {
-                    m.pending_catchup.take()
-                } else {
-                    None
-                }
-            };
-            if fused_i0.is_none() {
-                this.flush_mtp_catchup()?;
-                this.ctx.release_prefill_scratch();
-            }
-            let h_dim = this.mtp.as_ref().unwrap().h_dim;
-            let td = std::time::Instant::now();
-            let res = {
-                let m = this.mtp.as_mut().unwrap();
-                m.h_in.copy_from_slice(&m.pending_h);
-                if let Some((p0, mut fids, mut fhh)) = fused_i0 {
-                    fids.push(root_tok);
-                    fhh.extend_from_slice(&m.h_in);
-                    this.ctx.mtp_step_topk(
-                        &fids,
-                        &fhh,
-                        p0,
-                        this.threads,
-                        toks_out.len(),
-                        toks_out,
-                        probs_out,
-                        &mut m.h_tree[..h_dim],
-                    )
-                } else {
-                    this.ctx.mtp_step_topk(
-                        &[root_tok],
-                        &m.h_in,
-                        pos,
-                        this.threads,
-                        toks_out.len(),
-                        toks_out,
-                        probs_out,
-                        &mut m.h_tree[..h_dim],
-                    )
-                }
-            };
-            this.spec_cost
-                .observe_draft(td.elapsed().as_secs_f64() * 1e3);
-            res.map_err(EngineError)
-        };
-
         // Both resident backends support linear graphs up to verify_cap().
         // Wide GDN replay is optional and does not set the graph width.
         let resident_cpu = spec_tree::LINUX_ARM
@@ -7186,12 +7356,7 @@ impl Qwen4Engine {
             && native_sam::Race::confident_copy(&copies)
                 .is_some_and(|(i, _)| copies[i].as_ref().unwrap().matched >= 8);
         let head = if short && can_probe && !long_winner {
-            run_mtp_root(
-                self,
-                token as i32,
-                &mut rtoks[..support],
-                &mut rprobs[..support],
-            )?;
+            self.run_mtp_root(token as i32, &mut rtoks[..support], &mut rprobs[..support])?;
             ran_mtp_root = true;
             Some((rtoks[0] as u32, rprobs[0]))
         } else {
@@ -7307,7 +7472,7 @@ impl Qwen4Engine {
         } else if let Some((width, depth)) = experiment {
             let started = std::time::Instant::now();
             if !ran_mtp_root {
-                run_mtp_root(self, token as i32, &mut rtoks[..3], &mut rprobs[..3])?;
+                self.run_mtp_root(token as i32, &mut rtoks[..3], &mut rprobs[..3])?;
                 ran_mtp_root = true;
             }
             let m = self.mtp.as_mut().unwrap();
@@ -7446,12 +7611,7 @@ impl Qwen4Engine {
             };
             let h_dim = self.mtp.as_ref().unwrap().h_dim;
             if !ran_mtp_root {
-                run_mtp_root(
-                    self,
-                    token as i32,
-                    &mut rtoks[..support],
-                    &mut rprobs[..support],
-                )?;
+                self.run_mtp_root(token as i32, &mut rtoks[..support], &mut rprobs[..support])?;
                 ran_mtp_root = true;
             }
 
@@ -8190,31 +8350,7 @@ impl Qwen4Engine {
             if m.trace_tree && planned.is_none() {
                 eprintln!("mtp-tree {n} {commit_m} [-1, -1, -1, -1, -1]");
             }
-            if !ran_mtp_root {
-                if m.synced {
-                    let append_existing = matches!(
-                        &m.pending_catchup,
-                        Some((p0, ids, _)) if *p0 + ids.len() == pos
-                    );
-                    if append_existing {
-                        let (_, ids, hh) = m.pending_catchup.as_mut().unwrap();
-                        ids.extend_from_slice(&committed_toks[..commit_m]);
-                        hh.extend_from_slice(&m.pending_h);
-                        for &node in &path[..commit_m - 1] {
-                            let idx = node as usize;
-                            hh.extend_from_slice(&self.spec_hbuf[idx * h_dim..(idx + 1) * h_dim]);
-                        }
-                    } else {
-                        let mut hh = Vec::with_capacity(commit_m * h_dim);
-                        hh.extend_from_slice(&m.pending_h);
-                        for &node in &path[..commit_m - 1] {
-                            let idx = node as usize;
-                            hh.extend_from_slice(&self.spec_hbuf[idx * h_dim..(idx + 1) * h_dim]);
-                        }
-                        m.pending_catchup = Some((pos, committed_toks[..commit_m].to_vec(), hh));
-                    }
-                }
-            } else {
+            if ran_mtp_root {
                 if let Some(plan) = planned {
                     let curve = plan.observe(&mut m.calibration, &argmaxes);
                     if m.trace_tree {
@@ -8223,24 +8359,14 @@ impl Qwen4Engine {
                 } else if !used_pl {
                     m.observe(max_tree_depth.max(accepted), accepted);
                 }
-                // Position `pos` was already written by draft step i=0 from exact `(token, pending_h)`.
-                // Defer catch-up for committed positions `pos + 1 .. pos + commit_m` using each token's
-                // true target-model parent residual `spec_hbuf[path[r - 1]]`!
-                if commit_m > 1 {
-                    let catch_n = commit_m - 1;
-                    let mut hh = Vec::with_capacity(catch_n * h_dim);
-                    for &node in &path[..catch_n] {
-                        let idx = node as usize;
-                        hh.extend_from_slice(&self.spec_hbuf[idx * h_dim..(idx + 1) * h_dim]);
-                    }
-                    m.pending_catchup = Some((pos + 1, committed_toks[1..commit_m].to_vec(), hh));
-                }
             }
-            let last_node = path[commit_m - 1] as usize;
-            m.pending_h
-                .copy_from_slice(&self.spec_hbuf[last_node * h_dim..(last_node + 1) * h_dim]);
-            m.last_toks.clear();
-            m.last_toks.extend_from_slice(&committed_toks[..commit_m]);
+            m.commit_path(
+                pos,
+                &committed_toks[..commit_m],
+                &path[..commit_m],
+                &self.spec_hbuf,
+                ran_mtp_root,
+            );
 
             if m.pending_catchup
                 .as_ref()
@@ -8770,7 +8896,7 @@ impl Engine for Qwen4Engine {
                     &mut self.ctx,
                     &weights,
                     path,
-                    self.mtp.is_some(),
+                    self.mtp.as_ref().map(|_| self.context),
                     None,
                     #[cfg(feature = "flash-npu")]
                     npu.as_deref(),
@@ -8890,6 +9016,7 @@ impl Engine for Qwen4Engine {
             df.ouroboros.reset();
             df.episodic.clear();
             df.copyro_bandit.reset();
+            df.cascade = Cascade::default();
             df.guard.reset();
             df.copy_survivals.reset();
             df.hot_vocab.reset();
@@ -9197,6 +9324,18 @@ impl Engine for Qwen4Engine {
     fn linear_capable(&self) -> bool {
         self.spec_enabled && self.verify_cap() >= 3 && self.extent.is_none()
     }
+    fn prefer_live_sam(&mut self, anchor: u32, cap: usize) -> bool {
+        // Only defer a ToolSam block for a direct, unconditional live bypass.
+        // Re-run normal copy selection so all verification and rewind rules apply.
+        if cap < 4 || self.pending_history || !self.mtp.as_ref().is_some_and(|m| m.synced) {
+            return false;
+        }
+        self.dflash2.as_mut().is_some_and(|df| {
+            df.sam_enabled
+                && df.sam.len() == self.ctx.pos()
+                && df.sam.try_draft(anchor, 8, 4, cap, &mut df.sam_draft_buf)
+        })
+    }
     fn linear_draft_limit(&self) -> usize {
         let rows = if self.dflash2.is_some() { 25 } else { 16 };
         self.verify_cap().min(rows).saturating_sub(1)
@@ -9245,24 +9384,7 @@ impl Engine for Qwen4Engine {
         };
         let cur_pos = self.ctx.pos();
         if let Some(m) = &mut self.mtp {
-            let h_dim = m.h_dim;
-            // If the dropped tail is still deferred in pending_catchup, just trim it without flushing.
-            let trimmed_deferred = if let Some((p0, ids, hh)) = &mut m.pending_catchup {
-                if *p0 + ids.len() == cur_pos && ids.len() >= drop_n {
-                    let new_len = ids.len() - drop_n;
-                    ids.truncate(new_len);
-                    hh.truncate(new_len * h_dim);
-                    if new_len == 0 {
-                        m.pending_catchup = None;
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-            if !trimmed_deferred {
+            if !m.trim_deferred(cur_pos, drop_n) {
                 self.flush_mtp_catchup()?;
             }
         }
@@ -9286,6 +9408,7 @@ impl Engine for Qwen4Engine {
         }
         if let Some(df) = &mut self.dflash2 {
             let new_pos = self.ctx.pos();
+            df.cascade = Cascade::default();
             df.model.rewind(new_pos);
             df.sam.rewind(new_pos);
             df.episodic.truncate(new_pos);
@@ -9519,6 +9642,7 @@ impl Engine for Qwen4Engine {
             df.ouroboros.reset();
             df.episodic.clear();
             df.copyro_bandit.reset();
+            df.cascade = Cascade::default();
             df.guard.reset();
             df.copy_survivals.reset();
             df.hot_vocab.reset();
@@ -9665,6 +9789,7 @@ impl Engine for Qwen4Engine {
             df.episodic.clear();
             df.episodic.observe_prefill(0, &toks);
             df.copyro_bandit.reset();
+            df.cascade = Cascade::default();
             df.guard.reset();
             df.copy_survivals.reset();
             df.model.observe_tokens(&toks);
@@ -9828,6 +9953,7 @@ impl Engine for Qwen4Engine {
             df.episodic.clear();
             df.episodic.observe_prefill(0, &u32_toks);
             df.copyro_bandit.reset();
+            df.cascade = Cascade::default();
             df.guard.reset();
             df.copy_survivals.reset();
             df.model.observe_tokens(&u32_toks);
@@ -12775,6 +12901,167 @@ mod tests {
                 "SUMMARY: Plain={plain_tps:.1} tok/s -> DFlash2={df_tps:.1} tok/s ({:.2}x speedup) | VmRSS={rss_peak_df:.2} GiB",
                 df_tps / plain_tps
             );
+        }
+    }
+
+    #[test]
+    fn cascade_caps_all_apple_pins_and_any_dual_head() {
+        for pin in [0, 1, 3, 4, 5, 15, usize::MAX] {
+            assert_eq!(mtp_limit(pin, false, true), pin.min(3));
+            assert_eq!(mtp_limit(pin, true, false), pin.min(3));
+            assert_eq!(mtp_limit(pin, true, true), pin.min(3));
+        }
+        assert_eq!(
+            metal_mtp_plan(5, 5, 16, false, &[1., 0., 0., 0., 0., 0., 0., 0.]),
+            (3, false)
+        );
+    }
+
+    #[test]
+    fn cascade_switches_keep_exact_target_parents_and_discard_cancelled_work() {
+        // A branching target path (0, 3, 4, 6) and a linear blk.40 path.
+        // Poison all unselected siblings. Exercise every acceptance frontier
+        // and every legal rewind before switching in each direction.
+        let hidden = [10., -1., -2., 20., 30., -3., 40.];
+        for first_mtp in [false, true] {
+            for accepted in 0..=3 {
+                for keep in 1..=accepted + 1 {
+                    let mut m = Qwen4Mtp::new(1, 3, 3);
+                    let mut win = SpecRewindWindow::new();
+                    let n = accepted + 1;
+                    let (path, h): (&[i32], &[f32]) = if first_mtp {
+                        (&[0, 1, 2, 3], &[10., 20., 30., 40.])
+                    } else {
+                        (&[0, 3, 4, 6], &hidden)
+                    };
+                    m.pending_h[0] = 5.;
+                    m.commit_path(8, &[1, 2, 3, 4][..n], &path[..n], h, first_mtp);
+                    win.record_commit(n, path);
+                    if let Some((drop_n, node)) = win.plan_rewind(keep) {
+                        assert!(m.trim_deferred(8 + n, drop_n));
+                        m.pending_h[0] = h[node];
+                        win.complete_rewind(keep);
+                    }
+                    let skip = usize::from(first_mtp);
+                    if keep > skip {
+                        let (p, ids, hh) = m.pending_catchup.as_ref().unwrap();
+                        assert_eq!(*p, 8 + skip);
+                        assert_eq!(ids, &[1, 2, 3, 4][skip..keep]);
+                        assert_eq!(hh, &[5., 10., 20., 30.][skip..keep]);
+                    } else {
+                        assert!(m.pending_catchup.is_none());
+                    }
+                    assert_eq!(m.pending_h, [10. * keep as f32]);
+                    // The next MTP root consumes the pending exact queue.
+                    if !first_mtp {
+                        m.pending_catchup.take();
+                    }
+                    m.commit_path(8 + keep, &[8, 9], &[0, 1], &[50., 60.], !first_mtp);
+                    let (_, ids, hh) = m.pending_catchup.as_ref().unwrap();
+                    assert_eq!(ids.last(), Some(&9));
+                    assert_eq!(hh.last(), Some(&50.));
+                    if first_mtp {
+                        assert_eq!(hh[hh.len() - 2], 10. * keep as f32);
+                    }
+                    m.invalidate();
+                    assert!(!m.synced && m.pending_catchup.is_none());
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires Qwen4, DFlash2 and OXE_DFLASH2_MTP_CASCADE=1"]
+    fn real_cascade_switch_rewind_cancel_strict_ids() {
+        let model = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let draft = std::env::var_os("OXE_DFLASH2_MODEL").unwrap();
+        let path = Path::new(&model);
+        let prompt = tokenizer::Tokenizer::from_gguf(path).unwrap().encode(
+            "<|im_start|>user\nImplement a circular queue with tests in Rust.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n```rust\n", false, true);
+        let mut e = Qwen4Engine::open_with_dflash(
+            path,
+            512,
+            8,
+            8,
+            7,
+            &[],
+            None,
+            None,
+            false,
+            Some(Path::new(&draft)),
+        )
+        .unwrap();
+        e.set_strict_greedy(true);
+        assert_eq!(e.mtp.as_ref().unwrap().max_depth, 3);
+        let mut ids = vec![crate::sampling::argmax(e.prefill(&prompt).unwrap())];
+        for _ in 0..100 {
+            ids.push(e.decode_argmax(*ids.last().unwrap()).unwrap());
+        }
+        // Disable copies here so both neural arms must take real turns.
+        e.dflash2.as_mut().unwrap().sam_enabled = false;
+        for first_mtp in [false, true] {
+            e.reset();
+            assert_eq!(crate::sampling::argmax(e.prefill(&prompt).unwrap()), ids[0]);
+            let mut pos = 0;
+            let mut counts = [[0; 3]; 2];
+            let mut transitions = [0; 2];
+            let mut previous = None;
+            for step in 0..48 {
+                let df = e.dflash2.as_mut().unwrap();
+                df.guard.reset();
+                df.cascade.observe_dflash(first_mtp ^ (step % 2 == 1), 1);
+                let before = e.n_past();
+                let drafted = e.spec_counters().0;
+                let (extra, winners) = e.decode_spec_argmax(ids[pos]).unwrap().unwrap();
+                let proposals = (e.spec_counters().0 - drafted) as usize;
+                let m = e.mtp.as_ref().unwrap();
+                let mtp = m
+                    .pending_catchup
+                    .as_ref()
+                    .is_none_or(|(p, _, _)| *p == before + 1);
+                let arm = usize::from(mtp);
+                if previous.is_some_and(|prev| prev != arm) {
+                    transitions[arm] += 1;
+                }
+                previous = Some(arm);
+                let outcome = if extra.is_empty() {
+                    0
+                } else if extra.len() < proposals {
+                    1
+                } else {
+                    2
+                };
+                counts[arm][outcome] += 1;
+                assert_eq!(extra, &ids[pos + 1..pos + 1 + extra.len()]);
+                assert_eq!(winners, &ids[pos + 1..pos + 1 + winners.len()]);
+                let keep = if step % 3 == 0 {
+                    1
+                } else {
+                    (extra.len() + 1).min(2)
+                };
+                e.spec_rewind(keep).unwrap();
+                pos += keep;
+                assert_eq!(e.n_past(), prompt.len() + pos);
+                let df = e.dflash2.as_ref().unwrap();
+                assert_eq!(df.model.kv_len(), e.n_past());
+                assert_eq!(&df.sam.tokens()[prompt.len()..], &ids[..pos]);
+            }
+            eprintln!("switches={transitions:?} rejected/partial/full={counts:?}");
+            assert!(transitions.iter().all(|&n| n > 0));
+            assert!(counts.iter().all(|row| row[1] + row[2] > 0));
+            let df = e.dflash2.as_mut().unwrap();
+            df.cascade.observe_dflash(first_mtp, 1);
+            e.set_cancel(Some(std::sync::Arc::new(
+                std::sync::atomic::AtomicBool::new(true),
+            )));
+            assert!(e.decode_spec_argmax(ids[pos]).is_err());
+            assert!(!e.mtp.as_ref().unwrap().synced);
+            assert_eq!(e.spec_win.last_len, 0);
+            e.set_cancel(None);
+            e.reset();
+            assert_eq!(crate::sampling::argmax(e.prefill(&prompt).unwrap()), ids[0]);
+            assert!(e.mtp.as_ref().unwrap().synced);
         }
     }
 

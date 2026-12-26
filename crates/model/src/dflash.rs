@@ -17406,6 +17406,15 @@ impl DFlash2Model {
         Ok(active)
     }
 
+    /// Check the actual proposal rows before observing a verified token.
+    pub fn covers_token(&self, id: u32, external_rows: usize) -> bool {
+        self.vocab_head
+            .as_ref()
+            .map_or((id as usize) < external_rows, |head| {
+                head.widened_to_full || head.in_active_static(id) || head.dyn_seen.contains(&id)
+            })
+    }
+
     /// Set zero-RAM `:fast` prefix slice cap on the active `DFlash2VocabHead` (`0` = full static slice).
     #[inline]
     pub fn set_fast_vocab_cap(&mut self, cap: usize) {

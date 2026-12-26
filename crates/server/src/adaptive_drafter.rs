@@ -152,3 +152,60 @@ fn adaptive_spans() {
     assert_eq!(costly.cap(3), 3);
     assert_eq!(Controller::new("off", 1).cap(23), 23);
 }
+
+/// Short, request-local MTP runs. A copy never consumes a neural turn.
+/// After a miss, give blk.40 one chance, then stay only while it accepts.
+/// Periodically probe DFlash2 even after a perfect MTP streak.
+#[cfg(feature = "flash")]
+#[derive(Default)]
+pub(crate) struct Cascade {
+    remaining: u8,
+}
+
+#[cfg(feature = "flash")]
+impl Cascade {
+    pub fn prefer_mtp(&self) -> bool {
+        self.remaining != 0
+    }
+
+    pub fn fallback(proposals: usize, confidence: f32, floor: f32) -> bool {
+        proposals == 0 || !confidence.is_finite() || confidence < floor.max(0.35)
+    }
+
+    pub fn observe_dflash(&mut self, missed_vocab: bool, accepted: usize) {
+        self.remaining = if missed_vocab || accepted == 0 { 3 } else { 0 };
+    }
+
+    pub fn observe_mtp(&mut self, accepted: usize) {
+        self.remaining = if accepted == 0 {
+            0
+        } else if self.remaining == 0 {
+            2
+        } else {
+            self.remaining - 1
+        };
+    }
+}
+
+#[cfg(feature = "flash")]
+#[test]
+fn cascade_abstention_miss_confidence_and_reprobe() {
+    assert!(Cascade::fallback(0, 1., 0.));
+    assert!(Cascade::fallback(3, 0.3, 0.));
+    assert!(Cascade::fallback(1, f32::NAN, 0.));
+    assert!(Cascade::fallback(2, 0.6, 0.7));
+    assert!(!Cascade::fallback(1, 0.6, 0.));
+    let mut c = Cascade::default();
+    for (miss, hits) in [(true, 2), (false, 0)] {
+        c.observe_dflash(miss, hits);
+        for k in [3, 1, 2] {
+            assert!(c.prefer_mtp());
+            c.observe_mtp(k);
+        }
+        assert!(!c.prefer_mtp());
+    }
+    c.observe_mtp(1);
+    assert!(c.prefer_mtp());
+    c.observe_mtp(0);
+    assert!(!c.prefer_mtp());
+}

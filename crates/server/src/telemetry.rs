@@ -105,6 +105,29 @@ impl Stage {
     }
 }
 
+/// Charge the selected verify tree once, excluding the anchor. External
+/// tool blocks are already recorded by the generation loop.
+#[cfg(feature = "flash")]
+pub(crate) enum CascadeStage {
+    Sam,
+    ToolSam,
+    DFlash2,
+    Mtp,
+}
+
+#[cfg(feature = "flash")]
+impl CascadeStage {
+    pub fn record(self, proposed: usize, accepted: usize) {
+        let record = match self {
+            Self::Sam => sam,
+            Self::ToolSam => tool_sam,
+            Self::DFlash2 => dflash2,
+            Self::Mtp => mtp,
+        };
+        record(proposed as u64, accepted as u64);
+    }
+}
+
 pub(crate) fn sam(proposed: u64, accepted: u64) {
     LIVE.sam.record(proposed, accepted);
 }
