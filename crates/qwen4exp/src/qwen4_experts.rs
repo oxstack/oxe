@@ -4874,34 +4874,54 @@ impl Qwen4Experts {
         (warm, pools.len())
     }
 
+    fn with_paused_pools<T>(&self, read: impl FnOnce(&[LayerPool]) -> T) -> T {
+        let _pause = self.pause_prewarm();
+        // SAFETY: `pause_prewarm` guarantees exclusive access to `self.pools` on the engine thread.
+        let pools = unsafe { &*self.pools.get() };
+        read(pools)
+    }
+
+    /// Expert slots still able to fault in after the HTTP admission check.
+    /// The DMA hot tier is already allocated. Only count private arena pages.
+    pub fn pending_arena_bytes(&self) -> usize {
+        self.with_paused_pools(|pools| {
+            pools.iter().fold(0usize, |bytes, p| {
+                let cold = p.state[p.hot_n..]
+                    .iter()
+                    .filter(|s| s.load(Acquire) != READY)
+                    .count();
+                bytes.saturating_add(cold.saturating_mul(p.slot))
+            })
+        })
+    }
+
     /// Snapshot each layer's top LFU expert IDs (`pool.cnt[]`) in rank-major order (`(layer, expert)`)
     /// for `--flash-hotset` / `Engine::warm_hint()` persistence. Top-`hot_n` experts per layer
     /// always appear first so restoring populates zero-copy `rpcmem` slots `[0..hot_n)` first.
     pub fn warm_hint_list(&self) -> Vec<(u16, u16)> {
-        let _pause = self.pause_prewarm();
-        // SAFETY: `pause_prewarm` guarantees exclusive access to `self.pools` on the engine thread.
-        let pools = unsafe { &*self.pools.get() };
-        let mut per_layer: Vec<Vec<u16>> = Vec::with_capacity(pools.len());
-        let mut max_rank = 0usize;
-        for pool in pools.iter() {
-            let limit = if pool.hot_n > 0 {
-                pool.hot_n.max(pool.main_n.min(64))
-            } else {
-                pool.main_n
-            };
-            let top = pool.top_lfu_experts(limit);
-            max_rank = max_rank.max(top.len());
-            per_layer.push(top);
-        }
-        let mut out = Vec::new();
-        for rank in 0..max_rank {
-            for (l, top) in per_layer.iter().enumerate() {
-                if let Some(&e) = top.get(rank) {
-                    out.push((l as u16, e));
+        self.with_paused_pools(|pools| {
+            let mut per_layer: Vec<Vec<u16>> = Vec::with_capacity(pools.len());
+            let mut max_rank = 0usize;
+            for pool in pools.iter() {
+                let limit = if pool.hot_n > 0 {
+                    pool.hot_n.max(pool.main_n.min(64))
+                } else {
+                    pool.main_n
+                };
+                let top = pool.top_lfu_experts(limit);
+                max_rank = max_rank.max(top.len());
+                per_layer.push(top);
+            }
+            let mut out = Vec::new();
+            for rank in 0..max_rank {
+                for (l, top) in per_layer.iter().enumerate() {
+                    if let Some(&e) = top.get(rank) {
+                        out.push((l as u16, e));
+                    }
                 }
             }
-        }
-        out
+            out
+        })
     }
 
     /// Restore persisted `(layer, expert)` LFU hot-set hints: immediately queues an initial

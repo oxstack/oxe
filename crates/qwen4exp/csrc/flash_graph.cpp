@@ -8663,6 +8663,38 @@ static inline bool fg_ssm_beta_alpha_supported(
            wb->type == GGML_TYPE_F16  || wb->type == GGML_TYPE_BF16;
 }
 
+// Fused one-token GDN uses vec_dot followed by scalar expf. The prefill
+// operator uses a vector sigmoid approximation, which changes recurrent
+// state even on steps where the quantized output projection still matches.
+static void fg_chat_gates_op(ggml_tensor * dst, int ith, int nth, void *) {
+    const auto * wb = dst->src[0];
+    const auto * wa = dst->src[1];
+    const auto * x = dst->src[2];
+    const auto * dt = (const float *)dst->src[3]->data;
+    const auto * a = (const float *)dst->src[4]->data;
+    const int64_t k = x->ne[0], nt = x->ne[1], heads = wb->ne[1];
+    const auto vt = ggml_get_type_traits_cpu(wb->type)->vec_dot_type;
+    const size_t stride = ggml_row_size(vt, k);
+    for (int64_t t = ith; t < nt; t += nth) {
+        const char * row = (const char *)x->data + t * x->nb[1];
+        if (vt != GGML_TYPE_F32) {
+            thread_local std::vector<char> q;
+            q.resize(stride);
+            fuse_quant_rows(vt, row, x->nb[1], 1, k, q.data(), stride, 0, 1, true);
+            row = q.data();
+        }
+        auto * beta = (float *)dst->data + t * heads;
+        auto * gate = beta + nt * heads;
+        fuse_matvec_rows_at(wb, row, stride, 1, beta, heads, 0, heads);
+        fuse_matvec_rows_at(wa, row, stride, 1, gate, heads, 0, heads);
+        for (int64_t h = 0; h < heads; ++h) {
+            beta[h] = 1.f / (1.f + expf(-beta[h]));
+            const float v = gate[h] + dt[h];
+            gate[h] = (v > 20.f ? v : log1pf(expf(v))) * a[h];
+        }
+    }
+}
+
 static void fg_ssm_beta_alpha_op(ggml_tensor * dst, int ith, int nth, void *) {
     const ggml_tensor * wb = dst->src[0];
     const ggml_tensor * wa = dst->src[1];
@@ -12026,9 +12058,12 @@ struct G {
             fg_ssm_beta_alpha_supported(L.ssm_beta, L.ssm_alpha, cur, L.ssm_dt, L.ssm_a) &&
             L.ssm_beta->ne[1] == hv) {
             ggml_tensor * sa[5] = {L.ssm_beta, L.ssm_alpha, cur, L.ssm_dt, L.ssm_a};
+            const bool solo_fused = chat_count && (c.opts.fuse & FG_FUSE_GDN) && c.opts.rs_view &&
+                fuse_gdn_pre_supported(cur, c.r_l[il], L.wqkv, L.wqkv_gate, L.ssm_beta,
+                                       L.ssm_alpha, L.ssm_conv1d, L.ssm_dt, L.ssm_a, true);
             ggml_tensor * comb = ggml_custom_4d(
                 ctx0, GGML_TYPE_F32, 2 * hv * nt, 1, 1, 1,
-                sa, 5, fg_ssm_beta_alpha_op, GGML_N_TASKS_MAX, nullptr);
+                sa, 5, solo_fused ? fg_chat_gates_op : fg_ssm_beta_alpha_op, GGML_N_TASKS_MAX, nullptr);
             cb(comb, "ssm_beta_alpha", il);
             const size_t stride_tok = (size_t) hv * sizeof(float);
             const size_t stride_seq = stride_tok * (size_t) nt;
@@ -18899,7 +18934,13 @@ static int step_chats(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int
         total+=n;
         for(int t=starts[i];t<total;++t) if(tokens[t]<0 || tokens[t]>=c->m->tok_embd->ne[1]) return -1;
         if(count==1 && n==1 && !hidden) {kept[0]=1;return fg_decode(c,tokens,1,nth,logits[0],nullptr);}
-        if (c->fresh || c->kv_paged != ctxs[0]->kv_paged || c->npu_mm_fn || c->gpu_mm_fn ||
+        // Strict packed decode can retain prefill callbacks. Every projection
+        // is narrower than the first HMX/QSA tile and routed HMX starts at 64.
+        // Reject short-tile verify before mutating any lane. Reattaching the
+        // callbacks per tick would also clear the device failure latch.
+        static_assert(FG_GRAPH_SLOTS < 32);
+        if (c->fresh || c->kv_paged != ctxs[0]->kv_paged || c->gpu_mm_fn ||
+            (c->npu_mm_fn && c->npu_min_tokens <= FG_GRAPH_SLOTS) || c->npu_verify_min_tokens ||
             !c->head_rows.empty() || c->opts.profile || c->trace || c->qsa_fast_top_pools ||
             c->moe_prune_tau != 0 || c->moe_prune_tau_solo != 0 || c->fused_am.relax_delta > 0 ||
             c->expert_fn != ctxs[0]->expert_fn || c->expert_ud != ctxs[0]->expert_ud ||
@@ -21354,6 +21395,10 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
             for (auto * ctx : {refs[i], lanes[i]}) {
                 fg_ctx_set_options(ctx, &opts);
                 fg_ctx_set_expert_fn(ctx, mock_expert_cb, &experts);
+                if (multi_fuse == 63) {
+                    fg_ctx_set_npu_mm_fn(ctx, mock_mm_cb, &experts, 32);
+                    fg_ctx_set_npu_hc_mix_fn(ctx, mock_hc_cb, &experts);
+                }
             }
         }
         int rc = 0, previous = 0;
@@ -21370,6 +21415,11 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
                 tokens[i] = 32 * i + lanes[i]->toks.size();
                 rows[i] = packed + i * N_VOCAB;
                 if (fg_decode(refs[i], tokens + i, 1, nth, solo + i * N_VOCAB, nullptr)) rc = 2;
+            }
+            if (!rc && width == 2 && multi_fuse == 63) {
+                fg_ctx_set_npu_verify_min_tokens(lanes[1], 4, 1);
+                if (fg_step_multi(lanes, tokens, width, nth, rows) != -5) rc = 6;
+                fg_ctx_set_npu_verify_min_tokens(lanes[1], 0, 0);
             }
             if (!rc) rc = fg_step_multi(lanes, tokens, width, nth, rows);
             if (rc) break;
@@ -21403,6 +21453,8 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
                     std::memcmp(ref, rows[i], N_VOCAB * sizeof(float))) rc = 5;
             }
         }
+        if (experts.protocol_err || experts.dense_in_flight || experts.moe_in_flight ||
+            experts.n_dense_launches || experts.n_hc_launches) rc = 7;
         for (int i = 0; i < 8; ++i) {
             fg_ctx_free(refs[i]);
             fg_ctx_free(lanes[i]);

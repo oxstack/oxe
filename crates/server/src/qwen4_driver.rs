@@ -72,6 +72,14 @@ pub(crate) trait BatchEngine: Engine {
     fn chat_fits(&self, count: usize, history: usize, shared: usize) -> bool;
     fn fork_chats(&self, count: usize, _limit: usize) -> EngineResult<Vec<Self::Chat>>;
     fn new_chat(&self) -> EngineResult<Self::Chat>;
+    /// A joining prompt yields after one backend pass, preserving the
+    /// boundaries of the original (possibly multi-pass) prefill call.
+    fn chat_pass_width(&self) -> usize {
+        usize::MAX
+    }
+    fn chat_prefill_fits(&self, _prompt: usize, _step: usize) -> bool {
+        true
+    }
     fn chat_prefill(&self, chat: &mut Self::Chat, tokens: &[u32], last: bool) -> EngineResult<()>;
     fn reset_after_batch(&self) -> bool {
         false
@@ -122,6 +130,7 @@ struct Joining<Chat> {
     req: PendingReq,
     chat: Chat,
     splits: Vec<usize>,
+    call_end: usize,
     start: Instant,
     telemetry: Turn<'static>,
 }
@@ -191,6 +200,14 @@ fn cancel_primary<E: Engine>(w: &mut Worker<E>, slot: &ActiveSlot) {
     w.cache.reset(&mut w.engine);
 }
 
+pub(super) fn requires_serial<E: Engine>(w: &Worker<E>) -> bool {
+    w.states.is_some()
+        || w.store.is_some()
+        || w.sessions.is_some()
+        || w.ledger.is_some()
+        || (model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0)
+}
+
 pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
     let ctx = w.engine.n_ctx();
     let cap = st.batch.max_seqs().min(8);
@@ -205,13 +222,17 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
         .ubatch
         .max(1)
         .saturating_mul(crate::generate::CANCEL_UBATCHES);
-    let serial = w.states.is_some()
-        || w.store.is_some()
-        || w.sessions.is_some()
-        || w.ledger.is_some()
-        || (model::engine::pf_group() == 0 && model::engine::pf_group_thresholds().1 != 0);
+    let serial = requires_serial(w);
     while let Some(mut first) = pop_active(st) {
-        if serial || !supported(&first, ctx) || !w.engine.continuous_http() {
+        if first.gp.cancelled() {
+            let _ = first.done_tx.send(Err(GenError::Cancelled));
+            continue;
+        }
+        if serial
+            || !supported(&first, ctx)
+            || !w.engine.continuous_http()
+            || !w.engine.chat_prefill_fits(first.prompt.len(), step)
+        {
             first.gp.queue_ms = ms_since(first.queued);
             let result = w.generate(&st.tok, &first.prompt, &first.gp, &mut *first.on_partial);
             let _ = first.done_tx.send(result);
@@ -221,11 +242,17 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
             continue;
         };
         let mut primary = Some(slot);
+        let pass = w.engine.chat_pass_width();
         let mut reset_primary = false;
         let mut peers: Vec<(ActiveSlot, E::Chat)> = Vec::new();
         let mut joining: Option<Joining<E::Chat>> = None;
         let mut blocked = false;
         while primary.is_some() || !peers.is_empty() || joining.is_some() {
+            // A cancelled queue head must not hold a live lane behind an
+            // incompatible or memory-blocked request until the batch drains.
+            if st.batch.has_pending() && st.batch.reap_cancelled() {
+                blocked = false;
+            }
             let active = usize::from(primary.is_some()) + peers.len();
             if active > 0 && active < cap && joining.is_none() && !blocked && st.batch.has_pending()
             {
@@ -234,6 +261,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                     q.pending
                         .front()
                         .filter(|r| supported(r, ctx))
+                        .filter(|r| w.engine.chat_prefill_fits(r.prompt.len(), step))
                         .map(|r| r.gp.n_probs)
                 };
                 let fits = next.is_some_and(|probs| {
@@ -243,7 +271,9 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                         .fold(history_bytes(ctx, probs), |bytes, s| {
                             bytes.saturating_add(history_bytes(ctx, s.gp.n_probs))
                         });
-                    let shared = peers.iter().map(|(_, c)| c.cohort_credit()).sum();
+                    let shared = peers
+                        .iter()
+                        .fold(0usize, |n, (_, c)| n.saturating_add(c.cohort_credit()));
                     if w.elastic_mode == "on"
                         && !w.engine.chat_fits(2 + peers.len(), history, shared)
                     {
@@ -260,7 +290,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 if fits {
                     let mut req = pop_active(st).expect("single queue consumer");
                     req.gp.queue_ms = ms_since(req.queued);
-                    let splits = cold_splits(w.msg_split, w.strict_t1_tail, &req);
+                    let splits = http_splits(w, &req);
                     match w.engine.new_chat() {
                         Ok(mut chat) => {
                             chat.set_prefill_cancel(req.gp.cancel.clone());
@@ -270,6 +300,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                                 req,
                                 chat,
                                 splits,
+                                call_end: 0,
                                 start,
                                 telemetry,
                             })
@@ -286,10 +317,15 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
             if let Some(mut j) = joining.take() {
                 let pos = j.chat.pos();
                 let n = j.req.prompt.len();
-                let splits = &j.splits[j.splits.partition_point(|&end| end <= pos)..];
-                let (end, last) = prefill_plan(pos, splits, n, step)
-                    .next()
-                    .expect("unfinished prompt");
+                if pos == j.call_end {
+                    let splits = &j.splits[j.splits.partition_point(|&end| end <= pos)..];
+                    j.call_end = prefill_plan(pos, splits, n, step)
+                        .next()
+                        .expect("unfinished prompt")
+                        .0;
+                }
+                let end = pos.saturating_add(pass).min(j.call_end);
+                let last = end == n;
                 let chunk = &j.req.prompt[pos..end];
                 if j.req.gp.cancelled() {
                     drop(j.telemetry);
@@ -361,7 +397,6 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 reset_primary |= primary.is_some() && w.engine.reset_after_batch();
                 let token = primary.as_ref().and_then(|s| s.pending_tok);
                 let pos = w.engine.n_past();
-                #[cfg(test)]
                 st.batch.peak_active.fetch_max(
                     peers.len() + usize::from(token.is_some()),
                     Ordering::Relaxed,
@@ -557,8 +592,11 @@ mod tests {
     use crate::service::Config;
     use sha2::{Digest, Sha256};
 
-    pub(crate) struct Peer(StubEngine, Vec<f32>);
+    pub(crate) struct Peer(StubEngine, Vec<f32>, Option<Arc<AtomicBool>>);
     impl ChatState for Peer {
+        fn set_prefill_cancel(&mut self, flag: Option<Arc<AtomicBool>>) {
+            self.2 = flag;
+        }
         fn pos(&self) -> usize {
             self.0.n_past()
         }
@@ -589,9 +627,16 @@ mod tests {
             true
         }
         fn new_chat(&self) -> EngineResult<Peer> {
-            Ok(Peer(fixture(), vec![]))
+            Ok(Peer(fixture(), vec![], None))
+        }
+        fn chat_pass_width(&self) -> usize {
+            7
         }
         fn chat_prefill(&self, c: &mut Peer, t: &[u32], _: bool) -> EngineResult<()> {
+            // A 16-row call with a 7-row backend pass must yield at 7,
+            // 14 and 16, then resume the original grid.
+            let offset = c.pos() % 16;
+            assert!(t.len() <= 7.min(16 - offset));
             c.1 = c.0.prefill(t)?.to_vec();
             Ok(())
         }
@@ -602,6 +647,7 @@ mod tests {
         ) -> EngineResult<&[f32]> {
             let mut count = usize::from(primary.is_some());
             for (c, t) in peers {
+                assert!(c.2.is_none(), "packed graph inherited a private abort");
                 count += 1;
                 c.1 = c.0.decode(t)?.to_vec();
             }
@@ -831,6 +877,82 @@ mod tests {
         let retry = run_batched(&st, prompt.clone(), gp, Instant::now(), |_| true).unwrap();
         assert_eq!(retry.timings.cache_n, prompt.len());
         assert_eq!(retry.timings.adaptive.mode, "on");
+    }
+
+    #[test]
+    fn stalled_sse_and_cancelled_join_recycle_before_long_peer_finishes() {
+        let cfg = Config {
+            model_name: "fixture".into(),
+            fast_alias: None,
+            model_path: String::new(),
+            chat_opts: Default::default(),
+            fingerprint: "fixture".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let mut worker = Worker::new(fixture(), 8);
+        worker.ubatch = 8;
+        worker.strict_t1_tail = false;
+        let st = State::new(cfg, super::super::tests::test_tokenizer(64, false), worker).unwrap();
+        st.batch.set_max_seqs(2);
+        let joining = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicUsize::new(0));
+        let (tx, _unread) = tokio::sync::mpsc::channel(2);
+        let mut replies = Vec::new();
+        for (i, n) in [24, 20, 16, 3, 8].into_iter().enumerate() {
+            let (done_tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut gp = GenParams {
+                n_predict: n,
+                cache_prompt: false,
+                cancel: Some(if i == 1 {
+                    joining.clone()
+                } else {
+                    Default::default()
+                }),
+                ..Default::default()
+            };
+            gp.sampling.temperature = 0.;
+            gp.sampling.repetition_penalty = 1.;
+            let tx = tx.clone();
+            let flag = joining.clone();
+            let observed = progress.clone();
+            st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+                lease: None,
+                hashes: None,
+                prompt: vec![2 + i as u32; if i == 1 { 35 } else { 3 }],
+                gp,
+                queued: Instant::now(),
+                on_partial: Box::new(move |part| {
+                    if i == 0 {
+                        observed.store(part.n_decoded, Release);
+                        if part.n_decoded == 2 {
+                            flag.store(true, Release);
+                        }
+                    } else if i == 2 {
+                        return crate::service::send_frame(&tx, part.text, Duration::ZERO);
+                    } else {
+                        assert!(observed.load(Ordering::Acquire) < 24);
+                    }
+                    true
+                }),
+                done_tx,
+            });
+            replies.push(rx);
+        }
+        st.batch.pending_count.store(replies.len(), Release);
+        drive(&st, &mut st.lock_worker());
+        assert_eq!(st.batch.peak_active.load(Ordering::Relaxed), 2);
+        for (i, rx) in replies.into_iter().enumerate() {
+            let result = rx.try_recv().unwrap();
+            if matches!(i, 1 | 2) {
+                assert!(matches!(result, Err(GenError::Cancelled)));
+            } else {
+                let n = [24, 0, 0, 3, 8][i];
+                let expected: Vec<_> = (0..n).map(|j| 8 + i as u32 * 7 + j % 7).collect();
+                assert_eq!(result.unwrap().tokens, expected);
+            }
+        }
     }
 
     #[test]
