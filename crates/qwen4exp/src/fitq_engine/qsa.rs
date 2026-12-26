@@ -912,3 +912,27 @@ fn single_head_latency() {
 
 #[cfg(all(test, target_arch = "aarch64"))]
 mod parity;
+
+impl Qsa<'_> {
+    pub(super) fn transfer(&mut self, io: &mut fitq::state::Transfer<'_>, n: usize) -> Result<()> {
+        if io.loading() {
+            self.reset();
+            self.reserve(n)?;
+            self.cells.resize_with(n * self.s.kv, || Cell {
+                key: [0; 272],
+                value: [0; 144],
+            });
+            self.index.keys.resize(n / 4, [f16::ZERO; 128]);
+        }
+        if self.cells.len() != n * self.s.kv || self.index.keys.len() != n / 4 {
+            return Err(invalid());
+        }
+        for cell in &mut self.cells {
+            io.bytes(&mut cell.key)?;
+            io.bytes(&mut cell.value)?;
+        }
+        io.halves(self.index.keys.as_flattened_mut())?;
+        io.floats(&mut self.index.pending)?;
+        Ok(())
+    }
+}

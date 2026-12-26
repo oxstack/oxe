@@ -685,16 +685,12 @@ fn rpc_uses_spare_within_affinity() {
         crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[0, 1, 2, 3, 4, 5]),
         Some(6)
     );
-    // The calibrated Snapdragon X Plus keeps the first spare even when
-    // the synthetic mask is wider than the machine. Other wide hosts
-    // prefer a quiet spare over IRQ-bearing CPU 0.
-    assert_eq!(
-        crate::rpc_cpu(
-            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
-            &[11, 1, 5, 9, 2, 6, 10, 3]
-        ),
-        Some(if crate::calibrated_x_plus() { 0 } else { 4 })
-    );
+    // The synthetic topology must be independent of the host device tree.
+    // The X Plus calibration preserves first-spare placement.
+    let allowed = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    let compute = &[11, 1, 5, 9, 2, 6, 10, 3];
+    assert_eq!(crate::rpc_cpu_for(allowed, compute, false), Some(4));
+    assert_eq!(crate::rpc_cpu_for(allowed, compute, true), Some(0));
     // Fall back to CPU 0 when it is the only spare core outside compute.
     assert_eq!(
         crate::rpc_cpu(&[0, 1, 2, 3, 4, 5, 6, 7], &[4, 1, 5, 2, 6, 3, 7]),

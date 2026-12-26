@@ -3475,6 +3475,7 @@ impl OxeEngine {
     }
 
     /// Use a separate neural limit without repeating the SAM search on a miss.
+    /// Returns true only when SAM supplied this chain.
     pub(crate) fn propose_bounded_drafts(
         &mut self,
         draft: &mut OxeBatchDraft,
@@ -3483,14 +3484,14 @@ impl OxeEngine {
         max_drafts: usize,
         neural_cap: usize,
         out_drafts: &mut Vec<u32>,
-    ) {
+    ) -> bool {
         out_drafts.clear();
         let max_drafts = self
             .eng
             .speculative_lanes_at(pos, max_drafts.saturating_add(1))
             .saturating_sub(1);
         if max_drafts == 0 {
-            return;
+            return false;
         }
         // 1. Zero-RAM per-slot SAM verbatim continuation (instant on warm code edits).
         let min_match = if self.is_moe() {
@@ -3505,32 +3506,32 @@ impl OxeEngine {
             .sam
             .try_draft(anchor_tok, min_match, min_avail, max_drafts, out_drafts)
         {
-            return;
+            return true;
         }
         // 2. Per-slot DSpark draft when available and within compact KV swap window.
         if neural_cap == 0 {
-            return;
+            return false;
         }
         let Some(d) = &mut self.dspark else {
-            return;
+            return false;
         };
         if draft.dspark_kv_pos == 0
             || pos > OXE_BATCH_DSPARK_MAX_CTX
             || draft.dspark_kv_pos + draft.dspark_pending_count != pos
         {
-            return;
+            return false;
         }
         let k_max = max_drafts
             .min(neural_cap)
             .min(d.depth)
             .min(d.model.cfg.max_draft_tokens());
         if k_max == 0 {
-            return;
+            return false;
         }
         if d.read_kv_rows(0, draft.dspark_kv_pos, &mut draft.dspark_kv.as_slice())
             .is_err()
         {
-            return;
+            return false;
         }
         d.restore_snapshot(&DsparkSnapshot {
             kv_len: draft.dspark_kv_pos,
@@ -3572,6 +3573,7 @@ impl OxeEngine {
             }
         }
         out_drafts.extend_from_slice(&toks[..toks.len().min(k_max)]);
+        false
     }
 
     /// Run one packed multi-slot verify pass over `seqs` on the selected thread team.
@@ -3942,6 +3944,53 @@ impl OxeEngine {
 }
 
 impl Engine for OxeEngine {
+    fn hardware_probe(&self) -> Option<crate::engine::HardwareProbe> {
+        let layers = self
+            .eng
+            .plan
+            .layers
+            .iter()
+            .filter(|l| matches!(l.ffn, model::plan::Ffn::Moe(_)))
+            .count();
+        if layers == 0 {
+            return None;
+        }
+        #[cfg(feature = "npu-prefill")]
+        let coverage = self.eng.w4a8_coverage();
+        Some(Box::new(move |runtime| {
+            #[cfg(feature = "npu-prefill")]
+            let w4a8_layers = coverage
+                .iter()
+                .filter(|l| l.load(std::sync::atomic::Ordering::Relaxed))
+                .count();
+            #[cfg(not(feature = "npu-prefill"))]
+            let w4a8_layers = 0;
+            runtime.moe = Some(oxe_control::status::MoeCoverage {
+                w4a8_layers,
+                native_cpu_layers: layers.saturating_sub(w4a8_layers),
+            });
+        }))
+    }
+
+    fn cascade_checkpoint(&self) -> crate::engine::CascadeCheckpoint {
+        let mut result = crate::engine::CascadeCheckpoint::default();
+        if let Some(d) = &self.dflash2 {
+            let s = &d.stats;
+            result.sam = (s.sam_drafted, s.sam_accepted);
+            result.dflash2 = (
+                s.drafted.saturating_sub(s.sam_drafted),
+                s.accepted.saturating_sub(s.sam_accepted),
+            );
+        } else if let Some(d) = &self.dspark {
+            result.sam = (d.stats.sam_drafted, d.stats.sam_accepted);
+        } else if let Some(m) = &self.mtp {
+            result.mtp = (m.stats.drafted, m.stats.accepted);
+        } else if let Some(d) = &self.nanbeige_spec {
+            result.sam = (d.stats.sam_drafted, d.stats.sam_accepted);
+        }
+        result
+    }
+
     fn attach_fitq2(
         &mut self,
         folder: std::sync::Arc<fitq::container_v2::Folder>,

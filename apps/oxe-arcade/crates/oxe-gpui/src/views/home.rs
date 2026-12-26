@@ -210,6 +210,11 @@ impl OxeArcadeView {
                         };
                         label(text, color)
                     }))
+                    .children(
+                        runtime_lines(live, local)
+                            .into_iter()
+                            .map(|line| label(line, NIGHT.secondary)),
+                    )
                     .children(roof_gauge(live).map(|(text, ratio)| {
                         col().child(label(text, CYAN)).child(meter(ratio, CYAN))
                     }))

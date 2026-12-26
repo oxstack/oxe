@@ -1,6 +1,7 @@
 //! Caller-driven model lifecycle. No thread, executor, filesystem or implicit launch.
 use crate::queue::{AdmissionError, Lease, RequestQueue};
 use crate::{Config, State, Supervisor};
+use oxe_control::status::DesktopReclaim;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,7 +45,7 @@ pub struct MemorySample {
     pub pids_max_events: u64,
 }
 /// Optional host memory preparation immediately before cold launch admission.
-pub type PrepareLaunchMemory = fn(u64, MemorySample) -> MemorySample;
+pub type PrepareLaunchMemory = fn(u64, MemorySample) -> (MemorySample, Option<DesktopReclaim>);
 
 #[derive(Debug)]
 pub(crate) enum AdmissionRefusal {
@@ -121,6 +122,7 @@ pub enum StopReason {
 /// Borrowed status never probes, starts a process, or opens a model file.
 #[derive(Clone, Copy, Debug)]
 pub struct Status<'a> {
+    pub desktop_reclaim: Option<DesktopReclaim>,
     pub model: Option<&'a str>,
     pub state: State,
     pub pid: Option<u32>,
@@ -255,6 +257,7 @@ pub struct Lifecycle {
     queue: RequestQueue,
     pub(crate) platform: Option<Arc<dyn crate::platform::PlatformLauncher>>,
     prepare_launch_memory: Option<PrepareLaunchMemory>,
+    desktop_reclaim: Arc<Mutex<Option<DesktopReclaim>>>,
     ready: Arc<AtomicBool>,
     supervisor: Option<Supervisor>,
     forward_stderr: bool,
@@ -294,6 +297,7 @@ impl Lifecycle {
             queue: RequestQueue::new(max_waiters),
             platform: None,
             prepare_launch_memory: None,
+            desktop_reclaim: Arc::default(),
             ready: Arc::new(AtomicBool::new(false)),
             supervisor: None,
             forward_stderr: false,
@@ -339,6 +343,10 @@ impl Lifecycle {
 
     pub fn status(&self) -> Status<'_> {
         Status {
+            desktop_reclaim: *self
+                .desktop_reclaim
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
             model: self.model.as_ref().map(|m| m.name.as_str()),
             state: self
                 .supervisor
@@ -518,7 +526,14 @@ impl Lifecycle {
     ) -> io::Result<MemorySample> {
         if let Some(prepare) = self.prepare_launch_memory {
             let started = Instant::now();
-            sample = prepare(required, sample);
+            let (fresh, event) = prepare(required, sample);
+            sample = fresh;
+            if event.is_some() {
+                *self
+                    .desktop_reclaim
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = event;
+            }
             *now += started.elapsed();
         }
         self.admit(sample, required)
@@ -626,6 +641,7 @@ impl Lifecycle {
         let mut job = Lifecycle::new(0, Policy { idle_timeout: None });
         job.platform = self.platform.clone();
         job.prepare_launch_memory = self.prepare_launch_memory;
+        job.desktop_reclaim = self.desktop_reclaim.clone();
         Ok(job)
     }
 
@@ -1073,7 +1089,7 @@ mod tests {
         owner.prepare_launch_memory(Some(|required, mut fresh| {
             assert_eq!(fresh.available_bytes, required - 1);
             fresh.available_bytes = required;
-            fresh
+            (fresh, None)
         }));
         owner
             .load(

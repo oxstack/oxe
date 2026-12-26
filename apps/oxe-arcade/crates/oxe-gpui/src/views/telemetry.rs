@@ -87,6 +87,23 @@ pub(super) fn throughput(local: &Json) -> &Json {
     }
 }
 
+pub(super) fn runtime_lines(live: &Json, local: &Json) -> Vec<String> {
+    use oxe_control::status::{DesktopReclaim, RuntimeTelemetry};
+    let mut lines = serde_json::from_value::<RuntimeTelemetry>(throughput(live)["runtime"].clone())
+        .map(|runtime| runtime.lines())
+        .unwrap_or_default();
+    let reclaim = live["hardware"]
+        .get("desktop_reclaim")
+        .or_else(|| live.get("desktop_reclaim"))
+        .or_else(|| local["hardware"].get("desktop_reclaim"));
+    if let Some(event) =
+        reclaim.and_then(|v| serde_json::from_value::<DesktopReclaim>(v.clone()).ok())
+    {
+        lines.push(event.to_string());
+    }
+    lines
+}
+
 pub(super) fn throughput_status(local: &Json) -> Option<String> {
     let live = throughput(local);
     let rate = |rate: &Json| {

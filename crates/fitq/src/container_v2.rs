@@ -186,6 +186,18 @@ impl Folder {
     pub fn plan(&self, name: &str) -> Option<MatrixPlan> {
         self.records.get(name)?.layout.plan
     }
+    /// Validated payload size, excluding alignment gaps and shared sign tables.
+    pub fn tensor_bytes(&self, name: &str) -> Result<usize> {
+        self.records
+            .get(name)
+            .ok_or_else(invalid)?
+            .layout
+            .parts
+            .values()
+            .try_fold(0usize, |total, (dt, dims)| {
+                total.checked_add(bytes(dt, dims)?).ok_or_else(invalid)
+            })
+    }
     pub fn shard_for(&self, name: &str) -> Option<usize> {
         Some(self.records.get(name)?.shard)
     }

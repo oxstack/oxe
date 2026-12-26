@@ -4,6 +4,7 @@
 mod hexagon;
 mod layout;
 mod parallel;
+mod state;
 mod storage;
 #[cfg(test)]
 mod tests;
@@ -99,6 +100,8 @@ pub struct NemoFitq {
     position: usize,
     previous: Option<Row>,
     shadow: Vec<(Gdp, usize)>,
+    journal: Option<(usize, Option<Row>)>,
+    companion: Option<fitq::dflash::DFlash2>,
     streams: Vec<[Row; 3]>,
     budget: NemoFitqBudget,
     logit_budget: u64,
@@ -198,6 +201,8 @@ impl NemoFitq {
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             shadow,
+            journal: None,
+            companion: None,
             streams: Vec::with_capacity(64),
             store,
             root,
@@ -216,6 +221,14 @@ impl NemoFitq {
             budget,
         })
     }
+    pub fn attach_dflash(&mut self, draft: fitq::dflash::DFlash2, depth: usize) -> Result<()> {
+        if self.position() != 0 {
+            return Err(invalid());
+        }
+        draft.bind(self.shape.d, self.layers.len(), self.shape.vocab, depth)?;
+        self.companion = Some(draft);
+        Ok(())
+    }
     pub fn budget(&self) -> NemoFitqBudget {
         self.budget
     }
@@ -224,6 +237,7 @@ impl NemoFitq {
     }
     pub fn reset(&mut self) {
         self.position = 0;
+        self.journal = None;
         self.previous = None;
         for l in self
             .layers
@@ -264,17 +278,7 @@ impl NemoFitq {
         tokens[1..1 + draft.len()].copy_from_slice(draft);
         let mut result = Vec::with_capacity(draft.len() + 1);
         for tile in tokens[..=draft.len()].chunks(64) {
-            let base = self.position;
-            let previous = self.previous.clone();
-            for ((b, l), (g, len)) in self.layers.iter().zip(&mut self.shadow) {
-                if b.mixer == Mixer::Gdp {
-                    g.conv.clone_from(&l.gdp.conv);
-                    g.state.clone_from(&l.gdp.state);
-                    g.oldest = l.gdp.oldest;
-                }
-                *len = l.kv.len(self.shape);
-            }
-            let mtp_len = self.mtp.as_ref().map(|l| l.kv.len(self.shape));
+            self.mark_verify();
             let rows = score(self, tile)?;
             let mut keep = 0;
             for row in &rows {
@@ -288,18 +292,7 @@ impl NemoFitq {
             }
             drop(rows);
             if keep < tile.len() {
-                for ((b, l), (g, len)) in self.layers.iter_mut().zip(&mut self.shadow) {
-                    if b.mixer == Mixer::Gdp {
-                        std::mem::swap(&mut l.gdp, g);
-                    }
-                    l.kv.truncate(self.shape, *len);
-                }
-                if let (Some(l), Some(len)) = (&mut self.mtp, mtp_len) {
-                    l.kv.truncate(self.shape, len);
-                }
-                self.previous = previous;
-                self.position = base;
-                self.prefill_last(&tile[..keep])?;
+                self.restore_tile(&tile[..keep])?;
                 break;
             }
             if draft.get(result.len() - 1) != result.last() {
@@ -307,6 +300,47 @@ impl NemoFitq {
             }
         }
         Ok(result)
+    }
+
+    fn restore_tile(&mut self, keep: &[u32]) -> Result<()> {
+        let (base, previous) = self.journal.as_ref().ok_or_else(invalid)?;
+        for ((b, l), (g, len)) in self.layers.iter_mut().zip(&self.shadow) {
+            if b.mixer == Mixer::Gdp {
+                l.gdp.conv.clone_from(&g.conv);
+                l.gdp.state.clone_from(&g.state);
+                l.gdp.oldest = g.oldest;
+            }
+            l.kv.truncate(self.shape, *len);
+        }
+        if let Some(l) = &mut self.mtp {
+            l.kv.truncate(self.shape, base.saturating_sub(1));
+        }
+        self.previous.clone_from(previous);
+        self.position = *base;
+        if !keep.is_empty() {
+            self.prefill_last(keep)?;
+        }
+        Ok(())
+    }
+
+    /// Trim a verified burst after sampling rejection while keeping the
+    /// verification boundary armed for a follow-up stop or cancellation rewind.
+    pub fn trim_verified(&mut self, start: usize, keep: &[u32]) -> Result<()> {
+        if self.journal.as_ref().map(|j| j.0) != Some(start)
+            || start > self.position
+            || keep.len() > self.position - start
+            || keep.iter().any(|&id| id as usize >= self.shape.vocab)
+        {
+            return Err(invalid());
+        }
+        self.restore_tile(keep)
+    }
+
+    /// The last verification tile also handles a stop inside the accepted prefix.
+    pub fn rewind_verified(&mut self, start: usize, keep: &[u32]) -> Result<()> {
+        self.trim_verified(start, keep)?;
+        self.journal = None;
+        Ok(())
     }
 
     /// Return every causal row. Use prefill_last to bound output memory
@@ -384,8 +418,11 @@ impl NemoFitq {
             b.clone_from(&x);
             *c = x;
         }
-        for (b, l) in &mut self.layers {
+        for (layer, (b, l)) in self.layers.iter_mut().enumerate() {
             let (x, r) = read(streams, &l.w.v["attn_read"], l.w.v.get("moe_read"));
+            if let Some(d) = &mut self.companion {
+                d.capture(layer, true, tokens.len(), |i, j| x[i][j])?;
+            }
             let a = l.mix(store, s, b.mixer, x, hook)?;
             let v = &l.w.v;
             write(streams, &a, &v["attn_mix"], &v["attn_write"]);
@@ -396,6 +433,14 @@ impl NemoFitq {
                 write(streams, &y, &v["ffn_mix"], &v["ffn_write"]);
                 store.team.scratch.lock().unwrap().residual = y;
             }
+            if let Some(d) = &mut self.companion {
+                d.capture(layer, false, tokens.len(), |i, j| {
+                    streams[i].iter().map(|r| r[j]).sum::<f32>() / 3.
+                })?;
+            }
+        }
+        if let Some(d) = &mut self.companion {
+            d.commit(self.position, tokens.len())?;
         }
         let v = &self.root.w.v;
         let h = normalized(read(streams, &v["head_read"], None).0, &v["output_norm"]);
@@ -424,23 +469,95 @@ impl NemoFitq {
     /// Predict one draft from a proposed next token. Never commits draft KV
     /// or changes target state; only a subsequent verified token can do so.
     pub fn draft(&mut self, token: u32) -> Result<Row> {
+        let hidden = self.previous.clone().ok_or_else(invalid)?;
+        let n = self.mtp.as_ref().ok_or_else(invalid)?.kv.len(self.shape);
+        let result = self.propose(token, hidden);
+        self.mtp
+            .as_mut()
+            .ok_or_else(invalid)?
+            .kv
+            .truncate(self.shape, n);
+        result.map(|(_, logits)| logits)
+    }
+    fn propose(&mut self, token: u32, hidden: Row) -> Result<(Row, Row)> {
         let l = self.mtp.as_mut().ok_or_else(invalid)?;
-        let input = l.draft_input(
-            self.root.embed(&self.store, self.shape, token)?,
-            self.previous.clone().ok_or_else(invalid)?,
-        );
+        let input = l.draft_input(self.root.embed(&self.store, self.shape, token)?, hidden);
         let mut x = l.project(&self.store, "eh", &vec![input])?;
         let r = x.clone();
-        let n = l.kv.len(self.shape);
-        let y = l.mix(&self.store, self.shape, Mixer::Dsa, x.clone(), &mut None);
-        l.kv.truncate(self.shape, n);
-        add(&mut x, y?);
+        let y = l.mix(&self.store, self.shape, Mixer::Dsa, x.clone(), &mut None)?;
+        add(&mut x, y);
         let y = l.ffn(&self.store, &mut self.arena, x.clone(), r, &mut None)?;
         add(&mut x, y);
-        Ok(self
-            .root
-            .project(&self.store, "head", &normalized(x, &l.w.v["final"]))?
-            .remove(0))
+        let mut h = normalized(x, &l.w.v["final"]);
+        let logits = self.root.project(&self.store, "head", &h)?.remove(0);
+        Ok((h.remove(0), logits))
+    }
+    fn mark_verify(&mut self) {
+        self.journal = Some((self.position, self.previous.clone()));
+        for ((b, l), (g, len)) in self.layers.iter().zip(&mut self.shadow) {
+            if b.mixer == Mixer::Gdp {
+                g.conv.clone_from(&l.gdp.conv);
+                g.state.clone_from(&l.gdp.state);
+                g.oldest = l.gdp.oldest;
+            }
+            *len = l.kv.len(self.shape);
+        }
+    }
+    fn proposals(&mut self, pending: u32, depth: usize) -> Result<Vec<u32>> {
+        if !(1..=8).contains(&depth)
+            || depth >= self.context - self.position
+            || pending as usize >= self.shape.vocab
+        {
+            return Err(invalid());
+        }
+        if let Some(d) = &self.companion {
+            let embed = |t| self.root.embed(&self.store, self.shape, t);
+            let ids = d.propose(
+                self.position,
+                pending,
+                depth,
+                &embed(pending)?,
+                &embed(d.mask())?,
+                |h| {
+                    Ok(self
+                        .root
+                        .project(&self.store, "head", &vec![h.to_vec()])?
+                        .remove(0))
+                },
+            )?;
+            return Ok(ids);
+        }
+        let mut hidden = self.previous.clone().ok_or_else(invalid)?;
+        let n = self.mtp.as_ref().ok_or_else(invalid)?.kv.len(self.shape);
+        let mut drafts = Vec::with_capacity(depth);
+        let mut token = pending;
+        let proposal = (|| -> Result<()> {
+            for _ in 0..depth {
+                let (h, row) = self.propose(token, hidden)?;
+                hidden = h;
+                token = crate::engine::winner_row(&row);
+                drafts.push(token);
+            }
+            Ok(())
+        })();
+        self.mtp
+            .as_mut()
+            .ok_or_else(invalid)?
+            .kv
+            .truncate(self.shape, n);
+        proposal?;
+        Ok(drafts)
+    }
+    pub fn score_points(&mut self, pending: u32, depth: usize) -> Result<(Vec<u32>, Batch)> {
+        let mut ids = vec![pending];
+        ids.extend(self.proposals(pending, depth)?);
+        self.mark_verify();
+        let rows = self.prefill(&ids)?;
+        Ok((ids, rows))
+    }
+    pub fn speculative(&mut self, pending: u32, depth: usize) -> Result<Vec<u32>> {
+        let drafts = self.proposals(pending, depth)?;
+        self.verify_copy(pending, &drafts)
     }
 }
 

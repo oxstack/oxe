@@ -105,6 +105,52 @@ mod rendering {
     }
 
     #[test]
+    fn hardware_readings_survive_cockpit_and_control_status() {
+        let runtime = json!({
+            "experts":{"resident":227,"total":256,"all_warm":0,"layers":40},
+            "moe":{"w4a8_layers":12,"native_cpu_layers":28},
+            "cascade":{"sam":{"accepted":3,"proposed":4}, "tool_sam":{"accepted":0,"proposed":2},
+                "dflash2":{"accepted":4,"proposed":8},"mtp":{"accepted":2,"proposed":2}},
+            "batch":{"active":2,"peak":4},
+            "ttft":{"last_ms":128,"ema_ms":110},
+            "first_tool_call":{"last_ms":400,"ema_ms":350}
+        });
+        let local = json!({"hardware":{"throughput":{"runtime":runtime},"desktop_reclaim":{
+            "freed_mib":3000,"before_mib":23000,"after_mib":26000,"elapsed_ms":801,"oxe_swap_bytes":0
+        }}});
+        let lines = runtime_lines(&local, &local);
+        assert_eq!(
+            lines,
+            runtime_lines(&json!({"throughput":{"runtime":runtime}}), &local)
+        );
+        let text = lines.join("\n");
+        for reading in [
+            "227/256",
+            "0/40",
+            "12 W4A8",
+            "28 native/CPU",
+            "SAM  3/4",
+            "ToolSam  0/2",
+            "DFlash2  4/8",
+            "MTP  2/2",
+            "75.0%",
+            "B=2",
+            "peak 4",
+            "128 ms",
+            "EMA 110 ms",
+            "400 ms",
+            "EMA 350 ms",
+            "+3000 MiB",
+            "23000 → 26000",
+            "801 ms",
+            "swap=0",
+        ] {
+            assert!(text.contains(reading), "{reading} missing from {text}");
+        }
+        assert!(runtime_lines(&json!({}), &json!({})).is_empty());
+    }
+
+    #[test]
     fn throughput_fields_are_optional_for_legacy_status() {
         for local in [
             Json::Null,

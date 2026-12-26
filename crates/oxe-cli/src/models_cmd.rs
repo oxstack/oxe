@@ -781,7 +781,7 @@ fn flash_missing(help: &[u8]) -> bool {
 fn warn_missing_flash(arguments: &[String]) {
     if !arguments
         .windows(2)
-        .any(|a| a[0] == "--engine" && matches!(a[1].as_str(), "qwen4" | "flash"))
+        .any(|a| a[0] == "--engine" && matches!(a[1].as_str(), "qwen4" | "flash" | "fitq2"))
     {
         return;
     }

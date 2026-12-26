@@ -1347,7 +1347,11 @@ pub fn calibrated_x_plus() -> bool {
 
 /// Prefer an allowed CPU outside the actual executor reservation for FastRPC.
 pub fn rpc_cpu(allowed: &[usize], compute: &[usize]) -> Option<usize> {
-    let prefer_quiet = !calibrated_x_plus() && allowed.len() >= 12;
+    rpc_cpu_for(allowed, compute, calibrated_x_plus())
+}
+
+fn rpc_cpu_for(allowed: &[usize], compute: &[usize], x_plus: bool) -> Option<usize> {
+    let prefer_quiet = !x_plus && allowed.len() >= 12;
     allowed
         .iter()
         .find(|&&cpu| prefer_quiet && cpu != 0 && !compute.contains(&cpu))

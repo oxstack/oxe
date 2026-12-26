@@ -244,6 +244,16 @@ fn rco_joint_draft_acceptance() {
     assert_eq!(plan.selected["target.expert"], Some(CodeId::Fq3p5));
 }
 
+pub(crate) fn packed_bytes(n: usize, k: usize, id: CodeId, output_rotation: bool) -> Result<usize> {
+    let streams = (n / 16)
+        .checked_mul(k / 16)
+        .and_then(|tiles| tiles.checked_mul(id.spec().tile_bytes));
+    n.checked_mul(4)
+        .and_then(|b| b.checked_add(if output_rotation { n / 8 } else { 0 }))
+        .and_then(|b| b.checked_add(streams?))
+        .ok_or_else(invalid)
+}
+
 fn protected(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
@@ -263,7 +273,7 @@ fn protected(name: &str) -> bool {
 
 pub(crate) fn codes(name: &str) -> &'static [CodeId] {
     if protected(name) {
-        &CodeId::RCO[3..]
+        &CodeId::RCO[4..]
     } else if name.contains("expert") || name.contains("_exps.") {
         &CodeId::RCO
     } else {

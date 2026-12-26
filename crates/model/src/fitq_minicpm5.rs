@@ -392,6 +392,8 @@ pub struct Engine<'a> {
     context: usize,
     team: moe::Team<'a>,
     scratch: Scratch<'a>,
+    hidden: Vec<f32>,
+    companion: Option<fitq::dflash::DFlash2>,
     #[cfg(any(test, feature = "npu-prefill"))]
     npu: npu::Buffers,
 }
@@ -451,6 +453,8 @@ impl<'a> Engine<'a> {
             context,
             team,
             scratch: Scratch::default(),
+            hidden: Vec::new(),
+            companion: None,
             #[cfg(any(test, feature = "npu-prefill"))]
             npu: npu::Buffers::default(),
         })
@@ -469,6 +473,14 @@ impl<'a> Engine<'a> {
     }
     pub fn kv_quant(&self) -> KvQuant {
         self.mode
+    }
+    pub fn attach_dflash(&mut self, draft: fitq::dflash::DFlash2, depth: usize) -> Result<()> {
+        if self.position() != 0 {
+            return Err(invalid());
+        }
+        draft.bind(self.g.hidden, self.g.layers, self.g.vocab, depth)?;
+        self.companion = Some(draft);
+        Ok(())
     }
     pub fn position(&self) -> usize {
         self.pos
@@ -531,6 +543,92 @@ impl<'a> Engine<'a> {
         norm(&s.x[start..], &self.w.norm, &mut s.a);
         prepare(&self.w.head, &s.a, &mut s.blocks)?;
         self.team.parallel.project(&self.w.head, &s.blocks, out)
+    }
+    /// Optional recurrent hidden + embedding projection, with the shared LM head.
+    pub fn enable_mtp(&mut self, budget: u64) -> Result<()> {
+        let len = self
+            .context
+            .checked_mul(self.g.hidden)
+            .ok_or_else(invalid)?;
+        ensure(self.pos == 0 && self.w.mtp.is_some() && len as u64 * 4 <= budget)?;
+        self.hidden.try_reserve_exact(len).map_err(Error::other)?;
+        self.hidden.resize(len, 0.);
+        Ok(())
+    }
+    fn proposals(&mut self, pending: u32, k: usize) -> Result<Vec<u32>> {
+        let g = self.g;
+        ensure(
+            self.pos > 0
+                && (1..=8).contains(&k)
+                && k < self.context - self.pos
+                && (pending as usize) < g.vocab,
+        )?;
+        let embed = |id: u32| self.w.embedding.row(id as usize, g.hidden);
+        let mut head = |h: &[f32]| -> Result<Vec<f32>> {
+            let mut row = Vec::new();
+            prepare(&self.w.head, h, &mut self.scratch.blocks)?;
+            self.team
+                .parallel
+                .project(&self.w.head, &self.scratch.blocks, &mut row)?;
+            Ok(row)
+        };
+        let ids = if let Some(d) = &self.companion {
+            d.propose(
+                self.pos,
+                pending,
+                k,
+                &embed(pending)?,
+                &embed(d.mask())?,
+                head,
+            )?
+        } else {
+            ensure(!self.hidden.is_empty())?;
+            let mat = self.w.mtp.as_ref().ok_or_else(invalid)?;
+            let mut ids = Vec::with_capacity(k);
+            let mut prev = pending;
+            let mut x = self.hidden[(self.pos - 1) * g.hidden..self.pos * g.hidden].to_vec();
+            let mut h = Vec::new();
+            for _ in 0..k {
+                x.extend(embed(prev)?);
+                let next: Vec<f32> = mat
+                    .chunks_exact(2 * g.hidden)
+                    .map(|row| row.iter().zip(&x).map(|(a, b)| a * b).sum())
+                    .collect();
+                x = next;
+                norm(&x, &self.w.norm, &mut h);
+                let row = head(&h)?;
+                ensure(row.iter().all(|v| v.is_finite()))?;
+                prev = (1..g.vocab).fold(0, |i, j| if row[j] > row[i] { j } else { i }) as u32;
+                ids.push(prev);
+            }
+            ids
+        };
+        Ok(ids)
+    }
+    /// Score point-mass proposals for the request sampler. The owner must
+    /// rewind to the chosen prefix before issuing any subsequent forward.
+    pub fn score_points(&mut self, pending: u32, k: usize) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let mut ids = vec![pending];
+        ids.extend(self.proposals(pending, k)?);
+        self.forward(&ids, self.pos, None)?;
+        let mut flat = Vec::new();
+        self.head(false, &mut flat)?;
+        ensure(flat.len() == ids.len() * self.g.vocab && flat.iter().all(|x| x.is_finite()))?;
+        self.pos += ids.len();
+        Ok((
+            ids,
+            flat.chunks_exact(self.g.vocab)
+                .map(<[f32]>::to_vec)
+                .collect(),
+        ))
+    }
+    pub fn speculative(&mut self, pending: u32, k: usize) -> Result<Vec<u32>> {
+        let proposals: Vec<_> = self
+            .proposals(pending, k)?
+            .into_iter()
+            .map(|token| Proposal::Point { token })
+            .collect();
+        self.verify_burst(pending, &proposals, 0., || unreachable!())
     }
     /// Greedy context copy. The SAM holds committed history only.
     pub fn verify_copy(
@@ -657,7 +755,7 @@ impl<'a> Engine<'a> {
                 (p as f32 * 5_000_000f32.powf(-(2. * i as f32) / HEAD as f32)).sin_cos()
             }));
         }
-        for (l, kv) in self.w.layers.iter().zip(&mut self.kv) {
+        for (layer, (l, kv)) in self.w.layers.iter().zip(&mut self.kv).enumerate() {
             let mut project = |p: &mut moe::Parallel<'_>,
                                m: &Matrix<'_>,
                                a: &[Activation128],
@@ -671,6 +769,9 @@ impl<'a> Engine<'a> {
                 p.project(m, a, out)
             };
             norm(&s.x, &l.input, &mut s.a);
+            if let Some(d) = &mut self.companion {
+                d.capture(layer, true, tokens.len(), |i, j| s.a[i * g.hidden + j])?;
+            }
             s.groups.entries.clear();
             for (m, out) in [(&l.q, &mut s.q), (&l.k, &mut s.k), (&l.v, &mut s.v)] {
                 let i = s.groups.get(m, &s.a)?;
@@ -692,6 +793,15 @@ impl<'a> Engine<'a> {
                 #[cfg(any(test, feature = "npu-prefill"))]
                 stage.as_deref_mut().map(|st| (st, &mut self.npu)),
             )?;
+            if let Some(d) = &mut self.companion {
+                d.capture(layer, false, tokens.len(), |i, j| s.x[i * g.hidden + j])?;
+            }
+        }
+        if let Some(d) = &mut self.companion {
+            d.commit(pos, tokens.len())?;
+        }
+        if !self.hidden.is_empty() {
+            self.hidden[pos * g.hidden..(pos + tokens.len()) * g.hidden].copy_from_slice(&s.x);
         }
         Ok(())
     }
@@ -785,4 +895,37 @@ fn decide(
         .enumerate()
         .map(|(i, &x)| (i as u32, ((x as f64 - max) / temperature as f64).exp()));
     Ok(leviathan_verify(weights, draft, uniform))
+}
+
+impl Engine<'_> {
+    pub fn state_layout(&self) -> fitq::state::Layout {
+        fitq::state::Layout {
+            row: self.companion.as_ref().map_or(0, |d| d.row_bytes())
+                + usize::from(!self.hidden.is_empty()) * self.g.hidden * 4
+                + self.g.layers * 2 * self.g.kv * HEAD / 32 * self.mode.bytes(),
+            ..Default::default()
+        }
+    }
+    /// Only the committed prefix of each interleaved KV layer is visible.
+    pub fn transfer_state(&mut self, mut io: fitq::state::Transfer<'_>, n: usize) -> Result<()> {
+        ensure(n <= self.context && (io.loading() || n == self.pos))?;
+        io.begin(self.state_layout().bytes(n))?;
+        if let Some(d) = &mut self.companion {
+            d.transfer(&mut io, n)?;
+        }
+        if !self.hidden.is_empty() {
+            io.floats(&mut self.hidden[..n * self.g.hidden])?;
+        }
+        let count = n * 2 * self.g.kv * HEAD;
+        for layer in &mut self.kv {
+            match layer {
+                kv::Cache::Float(rows) => io.floats(&mut rows[..count])?,
+                kv::Cache::Packed(mode, rows) => {
+                    io.bytes(&mut rows[..count / 32 * mode.bytes()])?
+                }
+            }
+        }
+        self.pos = n;
+        Ok(())
+    }
 }

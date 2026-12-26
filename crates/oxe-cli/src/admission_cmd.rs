@@ -30,7 +30,7 @@ Print JSON allocation bounds. FITQ 1 verifies payloads; FITQ 2 reads the manifes
   --ctx, --ctx-size, -c N         Size allocations for N context positions
   --oxe-cpus LIST                  Set the decode CPU list
   --oxe-prefill-cpus LIST          Set the prefill CPU list
-  --engine oxe|qwen4|nemochonk              Select a native CPU engine (default: detect from GGUF)
+  --engine oxe|qwen4|nemochonk|fitq2  Select an engine (default: detect from checkpoint)
   --spec-type TYPE                 Select mtp, draft-mtp, draft-dspark, draft-dflash2, or none
   --spec-draft-n-max N             Set the draft depth
   --draft, --draft-max, --draft-n N  Enable speculation and set its draft depth
@@ -272,9 +272,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--oxe-cpus" => p.cpus = Some(v),
             "--oxe-prefill-cpus" => p.prefill_cpus = Some(v),
             "--engine" => {
-                if !matches!(v.as_str(), "oxe" | "qwen4" | "nemochonk") {
+                if !matches!(v.as_str(), "oxe" | "qwen4" | "nemochonk" | "fitq2") {
                     return Err(format!(
-                        "--engine {v}: expected --engine oxe, nemochonk or qwen4 (Flash has its own streaming admission)"
+                        "--engine {v}: expected --engine oxe, fitq2, nemochonk or qwen4 (Flash has its own streaming admission)"
                     ));
                 }
                 p.engine = Some(v);
@@ -611,7 +611,7 @@ fn report_with_memory(
     if let Some(target) = inspect_fitq(&model).map_err(|e| format!("FITQ: {e}"))? {
         return fitq_admission::report(&model, &target, &p, mem_total, mem_available);
     }
-    if p.streamed || p.multimodal || p.hot.is_some() {
+    if p.engine.as_deref() == Some("fitq2") || p.streamed || p.multimodal || p.hot.is_some() {
         return Err("FITQ options require a FITQ model".into());
     }
     if p.engine.as_deref() == Some("nemochonk")

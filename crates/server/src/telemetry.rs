@@ -1,11 +1,13 @@
 //! Resident text-generation counters shared by serial, sliced and batched workers.
-use crate::generate::Timings;
+use crate::generate::{GenParams, Timings};
 use arc_swap::ArcSwapOption;
+use oxe_control::status::{Acceptance, BatchWidth, Cascade, Latency, RuntimeTelemetry};
 use oxe_control::status::{LastThroughput, ThroughputPhase, ThroughputTelemetry};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -22,6 +24,98 @@ fn rate(tokens: u64, elapsed_ms: f64) -> Option<f64> {
     }
     let rounded = (tokens as f64 * 10_000.0 / elapsed_ms).round() / 10.0;
     rounded.is_finite().then_some(rounded)
+}
+
+#[derive(Default)]
+struct MovingLatency {
+    last: f64,
+    ema: f64,
+    measured: bool,
+}
+impl MovingLatency {
+    const fn new() -> Self {
+        Self {
+            last: 0.,
+            ema: 0.,
+            measured: false,
+        }
+    }
+
+    fn observe(&mut self, ms: f64) {
+        self.last = ms;
+        self.ema = if self.measured {
+            self.ema + (ms - self.ema) / 5.
+        } else {
+            ms
+        };
+        self.measured = true;
+    }
+
+    fn snapshot(&self) -> Option<Latency> {
+        self.measured.then(|| Latency {
+            last_ms: self.last.round() as u64,
+            ema_ms: self.ema.round() as u64,
+        })
+    }
+}
+
+pub(crate) fn first_tool_call(started: Instant) {
+    LIVE.tool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(started.elapsed().as_secs_f64() * 1000.);
+}
+
+// Exactly one batch driver holds the worker. Exclude waiting requests, parked
+// fair-scheduler turns and speculative rows. Unwinding retires the width too.
+pub(crate) struct Batch<'a>(&'a Counters);
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        self.0.width.store(0, Relaxed);
+    }
+}
+
+pub(crate) fn batch(width: usize) -> Batch<'static> {
+    LIVE.batch(width)
+}
+
+#[derive(Default)]
+struct Stage {
+    proposed: AtomicU64,
+    accepted: AtomicU64,
+}
+
+impl Stage {
+    const fn new() -> Self {
+        Self {
+            proposed: AtomicU64::new(0),
+            accepted: AtomicU64::new(0),
+        }
+    }
+    fn record(&self, proposed: u64, accepted: u64) {
+        if proposed != 0 {
+            self.proposed.fetch_add(proposed, Relaxed);
+            self.accepted.fetch_add(accepted, AcqRel);
+        }
+    }
+    fn snapshot(&self) -> Option<Acceptance> {
+        let accepted = self.accepted.load(Acquire);
+        let proposed = self.proposed.load(Relaxed);
+        (proposed > 0).then_some(Acceptance { accepted, proposed })
+    }
+}
+
+pub(crate) fn sam(proposed: u64, accepted: u64) {
+    LIVE.sam.record(proposed, accepted);
+}
+pub(crate) fn tool_sam(proposed: u64, accepted: u64) {
+    LIVE.tool_sam.record(proposed, accepted);
+}
+pub(crate) fn dflash2(proposed: u64, accepted: u64) {
+    LIVE.dflash2.record(proposed, accepted);
+}
+pub(crate) fn mtp(proposed: u64, accepted: u64) {
+    LIVE.mtp.record(proposed, accepted);
 }
 
 struct Prefill {
@@ -50,6 +144,14 @@ impl Prefill {
 }
 
 struct Counters {
+    width: AtomicUsize,
+    peak: AtomicUsize,
+    ttft: Mutex<MovingLatency>,
+    tool: Mutex<MovingLatency>,
+    sam: Stage,
+    tool_sam: Stage,
+    dflash2: Stage,
+    mtp: Stage,
     active: AtomicUsize,
     prefill: AtomicUsize,
     decode: AtomicUsize,
@@ -66,6 +168,14 @@ struct Counters {
 impl Counters {
     const fn new() -> Self {
         Self {
+            width: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            ttft: Mutex::new(MovingLatency::new()),
+            tool: Mutex::new(MovingLatency::new()),
+            sam: Stage::new(),
+            tool_sam: Stage::new(),
+            dflash2: Stage::new(),
+            mtp: Stage::new(),
             active: AtomicUsize::new(0),
             prefill: AtomicUsize::new(0),
             decode: AtomicUsize::new(0),
@@ -77,6 +187,40 @@ impl Counters {
             ongoing_prefill: Prefill::new(),
             completed_prefill: Prefill::new(),
             last: ArcSwapOption::const_empty(),
+        }
+    }
+
+    fn batch(&self, width: usize) -> Batch<'_> {
+        self.peak.fetch_max(width, Relaxed);
+        self.width
+            .store(width, std::sync::atomic::Ordering::Release);
+        Batch(self)
+    }
+
+    fn runtime(&self) -> RuntimeTelemetry {
+        let cascade = Cascade {
+            sam: self.sam.snapshot(),
+            tool_sam: self.tool_sam.snapshot(),
+            dflash2: self.dflash2.snapshot(),
+            mtp: self.mtp.snapshot(),
+        };
+        RuntimeTelemetry {
+            cascade: (cascade != Cascade::default()).then_some(cascade),
+            batch: Some(BatchWidth {
+                active: self.width.load(Acquire),
+                peak: self.peak.load(Relaxed),
+            }),
+            ttft: self
+                .ttft
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            first_tool_call: self
+                .tool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .snapshot(),
+            ..Default::default()
         }
     }
 
@@ -115,6 +259,7 @@ impl Counters {
         ThroughputTelemetry {
             phase,
             silicon: None,
+            runtime: None,
             active_requests,
             prompt_tokens: self.prompt_tokens.load(Relaxed).min(prompt_total),
             prompt_total,
@@ -129,6 +274,7 @@ impl Counters {
 
 pub(crate) fn snapshot() -> ThroughputTelemetry {
     let mut live = LIVE.snapshot();
+    live.runtime = Some(LIVE.runtime());
     live.silicon = Some(crate::routing::status(
         live.phase == ThroughputPhase::Decode,
     ));
@@ -144,13 +290,16 @@ pub(crate) struct Turn<'a> {
     prompt_done: u64,
     prefill_us: u64,
     wait_ms: f64,
+    request: Option<Arc<crate::generate::RequestTiming>>,
     decode_started: Option<u64>,
     generated: u64,
 }
 
 impl Turn<'static> {
-    pub(crate) fn start(prompt_len: usize, started: Instant) -> Self {
-        Self::new(&LIVE, prompt_len, started)
+    pub(crate) fn start(prompt_len: usize, started: Instant, params: &GenParams) -> Self {
+        let mut turn = Self::new(&LIVE, prompt_len, started);
+        turn.request = params.request_timing.clone();
+        turn
     }
 }
 
@@ -168,6 +317,7 @@ impl<'a> Turn<'a> {
             prompt_done: 0,
             prefill_us: 0,
             wait_ms: 0.0,
+            request: None,
             decode_started: None,
             generated: 0,
         }
@@ -238,6 +388,18 @@ impl<'a> Turn<'a> {
 
     #[inline]
     pub(crate) fn record_decode_token(&mut self) {
+        if self.generated == 0 {
+            if let Some(request) = &self.request {
+                request.first_token.call_once(|| {
+                    let ms = request.started.elapsed().as_secs_f64() * 1000.;
+                    self.live
+                        .ttft
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .observe(ms);
+                });
+            }
+        }
         self.generated += 1;
         self.live.generated_tokens.fetch_add(1, Relaxed);
     }
@@ -283,6 +445,74 @@ impl Drop for Turn<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_tracks_measured_width_latency_and_proposals_only() {
+        let live = Counters::new();
+        assert!(live.runtime().cascade.is_none());
+        assert!(live.runtime().ttft.is_none());
+        assert!(live.runtime().first_tool_call.is_none());
+        {
+            let _round = live.batch(4);
+            assert_eq!(
+                live.runtime().batch,
+                Some(BatchWidth { active: 4, peak: 4 })
+            );
+        }
+        {
+            let _round = live.batch(2);
+            assert_eq!(
+                live.runtime().batch,
+                Some(BatchWidth { active: 2, peak: 4 })
+            );
+        }
+        assert_eq!(
+            live.runtime().batch,
+            Some(BatchWidth { active: 0, peak: 4 })
+        );
+        live.sam.record(3, 2);
+        live.sam.record(1, 1);
+        live.tool_sam.record(5, 0);
+        live.dflash2.record(8, 2);
+        live.mtp.record(1, 1);
+        let json = serde_json::to_value(live.runtime()).unwrap();
+        let cascade = &json["cascade"];
+        assert_eq!(
+            cascade["sam"],
+            serde_json::json!({"accepted":3,"proposed":4,"rate":0.75})
+        );
+        assert_eq!(cascade["tool_sam"]["rate"], 0.0);
+        assert_eq!(cascade["dflash2"]["rate"], 0.25);
+        assert_eq!(cascade["mtp"]["rate"], 1.0);
+        assert_eq!(
+            serde_json::from_value::<RuntimeTelemetry>(json).unwrap(),
+            live.runtime()
+        );
+        live.tool.lock().unwrap().observe(100.);
+        live.tool.lock().unwrap().observe(250.);
+        assert_eq!(
+            live.runtime().first_tool_call,
+            Some(Latency {
+                last_ms: 250,
+                ema_ms: 130
+            })
+        );
+        let mut turn = Turn::new(&live, 10, Instant::now());
+        let mut timing = crate::generate::RequestTiming::start();
+        timing.started -= std::time::Duration::from_millis(123);
+        turn.request = Some(Arc::new(timing));
+        turn.finish_prefill(0., true);
+        turn.record_decode_token();
+        let first = live.runtime().ttft.unwrap();
+        assert!(first.last_ms >= 123);
+        assert_eq!(first.ema_ms, first.last_ms);
+        turn.record_decode_token();
+        let mut replay = Turn::new(&live, 10, Instant::now());
+        replay.request = turn.request.clone();
+        replay.finish_prefill(0., true);
+        replay.record_decode_token();
+        assert_eq!(live.runtime().ttft, Some(first));
+    }
 
     #[test]
     fn aggregate_prefill_decode_and_completed_turn() {
@@ -344,6 +574,7 @@ mod tests {
             prompt_ms: 100.0,
             ..Default::default()
         });
+        assert!(live.runtime().ttft.is_none());
         let last = live.snapshot().last.unwrap();
         assert_eq!(last.decode_tok_s, None);
 

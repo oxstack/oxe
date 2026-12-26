@@ -128,6 +128,7 @@ pub struct State<E: Engine> {
     pub tok: Arc<Tokenizer>,
     pub tmpl: Option<ChatTemplate>,
     pub worker: Mutex<Worker<E>>,
+    hardware_probe: Option<crate::engine::HardwareProbe>,
     pub(crate) elastic_report: crate::memory_governor::Report,
     pub n_ctx: usize,
     pub n_vocab: usize,
@@ -301,7 +302,7 @@ impl<E: Engine> State<E> {
         let mut batch = crate::batch::BatchCoordinator::from_env();
         batch.enable_nano::<E>()?;
         #[cfg(feature = "flash")]
-        batch.enable_qwen4(&worker.engine);
+        batch.enable_qwen4(&worker);
         // Explicit FIFO must not fall through to automatic multi-slot batching.
         // Keep explicit native batching available on engines that support it.
         if fair.quantum().is_none() {
@@ -341,6 +342,7 @@ impl<E: Engine> State<E> {
             tmpl,
             persist_owner: worker.persist_owner.clone(),
             elastic_report: worker.elastic_report.clone(),
+            hardware_probe: worker.engine.hardware_probe(),
             worker: Mutex::new(worker),
             n_ctx,
             n_vocab,
@@ -667,10 +669,18 @@ impl<E: Engine> State<E> {
         Reply::Json(200, row)
     }
 
+    fn throughput(&self) -> oxe_control::status::ThroughputTelemetry {
+        let mut snapshot = crate::telemetry::snapshot();
+        if let (Some(probe), Some(runtime)) = (&self.hardware_probe, &mut snapshot.runtime) {
+            probe(runtime);
+        }
+        snapshot
+    }
+
     fn props(&self) -> Json {
         let adaptive = crate::adaptive_drafter::totals();
         json!({
-            "throughput": crate::telemetry::snapshot(),
+            "throughput": self.throughput(),
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
@@ -1439,10 +1449,15 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
             }
             let quantum = st.fair.quantum();
             let mut health = json!({"status":"ok",
-                "throughput": crate::telemetry::snapshot(),
+                "throughput": st.throughput(),
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
+                if st.uses_native_batch() {
+                    health["batch_max_seqs"] = json!(st.batch.max_seqs());
+                    health["batch_peak_active"] =
+                        json!(st.batch.peak_active.load(Ordering::Relaxed));
+                }
                 health["tuned_width"] = json!(crate::tune::installed_width());
                 health["shadow_strict"] = crate::shadow_strict::status();
                 health["elastic_memory"] = st.elastic_report.load().as_ref().clone();
@@ -3466,6 +3481,16 @@ async fn chat_completion<E: Engine>(
         }
     }
     let t_render = std::time::Instant::now();
+    // A streamed response may expose the call in several deltas or only
+    // on the parser's final flush. Count the first visible call once.
+    let timing = gp.request_timing.clone();
+    let note_call = move || {
+        if let Some(request) = &timing {
+            request
+                .first_tool
+                .call_once(|| crate::telemetry::first_tool_call(request.started));
+        }
+    };
     let pc = match prepare_chat(&st, &b) {
         Ok(p) => p,
         Err(r) => return r,
@@ -3722,6 +3747,9 @@ async fn chat_completion<E: Engine>(
                 sess.feed(&r.text, true)
                     .map_err(|e| Reply::Json(500, api::error_json(500, &e)))?;
             }
+            if !sess.msg().tool_calls.is_empty() {
+                note_call();
+            }
             if require_call
                 && api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty()) == "stop"
             {
@@ -3747,6 +3775,9 @@ async fn chat_completion<E: Engine>(
             if let Err(e) = sess.feed(&r.text, true) {
                 return Reply::Json(500, api::error_json(500, &e));
             }
+        }
+        if !sess.msg().tool_calls.is_empty() {
+            note_call();
         }
         let fin_reason = api::finish_reason(r.stop, !sess.msg().tool_calls.is_empty());
         if require_call && fin_reason == "stop" {
@@ -3826,6 +3857,7 @@ async fn chat_completion<E: Engine>(
         let rows_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let rows_seen2 = rows_seen.clone();
         let partial_blocks = blocks.clone();
+        let note_delta = note_call.clone();
         let logprobs = gp.n_probs != 0;
         let error_frame = move |v: Json| {
             if messages {
@@ -3855,6 +3887,9 @@ async fn chat_completion<E: Engine>(
             match diffs {
                 Ok(ds) => {
                     for d in ds {
+                        if d.tool_call_index.is_some() {
+                            note_delta();
+                        }
                         let frame = if let Some(blocks) = &partial_blocks {
                             blocks.lock().unwrap().delta(&d)
                         } else if d.tool_call_index.is_none()
@@ -3909,6 +3944,9 @@ async fn chat_completion<E: Engine>(
                 .unwrap_or_default();
             let d = s.feed(tail, true);
             let has = !s.msg().tool_calls.is_empty();
+            if has && d.is_ok() {
+                note_call();
+            }
             (d, has)
         };
         let diffs = match diffs {
@@ -4065,6 +4103,9 @@ mod v055_idle_tool_call_tests {
         };
         assert_eq!(code, 200, "{resp}");
         assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+        let runtime = st.throughput().runtime.unwrap();
+        assert!(runtime.ttft.is_some());
+        assert!(runtime.first_tool_call.is_some());
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while st.idle_done.load(Ordering::SeqCst) < 1 {

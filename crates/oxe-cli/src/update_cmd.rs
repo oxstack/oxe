@@ -165,7 +165,7 @@ fn release_tag(json: &serde_json::Value, channel: Channel, platform: &str) -> Re
     Ok(format!("v{build}"))
 }
 
-fn curl(url: &str) -> Command {
+fn curl(url: &str, archive: bool) -> Command {
     let mut c = Command::new("curl");
     c.args([
         "-q",
@@ -179,47 +179,79 @@ fn curl(url: &str) -> Command {
         },
         "--connect-timeout",
         "10",
-        "--max-time",
-        "180",
-        "--retry",
-        "2",
         "-A",
         "oxe-update",
         "--url",
         url,
     ]);
+    if archive {
+        c.args([
+            "--fail", // Keep HTTP error bodies out of partial archives.
+            "--speed-limit",
+            "10240",
+            "--speed-time",
+            "60",
+            "--max-time",
+            "900",
+            "--continue-at",
+            "-",
+        ]);
+    } else {
+        c.args(["--max-time", "180", "--retry", "2"]);
+    }
     c
 }
 
 fn download(root: &str, name: &str, stage: &Path, optional: bool) -> Result<bool> {
-    let output = curl(&format!("{root}/{name}"))
-        .args([
-            "--max-filesize",
-            if name.ends_with(".gz") {
-                "536870912"
-            } else {
-                "4194304"
-            },
-            "-w",
-            "%{http_code}",
-            "-o",
-        ])
-        .arg(stage.join(name))
-        .output()?;
-    if output.status.success() {
-        if output.stdout == b"200" {
-            return Ok(true);
+    let archive = name.ends_with(".tar.gz");
+    let path = stage.join(name);
+    let url = format!("{root}/{name}");
+    let limit = if archive { 536870912 } else { 4194304 };
+    // curl's internal retries can truncate -o back to the initial offset.
+    // Relaunch it for archives so -C - measures the bytes actually received.
+    let mut retries = if archive { 2 } else { 0 };
+    loop {
+        let resume = archive && path.metadata().is_ok_and(|m| m.len() > 0);
+        let output = curl(&url, archive)
+            .arg("--max-filesize")
+            .arg(limit.to_string())
+            .args(["-w", "%{http_code}", "-o"])
+            .arg(&path)
+            .output()?;
+        let code = output.stdout.as_slice();
+        if output.status.success() {
+            if (code == b"200" || (resume && code == b"206")) && path.metadata()?.len() <= limit {
+                return Ok(true);
+            }
+            if optional && code == b"404" {
+                return Ok(false);
+            }
         }
-        if optional && output.stdout == b"404" {
-            return Ok(false);
+        let transient = matches!(code, b"408" | b"429" | b"500" | b"502" | b"503" | b"504");
+        let restart = resume && !transient && (code == b"416" || output.status.code() == Some(33));
+        if retries > 0
+            && (restart
+                || transient
+                || matches!(
+                    output.status.code(),
+                    Some(6 | 7 | 18 | 28 | 52 | 55 | 56 | 92)
+                ))
+        {
+            if restart && path.exists() {
+                // The source cannot serve this range. Retry from zero.
+                fs::remove_file(&path)?;
+            }
+            retries -= 1;
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
         }
+        return Err(format!(
+            "download {name} failed (HTTP {}): {}",
+            String::from_utf8_lossy(code),
+            String::from_utf8_lossy(&output.stderr)
+        )
+        .into());
     }
-    Err(format!(
-        "download {name} failed (HTTP {}): {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-    .into())
 }
 
 fn arcade_cli(exe: &Path) -> bool {
@@ -1019,7 +1051,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 Channel::Stable => "latest",
                 Channel::Dev => "tags/dev",
             };
-            let out = curl(&format!("{api}/{endpoint}"))
+            let out = curl(&format!("{api}/{endpoint}"), false)
                 .args(["-f", "--max-filesize", "4194304"])
                 .output()?;
             if !out.status.success() {
@@ -1337,6 +1369,69 @@ fn arcade_terminal_link_resolves_to_bundle() {
     ] {
         assert!(!arcade_cli(Path::new(other)));
     }
+}
+
+#[test]
+fn archive_curl_is_stall_bounded_and_resumable() {
+    for name in [
+        "oxe-v1-linux-aarch64.tar.gz",
+        "oxe-arcade-v1-linux-aarch64.tar.gz",
+        "SHA256SUMS",
+        "oxe-v1.provenance.jsonl",
+    ] {
+        let url = format!("https://127.0.0.1/{name}");
+        let archive = name.ends_with(".tar.gz");
+        let cmd = curl(&url, archive);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        let value = |key| {
+            args.windows(2)
+                .find(|pair| pair[0] == key)
+                .map(|pair| pair[1])
+        };
+        assert_eq!(args[0], "-q");
+        assert_eq!(value("--proto"), Some("=https"));
+        assert_eq!(
+            value("--max-time"),
+            Some(if archive { "900" } else { "180" })
+        );
+        assert_eq!(value("--speed-limit"), archive.then_some("10240"));
+        assert_eq!(value("--speed-time"), archive.then_some("60"));
+        assert_eq!(value("--continue-at"), archive.then_some("-"));
+    }
+}
+
+#[test]
+fn archive_download_resumes_partial_response() {
+    use std::io::{BufRead, BufReader, Write};
+    let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let root = format!("http://{}", server.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for attempt in 0..3 {
+            let (mut stream, _) = server.accept().unwrap();
+            let headers = BufReader::new(&stream)
+                .lines()
+                .map(|line| line.unwrap())
+                .take_while(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                headers
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("range: bytes=3-")),
+                attempt > 0
+            );
+            let response = match attempt {
+                0 => "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc",
+                1 => "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy",
+                _ => "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef",
+            };
+            stream.write_all(response.as_bytes()).unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let name = "oxe-arcade-v1-linux-aarch64.tar.gz";
+    assert!(download(&root, name, dir.path(), false).unwrap());
+    worker.join().unwrap();
+    assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"abcdef");
 }
 
 #[test]

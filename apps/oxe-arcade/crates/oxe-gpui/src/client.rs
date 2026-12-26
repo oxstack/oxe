@@ -611,15 +611,53 @@ fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
 }
 // Use the sibling CLI so inspection and registration share the runner's
 // manifest checks and the same locked catalogue transaction.
-pub fn image_setup(input: &str, register: bool) -> std::result::Result<Json, String> {
+pub enum LocalAction {
+    Inspect,
+    RegisterImage,
+    RegisterFitq { streamed: bool },
+}
+pub fn local_setup(input: &str, action: LocalAction) -> std::result::Result<Json, String> {
+    let register = !matches!(action, LocalAction::Inspect);
     let mut cmd = std::process::Command::new(crate::terminal::resolve_sibling_oxe());
-    cmd.arg("image")
-        .arg(if register { "add" } else { "inspect" })
-        .arg(input);
-    if !register {
-        cmd.arg("--json");
+    let folder = std::path::Path::new(input);
+    let fitq = folder.join(oxe_control::checkpoint::MANIFEST).is_file();
+    if register && fitq != matches!(action, LocalAction::RegisterFitq { .. }) {
+        return Err("Folder format changed. Inspect it again.".into());
     }
-    let output = cmd.output().map_err(|e| format!("Cannot run oxe · {e}"))?;
+    if fitq {
+        let path = folder.canonicalize().map_err(|e| e.to_string())?;
+        if register {
+            cmd.args(["models", "add"]).arg(path);
+            if matches!(action, LocalAction::RegisterFitq { streamed: true }) {
+                cmd.arg("--streamed-experts");
+            }
+        } else {
+            cmd.args(["admission", "--model"]).arg(path).arg("--json");
+        }
+    } else {
+        cmd.arg("image")
+            .arg(if register { "add" } else { "inspect" })
+            .arg(input);
+        if !register {
+            cmd.arg("--json");
+        }
+    }
+    let mut output = cmd.output().map_err(|e| format!("Cannot run oxe · {e}"))?;
+    // Offer the admitted streamed route only when the resident budget failed.
+    if cfg!(target_os = "linux")
+        && fitq
+        && !register
+        && !output.status.success()
+        && String::from_utf8_lossy(&output.stderr).contains("FITQ resident requires")
+    {
+        let streamed = cmd
+            .arg("--streamed-experts")
+            .output()
+            .map_err(|e| format!("Cannot run oxe · {e}"))?;
+        if streamed.status.success() {
+            output = streamed;
+        }
+    }
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -628,8 +666,16 @@ pub fn image_setup(input: &str, register: bool) -> std::result::Result<Json, Str
         let message = stdout.lines().last().unwrap_or("Registered");
         return Ok(serde_json::json!({"next_step":message}));
     }
-    serde_json::from_slice(&output.stdout)
-        .map_err(|_| "Update oxe to enable image inspection.".to_owned())
+    let mut info: Json = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Invalid inspection report".to_owned())?;
+    if fitq {
+        if info["model"]["format"] != "fitq2" {
+            return Err("Expected a native FITQ 2.0 target".into());
+        }
+        info["local"] = serde_json::json!(true);
+        info["readiness"] = serde_json::json!("RunnableNow");
+    }
+    Ok(info)
 }
 
 pub fn hf_spec(url: &str) -> Option<String> {

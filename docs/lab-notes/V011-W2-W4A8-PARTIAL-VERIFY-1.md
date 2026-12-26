@@ -6,9 +6,10 @@ With `OXN_W4A8_MOE=on`, reserve native CPU residency first. Allocate whole
 mirrors in layer order within each DSP session. Keep at least 64 experts
 per admitted layer and one spare mapping per session. Skip unsupported
 layouts and sessions under pressure. A rejected layer runs native CPU MoE.
-The graph cache key includes the routed layer mask. Status counts prepared
-layers, independent of which experts a request actually hits. Strict
-requests and prompt prefill keep the strict schedule.
+The graph cache key includes the routed layer mask. Status shows both
+prepared layers (`throughput.silicon`) and those that actually ran W4A8
+since load (`throughput.runtime.moe`). Strict requests and prompt prefill
+keep the strict schedule.
 
 ## Numerical gate on Snapdragon X Plus
 
@@ -47,7 +48,8 @@ committed throughput and strict parity measurements before promotion.
 
 ## Server on Snapdragon X Plus
 
-Private v73 builds, four DSP sessions, six CPU threads, 2048 context,
+Private v73 builds based on `b0076ba9` before the telemetry integration,
+four DSP sessions, six CPU threads, 2048 context,
 512 ubatch, DFlash2 BF16 depth 7, greedy, no prompt reuse. Each fresh
 server used the 61-token `tools/bench/v011_qual.py` prompt and generated
 32 tokens per request. Production admission preserves all 256 native

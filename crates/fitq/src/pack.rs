@@ -12,6 +12,7 @@ pub use beam::fq35;
 use serde_json::{json, Value};
 use std::{
     fs,
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -137,6 +138,40 @@ pub struct Packed {
 }
 /// Diagonal is expressed in the rotated input basis.
 pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Packed> {
+    let mut score = Score::default();
+    let (scales, streams) = encode_block(w, k, id, h, &mut score)?;
+    let (sqnr, kl) = score.quality(w.len());
+    Ok(Packed {
+        code: id,
+        k,
+        scales,
+        streams,
+        sqnr,
+        kl,
+    })
+}
+
+#[derive(Default)]
+struct Score {
+    power: f64,
+    error: f64,
+    kl: f64,
+}
+impl Score {
+    fn quality(&self, count: usize) -> (f64, f64) {
+        (
+            10. * (self.power.max(1e-200) / self.error.max(1e-200)).log10(),
+            self.kl / (count / 16) as f64,
+        )
+    }
+}
+fn encode_block(
+    w: &[f32],
+    k: usize,
+    id: CodeId,
+    h: Option<&[f32]>,
+    score: &mut Score,
+) -> Result<(Vec<f32>, Vec<u8>)> {
     check(
         CodeId::RCO.contains(&id)
             && k > 0
@@ -145,7 +180,6 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
             && w.len().is_multiple_of(k)
             && (w.len() / k).is_multiple_of(16)
             && k <= 131072
-            && w.len() <= 1 << 26
             && w.iter().all(|v| v.is_finite()),
     )?;
     if let Some(d) = h {
@@ -159,7 +193,7 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
     let n = w.len() / k;
     let mut scales = Vec::with_capacity(n);
     let mut streams = vec![0; w.len() / 256 * c.tile_bytes];
-    let (mut power, mut error, mut kl) = (0f64, 0f64, 0f64);
+
     // Each worker owns a row stripe. Bound rotated scratch to 32 MiB and
     // reduce in source order so promotion does not depend on core count.
     let jobs = std::thread::available_parallelism()
@@ -173,9 +207,9 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
             let off = (j * (n / 16) + r) * c.tile_bytes;
             streams[off..off + c.tile_bytes].copy_from_slice(tile);
         }
-        power += stripe.power;
-        error += stripe.error;
-        kl += stripe.kl;
+        score.power += stripe.power;
+        score.error += stripe.error;
+        score.kl += stripe.kl;
     };
     for (batch, rows) in w.chunks(k * 16 * jobs).enumerate() {
         if jobs == 1 {
@@ -196,14 +230,95 @@ pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Pack
             Ok(())
         })?;
     }
-    Ok(Packed {
-        code: id,
-        k,
-        scales,
-        streams,
-        kl: kl / (w.len() / 16) as f64,
-        sqnr: 10. * (power.max(1e-200) / error.max(1e-200)).log10(),
-    })
+    Ok((scales, streams))
+}
+
+// R_out = H D. The native readout applies D H after scaling each row.
+// Process independent aligned groups, so no rotation spans an I/O boundary.
+fn rotate_rows(rows: &mut [f32], k: usize, signs: &[u8]) -> Result<()> {
+    let mut col = [0.; 128];
+    for (block, bits) in rows
+        .chunks_exact_mut(k * 128)
+        .zip(signs.as_chunks::<16>().0)
+    {
+        for j in 0..k {
+            for (i, x) in col.iter_mut().enumerate() {
+                let val = f64::from(block[i * k + j]);
+                *x = if bits[i / 8] >> (i % 8) & 1 == 0 {
+                    val
+                } else {
+                    -val
+                };
+            }
+            rotation::hadamard(&mut col, 128)?;
+            for (i, x) in col.iter().enumerate() {
+                block[i * k + j] = *x as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
+type ReadRow<'a> = dyn FnMut(usize, &mut [f32]) -> Result<()> + 'a;
+struct MatrixSource<'a> {
+    n: usize,
+    k: usize,
+    read: &'a mut ReadRow<'a>,
+    h: Option<&'a [f32]>,
+    rotate: bool,
+}
+impl MatrixSource<'_> {
+    // 16 MiB decoded, or a single rotation block at the widest legal K.
+    fn stream(
+        &mut self,
+        id: CodeId,
+        mut file: Option<&mut fs::File>,
+        max_values: usize,
+    ) -> Result<(f64, f64)> {
+        let (n, k) = (self.n, self.k);
+        let count = mul(n, k)?;
+        let rows = (max_values / k / 128).max(1) * 128;
+        let mut buf = vec![0.; rows.min(n) * k];
+        let mut score = Score::default();
+        let sign_bytes = if self.rotate { n / 8 } else { 0 };
+        let mut seed = 17u32;
+        let mut put = |offset: usize, bytes: &[u8]| -> Result<()> {
+            if let Some(f) = &mut file {
+                f.seek(SeekFrom::Start(offset as u64))?;
+                f.write_all(bytes)?;
+            }
+            Ok(())
+        };
+        for first in (0..n).step_by(rows) {
+            let len = rows.min(n - first);
+            let block = &mut buf[..len * k];
+            for (i, row) in block.chunks_exact_mut(k).enumerate() {
+                (self.read)(first + i, row)?;
+            }
+            if self.rotate {
+                let signs: Vec<_> = (0..len / 8)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        (seed >> 24) as u8
+                    })
+                    .collect();
+                rotate_rows(block, k, &signs)?;
+                put(first / 8, &signs)?;
+            }
+            let (scales, streams) = encode_block(block, k, id, self.h, &mut score)?;
+            let bytes: Vec<_> = scales.into_iter().flat_map(f32::to_le_bytes).collect();
+            put(sign_bytes + first * 4, &bytes)?;
+            // Scatter consecutive N tiles into the final input-major K planes.
+            let tile = id.spec().tile_bytes;
+            for (j, plane) in streams.chunks_exact(len / 16 * tile).enumerate() {
+                put(
+                    sign_bytes + n * 4 + (j * (n / 16) + first / 16) * tile,
+                    plane,
+                )?;
+            }
+        }
+        Ok(score.quality(count))
+    }
 }
 
 struct Stripe {
@@ -349,6 +464,7 @@ pub struct Writer<'a> {
     pending: Option<Pending>,
     gate: Option<f64>,
     plan: crate::rco::Plan,
+    output_rotation: bool,
 }
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
@@ -489,6 +605,47 @@ impl Writer<'_> {
         h: Option<&[f32]>,
     ) -> Result<()> {
         check(dims.len() <= 64 && !dims.contains(&0) && bytes(dt, &dims)? == raw.len())?;
+        let width = if dt == "F32" { 4 } else { 2 };
+        self.tensor_inner(name, dt, dims, Some(raw), h, &mut |i, row| {
+            let stride = row.len() * width;
+            for (x, b) in row.iter_mut().zip(raw[i * stride..].chunks_exact(width)) {
+                *x = match dt {
+                    "F16" => half::f16::from_le_bytes(b.try_into().unwrap()).to_f32(),
+                    "BF16" => half::bf16::from_le_bytes(b.try_into().unwrap()).to_f32(),
+                    _ => f32::from_le_bytes(b.try_into().unwrap()),
+                };
+            }
+            Ok(())
+        })
+    }
+    pub fn output_rotation(&mut self, enabled: bool) {
+        self.output_rotation = enabled;
+        if enabled {
+            self.root["meta"]["output_rotation"] = json!(128);
+        }
+    }
+    /// Decode one GGUF row at a time. Each quality or RCO pass can restart at row zero.
+    pub fn tensor_rows(
+        &mut self,
+        name: &str,
+        n: usize,
+        k: usize,
+        h: Option<&[f32]>,
+        mut read: impl FnMut(usize, &mut [f32]) -> Result<()>,
+    ) -> Result<()> {
+        check(n > 0 && (1..=131072).contains(&k))?;
+        self.tensor_inner(name, "F32", vec![n, k], None, h, &mut read)
+    }
+    fn tensor_inner(
+        &mut self,
+        name: &str,
+        dt: &str,
+        dims: Vec<usize>,
+        raw: Option<&[u8]>,
+        h: Option<&[f32]>,
+        read: &mut ReadRow<'_>,
+    ) -> Result<()> {
+        let size = bytes(dt, &dims)?;
         if self.gate.is_some() {
             self.original(name)?;
         }
@@ -500,6 +657,9 @@ impl Writer<'_> {
             .unwrap_or(-1);
         let keep = [
             "norm",
+            "selector_predecessor",
+            "selector_successor",
+            "conv_base",
             "router",
             "mtp",
             "embed",
@@ -514,30 +674,30 @@ impl Writer<'_> {
         .iter()
         .any(|s| name.to_ascii_lowercase().contains(s));
         let selected = self.plan.selected.get(name).copied();
-        let mut ladder = vec![(raw.len(), 0., None)];
-        let protected = self.plan.measuring
-            && (name.contains("lm_head")
-                || name == "output.weight"
-                || name == "drafter.output.weight");
+        let mut ladder = vec![(size, 0., None)];
+        let head =
+            name.contains("lm_head") || name == "output.weight" || name == "drafter.output.weight";
+        let temp = self.stage.join(".matrix");
         if let &[n, k] = dims.as_slice() {
+            let rotate = self.output_rotation && n.is_multiple_of(128);
             if !keep
-                && !protected
+                && (!self.plan.measuring || !head || rotate)
                 && selected != Some(None)
                 && n.is_multiple_of(16)
                 && k.is_multiple_of(128)
                 && k <= 131072
-                && n * k <= 1 << 26
                 && matches!(dt, "F16" | "BF16" | "F32")
             {
-                let w: Vec<_> = raw
-                    .chunks_exact(if dt == "F32" { 4 } else { 2 })
-                    .map(|b| match dt {
-                        "F16" => half::f16::from_le_bytes(b.try_into().unwrap()).to_f32(),
-                        "BF16" => half::bf16::from_le_bytes(b.try_into().unwrap()).to_f32(),
-                        _ => f32::from_le_bytes(b.try_into().unwrap()),
-                    })
-                    .collect();
-                let codes = if self.plan.measuring || selected.is_some() {
+                let mut src = MatrixSource {
+                    n,
+                    k,
+                    read,
+                    h,
+                    rotate,
+                };
+                let codes: &[CodeId] = if head && rotate && self.gate.is_none() {
+                    &[CodeId::Fq6]
+                } else if self.plan.measuring || selected.is_some() {
                     crate::rco::codes(name)
                 } else {
                     &CodeId::PACK
@@ -546,29 +706,53 @@ impl Writer<'_> {
                     if selected.is_some_and(|c| c != Some(id)) {
                         continue;
                     }
-                    let p = encode(&w, k, id, h)?;
+                    let length = crate::rco::packed_bytes(n, k, id, rotate)?;
+                    let mut file = (!self.plan.measuring)
+                        .then(|| fs::File::create_new(&temp))
+                        .transpose()?;
+                    let (sqnr, kl) = src.stream(id, file.as_mut(), 1 << 22)?;
+                    drop(file);
                     if self.plan.measuring {
-                        let loss = (p.kl + 10f64.powf(-p.sqnr / 10.)) * (n * k) as f64;
+                        let loss = (kl + 10f64.powf(-sqnr / 10.)) * (n * k) as f64;
                         check(loss.is_finite())?;
-                        ladder.push((p.streams.len() + 4 * n, loss, Some(id)));
+                        ladder.push((length, loss, Some(id)));
                         continue;
                     }
-                    eprintln!("{name} {} SQNR {:.4} dB", id.name(), p.sqnr);
+                    eprintln!("{name} {} SQNR {:.4} dB", id.name(), sqnr);
                     if let Some(gate) = self.gate {
-                        let packed = p.sqnr >= gate;
-                        self.root["meta"]["quality"][name] = json!({"source":if packed{"fq3p5"}else{"gguf"},"sqnr_db":p.sqnr,"kl":p.kl});
+                        let packed = sqnr >= gate;
+                        self.root["meta"]["quality"][name] =
+                            json!({"source":if packed{"fq3p5"}else{"gguf"},"sqnr_db":sqnr,"kl":kl});
                         if !packed {
+                            fs::remove_file(&temp)?;
                             return Ok(());
                         }
-                    } else if selected.is_none() && p.sqnr < 22. {
+                    } else if selected.is_none() && sqnr < 22. {
+                        fs::remove_file(&temp)?;
                         continue;
                     }
                     let signs = format!("fitq_signs.{k}");
                     if self.root["tensors"].get(&signs).is_none() {
                         self.add(&signs,json!({"kind":"signs","n":k,"block":128,"shape":[k],"layer":layer,"role":"core"}),&[("bits","U32",vec![k/32],&vec![0;k/8])])?;
                     }
-                    let scales: Vec<_> = p.scales.into_iter().flat_map(f32::to_le_bytes).collect();
-                    return self.add(name,json!({"kind":"packed","code":id.name(),"shape":dims,"layer":layer,"role":"core","effort":"4","tile_order":"input_major","rot_in":128,"rot_out":1,"sign_in":signs}),&[("s_row","F32",vec![n],&scales),("streams","U32",vec![k/16,n/16,id.spec().tile_bytes/4],&p.streams)]);
+                    let payload = map(&temp)?;
+                    check(payload.len() == length)?;
+                    let (out, rest) = payload.split_at(if rotate { n / 8 } else { 0 });
+                    let (scales, streams) = rest.split_at(n * 4);
+                    let mut parts = vec![];
+                    if rotate {
+                        parts.push(("out_signs", "U32", vec![n / 32], out));
+                    }
+                    parts.push(("s_row", "F32", vec![n], scales));
+                    parts.push((
+                        "streams",
+                        "U32",
+                        vec![k / 16, n / 16, id.spec().tile_bytes / 4],
+                        streams,
+                    ));
+                    self.add(name,json!({"kind":"packed","code":id.name(),"shape":dims,"layer":layer,"role":"core","effort":"4","tile_order":"input_major","rot_in":128,"rot_out":if rotate{128}else{1},"sign_in":signs}),&parts)?;
+                    drop(payload);
+                    return fs::remove_file(&temp);
                 }
             }
         }
@@ -584,11 +768,32 @@ impl Writer<'_> {
                 .plan
                 .add(name, layer, *dims.last().unwrap_or(&0), count, ladder);
         }
+        let spool;
+        let data = if let Some(bytes) = raw {
+            bytes
+        } else {
+            let mut file = std::io::BufWriter::new(fs::File::create_new(&temp)?);
+            let mut row = vec![0.; dims[1]];
+            for i in 0..dims[0] {
+                read(i, &mut row)?;
+                for x in &row {
+                    file.write_all(&x.to_le_bytes())?;
+                }
+            }
+            file.flush()?;
+            drop(file);
+            spool = map(&temp)?;
+            &spool
+        };
         self.add(
             name,
             json!({"kind":"exact","dtype":dt,"shape":dims,"layer":layer,"role":"core"}),
-            &[("data", dt, dims, raw)],
-        )
+            &[("data", dt, dims, data)],
+        )?;
+        if raw.is_none() {
+            fs::remove_file(&temp)?;
+        }
+        Ok(())
     }
 }
 /// Convert an immutable safetensors file. Publish the manifest last.
@@ -600,6 +805,15 @@ pub fn pack_budget(
     hessian: Option<&Path>,
     out: &Path,
     budget: Option<crate::rco::Budget>,
+) -> Result<()> {
+    pack_options(model, hessian, out, budget, false)
+}
+pub fn pack_options(
+    model: &Path,
+    hessian: Option<&Path>,
+    out: &Path,
+    budget: Option<crate::rco::Budget>,
+    output_rotation: bool,
 ) -> Result<()> {
     let data = map(model)?;
     let base = usize::try_from(u64::from_le_bytes(
@@ -624,6 +838,7 @@ pub fn pack_budget(
         })
         .transpose()?;
     let mut writer = Writer::new(out)?;
+    writer.output_rotation(output_rotation);
     writer.checkpoint(model, None)?;
     let mut tensors = Vec::new();
     for (name, t) in obj(&metadata)? {
@@ -702,6 +917,7 @@ impl<'a> Writer<'a> {
             pending: None,
             gate: None,
             plan: Default::default(),
+            output_rotation: false,
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
     }
@@ -737,7 +953,9 @@ impl<'a> Writer<'a> {
             dest.flush()?;
             dest.sync_all()?;
             if name == "config.json" {
-                let cfg = parse(&fs::read(self.stage.join(name))?)?;
+                let data = fs::read(self.stage.join(name))?;
+                let cfg = parse(&data)?;
+                self.root["meta"]["config_sha256"] = json!(sha(&data));
                 if let Some(kind) = cfg["model_type"].as_str() {
                     check(arch.is_none_or(|a| a == kind))?;
                     architecture = Some(kind.to_owned());
@@ -745,6 +963,18 @@ impl<'a> Writer<'a> {
             }
         }
         self.root["meta"]["architecture"] = json!(architecture.as_deref().unwrap_or("unknown"));
+        Ok(())
+    }
+    /// Companion identity is the SHA-256 of the target configuration.
+    pub fn dflash(&mut self, config: Value, target_config: &str) -> Result<()> {
+        check(
+            config.is_object()
+                && target_config.len() == 64
+                && target_config.bytes().all(|b| b.is_ascii_hexdigit()),
+        )?;
+        self.root["meta"]["architecture"] = json!("dflash2");
+        self.root["meta"]["config_sha256"] = json!(target_config);
+        self.root["meta"]["dflash"] = config;
         Ok(())
     }
     pub fn finish(mut self) -> Result<()> {
@@ -800,9 +1030,173 @@ impl Packed {
     }
 }
 
+/// Small signed DFlash2 fixture shared by the three native verification suites.
+#[cfg(feature = "testkit")]
+pub fn draft_fixture(dir: &Path, d: usize, mixed: bool, hash: &str) -> Result<()> {
+    let mut w = Writer::new(dir)?;
+    w.dflash(json!({"embedding_length":d,"attention.head_count":2,"attention.head_count_kv":1,
+        "attention.key_length":64,"attention.sliding_window":5,"selector_rank":8,"selector_top_k":4,
+        "target_layers":[if mixed{0}else{1}],"target_feature":if mixed{"hc_mixed"}else{"hc_stream_mean"},
+        "mask_token_id":1,"block_count":1,"feed_forward_length":128}),hash)?;
+    let mut add = |name: &str, shape: Vec<usize>| {
+        let n = shape.iter().product::<usize>();
+        let data: Vec<_> = (0..n)
+            .flat_map(|i| {
+                let x = if name.contains("norm") {
+                    1.0f32
+                } else if name.ends_with("_base") {
+                    if (i / d).is_multiple_of(2) {
+                        1.
+                    } else {
+                        0.
+                    }
+                } else {
+                    ((i * 31 % 113) as f32 - 56.) / 2048.
+                };
+                x.to_le_bytes()
+            })
+            .collect();
+        w.tensor(name, "F32", shape, &data, None)
+    };
+    for name in [
+        "enc.output_norm.weight",
+        "output_norm.weight",
+        "blk.0.attn_norm.weight",
+        "blk.0.ffn_norm.weight",
+    ] {
+        add(name, vec![d])?;
+    }
+    for name in ["blk.0.attn_conv_base", "blk.0.ffn_conv_base"] {
+        add(name, vec![4 * d])?;
+    }
+    for (name, n, k) in [
+        ("fc", d, d),
+        ("selector_hidden", 8, d),
+        ("selector_successor", 128, 8),
+        ("selector_predecessor", 128, 8),
+        ("blk.0.attn_q", 128, d),
+        ("blk.0.attn_k", 64, d),
+        ("blk.0.attn_v", 64, d),
+        ("blk.0.attn_output", d, 128),
+        ("blk.0.ffn_gate", 128, d),
+        ("blk.0.ffn_up", 128, d),
+        ("blk.0.ffn_down", d, 128),
+        ("blk.0.attn_conv_proj", d / 4, d),
+        ("blk.0.ffn_conv_proj", d / 4, d),
+    ] {
+        add(&format!("{name}.weight"), vec![n, k])?;
+    }
+    w.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streamed_input_major_and_output_rotation() -> Result<()> {
+        use std::io::Read;
+        let (n, k) = (256, 128);
+        let mut seed = 101u32;
+        let x: Vec<_> = (0..n * k)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                seed as i32 as f32 / 2147483648.
+            })
+            .collect();
+        let read = |i: usize, row: &mut [f32]| {
+            row.copy_from_slice(&x[i * k..][..k]);
+            Ok(())
+        };
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("pack");
+        let mut writer = Writer::new(&out)?;
+        writer.output_rotation(true);
+        let name = "output.weight";
+        writer.tensor_rows(name, n, k, None, read)?;
+        writer.finish()?;
+        let folder = crate::container_v2::Folder::open(&out)?;
+        assert_eq!(folder.manifest()["meta"]["output_rotation"], 128);
+        let shard = folder.load(folder.shard_for(name).unwrap())?;
+        let p = shard.projection(name)?;
+        assert_eq!(p.plan.code, CodeId::Fq6);
+        let signs = p.out_signs.unwrap();
+        assert!(signs.iter().any(|&s| s != 0));
+        let mut tmp = tempfile::tempfile()?;
+        let mut reader = read;
+        let mut source = MatrixSource {
+            n,
+            k,
+            read: &mut reader,
+            h: None,
+            rotate: true,
+        };
+        let score = source.stream(p.plan.code, Some(&mut tmp), 128 * k)?;
+        assert_eq!(score, source.stream(p.plan.code, None, n * k)?);
+        tmp.rewind()?;
+        let mut bytes = Vec::new();
+        tmp.read_to_end(&mut bytes)?;
+        assert_eq!(
+            bytes.len(),
+            crate::rco::packed_bytes(n, k, p.plan.code, true)?
+        );
+        assert_eq!(
+            bytes,
+            [signs, shard.part(name, "s_row").unwrap(), p.weights].concat()
+        );
+        let mut decoded = vec![0.; n * k];
+        for (t, tile) in p
+            .weights
+            .chunks_exact(p.plan.code.spec().tile_bytes)
+            .enumerate()
+        {
+            for (i, q) in reference::decode(p.plan.code, tile, 256)?
+                .into_iter()
+                .enumerate()
+            {
+                let row = (t % (n / 16)) * 16 + i / 16;
+                let col = t / (n / 16) * 16 + i % 16;
+                decoded[row * k + col] = f64::from(reference::weight(
+                    p.plan.code,
+                    q,
+                    p.plan.unit,
+                    p.scales[row],
+                ));
+            }
+        }
+        rotation::unrotate(&mut decoded, k, (128, &[0; 16]), (128, signs))?;
+        let signal = x.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        let error = x
+            .iter()
+            .zip(decoded)
+            .map(|(&x, y)| (f64::from(x) - y).powi(2))
+            .sum::<f64>();
+        assert!((10. * (signal / error).log10() - score.0).abs() < 1e-4);
+        assert!(score.0 >= 22.);
+        Ok(())
+    }
+
+    #[test]
+    fn large_quantized_embedding_streams_without_a_matrix_buffer() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("packed");
+        let mut writer = Writer::new(&out)?;
+        let mut count = 0;
+        let (n, k) = (32769, 2048);
+        writer.tensor_rows("token_embd.weight", n, k, None, |i, row| {
+            assert_eq!(count, i);
+            count += 1;
+            row.fill(i as f32);
+            Ok(())
+        })?;
+        assert_eq!(count, n);
+        writer.finish()?;
+        let folder = crate::container_v2::Folder::open(&out)?;
+        let shard = folder.load(0)?;
+        let data = shard.part("token_embd.weight", "data").unwrap();
+        assert_eq!(data.len(), n * k * 4);
+        assert_eq!(data.last_chunk(), Some(&((n - 1) as f32).to_le_bytes()));
+        Ok(())
+    }
     fn fixture() -> Vec<f32> {
         let mut seed = 17u32;
         (0..2048)
@@ -877,6 +1271,9 @@ mod tests {
         let data: Vec<_> = fixture().into_iter().flat_map(f32::to_le_bytes).collect();
         for name in [
             "norm",
+            "selector_predecessor",
+            "selector_successor",
+            "conv_base",
             "router",
             "mtp.proj",
             "model.embed_tokens",
@@ -895,6 +1292,9 @@ mod tests {
         assert_eq!(f.shard_for("model.experts.12.router"), Some(1));
         for name in [
             "norm",
+            "selector_predecessor",
+            "selector_successor",
+            "conv_base",
             "router",
             "mtp.proj",
             "model.embed_tokens",

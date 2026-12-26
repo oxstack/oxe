@@ -60,14 +60,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         println!("{line}");
     }
-    if let Some(line) = snapshot
-        .hardware
-        .engine
-        .throughput
-        .as_ref()
-        .and_then(|t| t.silicon.as_ref())
-        .and_then(w4a8_line)
-    {
+    for line in runtime_lines(&snapshot) {
         println!("{line}");
     }
     if let Some(latin) = snapshot.latin_vocab_only {
@@ -181,6 +174,32 @@ fn accelerator_line(names: &[String]) -> String {
     }
 }
 
+fn runtime_lines(snapshot: &ControlStatus) -> Vec<String> {
+    let hw = &snapshot.hardware;
+    let throughput = hw.engine.throughput.as_ref();
+    let mut runtime = throughput
+        .and_then(|t| t.runtime.clone())
+        .unwrap_or_default();
+    // The silicon snapshot counts admitted mirrors. The runtime counter
+    // counts successful dispatches and can still be zero after strict work.
+    let admission = throughput.and_then(|t| t.silicon.as_ref()).and_then(|s| {
+        let layers = s["w4a8_layers"].as_u64()?;
+        let total = s["total_layers"].as_u64()?;
+        let tail = s["cpu_tail_layers"].as_u64()?;
+        let mut line = format!("MoE layers  {layers}/{total} W4A8 prepared · CPU tail {tail}");
+        if let Some(moe) = runtime.moe.take() {
+            line.push_str(&format!(" · {} used since load", moe.w4a8_layers));
+        }
+        Some(line)
+    });
+    let mut lines = runtime.lines();
+    lines.extend(admission);
+    if let Some(event) = hw.desktop_reclaim {
+        lines.push(event.to_string());
+    }
+    lines
+}
+
 fn status_line(snapshot: &ControlStatus) -> String {
     format!(
         "{:?}  {}",
@@ -191,15 +210,6 @@ fn status_line(snapshot: &ControlStatus) -> String {
 
 fn rate(value: Option<f64>) -> String {
     value.map_or_else(|| "—".into(), |rate| format!("{rate:.1} tok/s"))
-}
-
-fn w4a8_line(silicon: &Value) -> Option<String> {
-    let layers = silicon["w4a8_layers"].as_u64()?;
-    let total = silicon["total_layers"].as_u64()?;
-    let tail = silicon["cpu_tail_layers"].as_u64()?;
-    Some(format!(
-        "W4A8 MoE  {layers}/{total} layers prepared · CPU tail {tail}"
-    ))
 }
 
 fn throughput_line(throughput: &ThroughputTelemetry) -> Option<String> {
@@ -266,11 +276,13 @@ fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
                 .throughput
                 .as_ref()
                 .and_then(throughput_line);
-            match (tty, throughput) {
-                (true, Some(throughput)) => writeln!(out, "\x1b[2J\x1b[H{line}\n{throughput}"),
-                (true, None) => writeln!(out, "\x1b[2J\x1b[H{line}"),
-                (false, Some(throughput)) => writeln!(out, "{line}  ·  {throughput}"),
-                (false, None) => writeln!(out, "{line}"),
+            let mut lines = vec![line];
+            lines.extend(throughput);
+            lines.extend(runtime_lines(&snapshot));
+            if tty {
+                writeln!(out, "\x1b[2J\x1b[H{}", lines.join("\n"))
+            } else {
+                writeln!(out, "{}", lines.join("  ·  "))
             }
         };
         if let Err(e) = write.and_then(|()| out.flush()) {
@@ -434,16 +446,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn w4a8_layer_counts() {
-        assert_eq!(w4a8_line(&serde_json::json!({})), None);
-        let status = serde_json::json!({"w4a8_layers":24,"total_layers":40,"cpu_tail_layers":16});
-        assert_eq!(
-            w4a8_line(&status).unwrap(),
-            "W4A8 MoE  24/40 layers prepared · CPU tail 16"
-        );
-    }
-
-    #[test]
     fn accelerators_without_live_engine_telemetry() {
         assert_eq!(
             accelerator_line(&["Metal".into(), "Apple Neural Engine".into()]),
@@ -454,6 +456,73 @@ mod tests {
             "Available accelerators · Hexagon CDSP"
         );
         assert_eq!(accelerator_line(&[]), "AI chip status unavailable");
+    }
+
+    #[test]
+    fn human_status_omits_missing_measurements_and_survives_json_round_trip() {
+        let mut value = serde_json::json!({"hardware":{"silicon":"test","os":"linux","available_accelerators":[]},
+            "state":"Ready","active_requests":0,"queued_requests":0});
+        let old: ControlStatus = serde_json::from_value(value.clone()).unwrap();
+        assert!(runtime_lines(&old).is_empty());
+        assert!(serde_json::to_value(old).unwrap()["hardware"]
+            .get("desktop_reclaim")
+            .is_none());
+        value["hardware"]["throughput"] = serde_json::json!({"phase":"idle","active_requests":0,
+            "prompt_tokens":0,"prompt_total":0,"cached_tokens":0,"generated_tokens":0,
+            "runtime":{"cascade":{"tool_sam":{"proposed":4,"accepted":3}},
+            "experts":{"resident":256,"total":256,"all_warm":40,"layers":40},
+            "moe":{"w4a8_layers":30,"native_cpu_layers":10},
+            "ttft":{"last_ms":72,"ema_ms":60},"first_tool_call":{"last_ms":121,"ema_ms":134},
+            "batch":{"active":0,"peak":8}}});
+        value["hardware"]["desktop_reclaim"] = serde_json::json!({"freed_mib":2890,"before_mib":23000,
+            "after_mib":25890,"elapsed_ms":1020,"oxe_swap_bytes":0});
+        let snapshot: ControlStatus = serde_json::from_value(value).unwrap();
+        let text = runtime_lines(&snapshot).join("\n");
+        for field in [
+            "256/256",
+            "40/40",
+            "30 W4A8",
+            "10 native/CPU",
+            "ToolSam  3/4 accepted (75.0%)",
+            "72 ms",
+            "EMA 60 ms",
+            "121 ms",
+            "EMA 134 ms",
+            "B=0",
+            "peak 8",
+            "2890 MiB",
+            "23000 → 25890",
+            "1020 ms",
+            "swap=0",
+        ] {
+            assert!(text.contains(field), "{field} missing from {text}");
+        }
+        let json = serde_json::to_value(snapshot).unwrap();
+        let cascade = &json["hardware"]["throughput"]["runtime"]["cascade"];
+        assert_eq!(cascade["tool_sam"]["rate"], 0.75);
+        assert!(cascade.get("mtp").is_none());
+    }
+
+    #[test]
+    fn status_distinguishes_w4a8_admission_from_observed_dispatch() {
+        for layers in [0, 24, 40] {
+            let snapshot: ControlStatus = serde_json::from_value(serde_json::json!({
+                "state":"Ready","active_requests":0,"queued_requests":0,
+                "hardware":{"silicon":"test","os":"linux","available_accelerators":[],
+                    "throughput":{"phase":"idle","active_requests":0,"prompt_tokens":0,
+                    "prompt_total":0,"cached_tokens":0,"generated_tokens":0,
+                    "silicon":{"w4a8_layers":layers,"total_layers":40,"cpu_tail_layers":40-layers},
+                    "runtime":{"moe":{"w4a8_layers":0,"native_cpu_layers":40}}}}
+            }))
+            .unwrap();
+            assert_eq!(
+                runtime_lines(&snapshot),
+                vec![format!(
+                    "MoE layers  {layers}/40 W4A8 prepared · CPU tail {} · 0 used since load",
+                    40 - layers
+                )]
+            );
+        }
     }
 
     #[test]

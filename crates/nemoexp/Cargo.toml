@@ -43,6 +43,7 @@ crc32fast = "1.5"
 cc = "1"
 
 [dev-dependencies]
+fitq = { path = "../fitq", features = ["testkit"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 model = { path = "../model" }
 

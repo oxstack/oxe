@@ -249,7 +249,6 @@ const KNOWN: &[(&str, Kind)] = &[
                 .ok_or_else(|| "expected a concrete IP:port".into())
         }),
     ),
-    ("OXE_FITQ_TURBO_PREFILL", Kind::Bool01),
     ("OXE_FITQ_WY", Kind::Bool01),
     ("OXE_FITQ_Q8_ATTN", Kind::Bool01),
     ("OXE_FITQ_SPLIT_FQ6", Kind::Bool01),

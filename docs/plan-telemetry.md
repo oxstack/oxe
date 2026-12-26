@@ -44,6 +44,28 @@ weight read or draft means no separate span was measured. Run
 `cargo test --release -p oxe-core --test record_step -- --nocapture`
 to measure the producer independently of engine computation.
 
+### Runtime measurements
+
+`oxe status`, `oxe status --watch` and the Arcade Home screen use the same
+measurements. In `oxe status --json` and the control event stream, look under
+`hardware.throughput.runtime`. The worker and supervisor health and status
+endpoints use `throughput.runtime`. An absent measurement means the worker
+has no sample or does not report that metric.
+
+| Field | Meaning |
+| --- | --- |
+| `experts` | Minimum READY slots across Qwen4 layers (`resident`) out of `total` experts per layer. `all_warm` counts fully warmed layers out of `layers`. The older `expert_slots_per_layer` reports allocated capacity. |
+| `moe` | `w4a8_layers` counts distinct routed layers that have completed a W4A8 wave since load. `native_cpu_layers` counts the remaining MoE layers. A covered layer can also run native or CPU work. |
+| `cascade` | Per-stage verified draft tokens since worker start. Each observed stage (`sam`, `tool_sam`, `dflash2`, `mtp`) reports `accepted`, `proposed` and their ratio `rate` from 0 to 1. |
+| `batch` | `active` counts sequences in the current continuous batch round and `peak` is the high-water mark. Queued requests and extra speculative rows do not increase width. |
+| `ttft`, `first_tool_call` | Milliseconds from request parameter parsing to the first generated token or first parsed tool call. Streaming counts the first tool delta or final parser flush. A buffered call becomes visible when the complete response is parsed. `last_ms` is the latest sample and `ema_ms` gives each new sample 20% weight. |
+
+The supervisor keeps the last Linux desktop reclaim across model unloads.
+`hardware.desktop_reclaim` in control status (or `desktop_reclaim` on supervisor
+health and status) reports `before_mib` and `after_mib` for MemAvailable,
+the observed increase `freed_mib`, `elapsed_ms` and measured `oxe_swap_bytes`.
+Concurrent desktop activity can change MemAvailable during the sample.
+
 ## Idle cache and Mesh
 
 Idle packing targets the first eligible Q4_K tensor, up to 64 complete

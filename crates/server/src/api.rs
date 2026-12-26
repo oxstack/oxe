@@ -181,6 +181,7 @@ const MAX_STOP_BYTES: usize = 1024;
 pub fn gen_params(body: &Json, chat: bool) -> Result<GenParams, String> {
     let d = SamplingParams::default();
     let mut p = GenParams::default();
+    p.request_timing = Some(std::sync::Arc::new(crate::generate::RequestTiming::start()));
     p.n_predict = num(
         body,
         &["n_predict", "max_completion_tokens", "max_tokens"],

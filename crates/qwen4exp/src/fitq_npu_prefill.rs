@@ -23,8 +23,11 @@ fn shape(p: &Projection<'_>, tokens: usize) -> Result<Shape> {
     }
     let code = match plan.code {
         CodeId::T1p5 => Code::T1p5,
+        CodeId::Fq2 => Code::Fq2,
         CodeId::Fq2p5 => Code::Fq2p5,
+        CodeId::Fq3 => Code::Fq3,
         CodeId::Fq3p5 => Code::Fq3p5,
+        CodeId::Fq4 => Code::Fq4,
         CodeId::Fq6 => Code::Fq6,
         _ => return Err(unsupported()),
     };
@@ -235,7 +238,15 @@ mod tests {
     use fitq::{cpu::Backend, descriptor::MatrixPlan};
     use oxn::fitq::Output;
     fn parity(stage: &mut Staging<'_>) {
-        for code in [CodeId::T1p5, CodeId::Fq2p5, CodeId::Fq3p5, CodeId::Fq6] {
+        for code in [
+            CodeId::T1p5,
+            CodeId::Fq2,
+            CodeId::Fq2p5,
+            CodeId::Fq3,
+            CodeId::Fq3p5,
+            CodeId::Fq4,
+            CodeId::Fq6,
+        ] {
             // A unit of two makes the CPU output the exact doubled centred integer dot.
             let plan = MatrixPlan {
                 code,
@@ -253,6 +264,10 @@ mod tests {
                 scales: &[1.; 128],
                 out_signs: None,
             };
+            let eligible = shape(&p, 17).unwrap();
+            assert_eq!(eligible.m, 64);
+            assert_eq!(eligible.code as usize * 16, code.spec().tile_bytes);
+            assert!(shape(&p, UBATCH + 1).is_err());
             let mut a = Vec::new();
             let mut q = Vec::new();
             for r in 0..64 {

@@ -2151,6 +2151,12 @@ fn fitq_advertise_round_trip_preserves_legacy_fields() {
     let state = read_local(f.listen, editor);
     let row = &state["models"][0];
     assert_eq!(row["format"], "fitq2");
+    for (uri, key) in [("/v1/models", "data"), ("/_control/v1/models", "installed")] {
+        let route = &read_local(f.listen, uri)[key][0];
+        assert_eq!(route["format"], "fitq2");
+        assert_eq!(route["residency_mode"], "resident");
+        assert_eq!(route["resident_weight_bytes"], 16384);
+    }
     assert_eq!(row["active_bytes"], 16384);
     assert_eq!(row["disk_bytes"], 16384);
     assert_eq!(row["residency_mode"], "resident");

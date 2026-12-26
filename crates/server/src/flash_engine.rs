@@ -142,6 +142,11 @@ impl FlashSpec {
             sam.extend(anchor);
             sam.extend_slice(&out[..m - 1]);
         }
+        if copy {
+            crate::telemetry::sam(proposals.len() as u64, (m - 1) as u64);
+        } else {
+            crate::telemetry::mtp(proposals.len() as u64, (m - 1) as u64);
+        }
         self.drafted += proposals.len() as u64;
         self.accepted += (m - 1) as u64;
         self.streak = if copy && m == toks.len() {
