@@ -505,6 +505,7 @@ pub fn parse_request(body: &Json) -> Result<PreparedResponses, Reply> {
 
     let mut registry = ToolRegistry::default();
     if let Some(tools) = obj.get("tools").and_then(Json::as_array) {
+        // Use the names and schemas the model will see, including custom tools and namespaces.
         let mut out_tools = Vec::new();
         for t in tools {
             translate_tool(t, &mut out_tools, &mut registry, None);
@@ -1513,6 +1514,19 @@ mod tests {
         assert_eq!(tools[0]["function"]["name"], "exec_command");
         assert_eq!(tools[1]["function"]["name"], "mcp_ns.ping");
         assert_eq!(prep.chat_body["max_tokens"], 256);
+    }
+
+    #[test]
+    fn translated_namespaced_custom_tool_supplies_a_draft_schema() {
+        let request = json!({"input":"edit a file","tools":[{"type":"namespace","name":"editor",
+            "tools":[{"type":"custom","name":"patch","description":"Apply an edit"}]}]});
+        let prepared = parse_request(&request).ok().unwrap();
+        let params = api::gen_params(&prepared.chat_body, true).unwrap();
+        let templates = params.tool_templates.unwrap();
+        assert!(templates
+            .iter()
+            .any(|t| t == "{\"name\":\"editor.patch\",\"arguments\":{\"input\":\""));
+        assert!(templates.iter().all(|t| !t.contains("Apply an edit")));
     }
 
     #[test]

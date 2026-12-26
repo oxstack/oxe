@@ -5092,8 +5092,6 @@ impl<E: Engine> Worker<E> {
                 && p.spec_depth != Some(0)
                 && !prefill_only
                 && !self.compiler_oracle
-                && !p.tool_escape_sam
-                && p.tool_templates.is_none()
                 && p.thinking_budget.is_none()
                 && p.forced_tool.is_none()
                 && self.engine.linear_capable())
@@ -5447,11 +5445,11 @@ impl<E: Engine> Worker<E> {
         let n_ctx = self.engine.n_ctx();
         let diag = run.diag;
         if run.n_decoded == 0
+            && !run.prefill_only
             && (p.tool_escape_sam || p.tool_templates.is_some())
             && run.fast
-            && !p.fast_mode.is_fast()
             && run.max_d > 0
-            && run.thinking_budget.is_none()
+            && p.spec_depth != Some(0)
             && run.forced_tool.is_none()
             && self.engine.linear_capable()
         {
@@ -5866,10 +5864,36 @@ impl<E: Engine> Worker<E> {
                         && run.forced_tool.is_none();
                     let mut linear = None;
                     let mut series_trial = None;
+                    if popped.is_none() && depth > 0 {
+                        if let Some(tool) = &mut run.tool_sam {
+                            let cap = depth
+                                .min(self.engine.linear_draft_limit())
+                                .min(n_ctx.saturating_sub(self.engine.n_past() + 1))
+                                .min(
+                                    usize::try_from(p.n_predict)
+                                        .unwrap_or(usize::MAX)
+                                        .saturating_sub(run.n_decoded),
+                                )
+                                .min(24);
+                            if let Some(block) = tool.propose(&run.tokens, cap) {
+                                // Even in a relaxed request, tool proposals use strict
+                                // target verification. Keep the request's KV taint and
+                                // restore its decode controls before the next round.
+                                if controls.is_fast() {
+                                    self.engine.set_decode_mode(FastMode::Strict);
+                                }
+                                linear = self.engine.decode_linear(block, false)?;
+                                if controls.is_fast() {
+                                    self.engine
+                                        .select_decode_mode(controls, run.copy_until > 0)?;
+                                }
+                            }
+                        }
+                    }
                     if let Some(series) = run
                         .series
                         .as_mut()
-                        .filter(|_| depth > 0 && popped.is_none())
+                        .filter(|_| linear.is_none() && depth > 0 && popped.is_none())
                     {
                         let left = usize::try_from(p.n_predict)
                             .unwrap_or(usize::MAX)
@@ -5893,7 +5917,7 @@ impl<E: Engine> Worker<E> {
                             series_trial = Some((start, crate::series::Trial::Copy));
                         }
                     }
-                    if popped.is_none() && depth > 0 {
+                    if linear.is_none() && popped.is_none() && depth > 0 {
                         if let Some(o) = &mut run.oracle {
                             let cap = depth.min(n_ctx.saturating_sub(self.engine.n_past() + 1));
                             if let Some(block) = o.block(tok, t, cap) {
@@ -6007,22 +6031,6 @@ impl<E: Engine> Worker<E> {
                                 )?;
                             }
                             let mut trial = None;
-                            if verified.is_none() {
-                                if let Some(tool) = &mut run.tool_sam {
-                                    let room = n_ctx
-                                        .saturating_sub(self.engine.n_past())
-                                        .saturating_sub(1);
-                                    let left = usize::try_from(p.n_predict)
-                                        .unwrap_or(usize::MAX)
-                                        .saturating_sub(run.n_decoded);
-                                    if let Some(block) = tool.propose(
-                                        &run.tokens,
-                                        run.adaptive.cap(room.min(left).min(24)),
-                                    ) {
-                                        verified = self.engine.decode_linear(block, false)?;
-                                    }
-                                }
-                            }
                             if let Some(look) = run.triple.as_mut().filter(|_| verified.is_none()) {
                                 let pos = self.engine.n_past();
                                 let room = n_ctx.saturating_sub(pos);

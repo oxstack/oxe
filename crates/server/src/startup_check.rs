@@ -162,6 +162,8 @@ enum Kind {
     Mask(u32),
     /// "0" or "1"
     Bool01,
+    /// A default-on switch with numeric and word forms.
+    BoolDefaultOn,
     /// one of these words (trimmed, lower case)
     Word(&'static [&'static str]),
     /// checked by a function (the engine's own parser); the error text is the function's reason
@@ -300,7 +302,6 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SHADOW_STRICT", Kind::Word(&["off", "auto", "on"])),
     ("OXE_SHARED_VERIFY", Kind::Word(&["off", "auto", "on"])),
     ("OXE_ELASTIC_MEM", Kind::Word(&["off", "auto", "on"])),
-    ("OXE_DESKTOP_RECLAIM", Kind::Word(&["auto", "on", "off"])),
     ("OXE_ADAPTIVE_DRAFTER", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING", Kind::Word(&["off", "auto", "on"])),
     ("OXE_HOT_REWIND_RING_MB", Kind::Uint(0, 2048)),
@@ -774,8 +775,8 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_SAM_TREE_MIN_MATCH", Kind::Any),
     ("OXE_VK_ZEROCOPY", Kind::Any),
     ("OXE_W4A8_HOST_BANK_MB", Kind::Any),
-    ("OXE_TOOL_ESCAPE_SAM", Kind::Bool01),
-    ("OXE_TOOL_SCHEMA_SPEC", Kind::Bool01),
+    ("OXE_TOOL_ESCAPE_SAM", Kind::BoolDefaultOn),
+    ("OXE_TOOL_SCHEMA_SPEC", Kind::BoolDefaultOn),
     ("OXE_COMPILER_ORACLE", Kind::Bool01),
     ("OXE_FUTURE_TURN", Kind::Bool01),
     ("OXE_FUTURE_TURN_ROOT", Kind::Any),
@@ -966,6 +967,7 @@ const KNOWN: &[(&str, Kind)] = &[
 const LOCAL: &[&str] = &[
     "OXE_ASM_KERNELS",
     "OXE_AUDIO_EXCLUSIVE",
+    "OXE_DESKTOP_RECLAIM",
     "OXE_CHANNEL",
     "OXE_CLANG_THINLTO",
     "OXE_CLUSTER_GATE_URL",
@@ -1146,7 +1148,7 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
                 | "OXE_NEMO_ONLINE_DISTILL"
                 | "OXE_QWEN4_ONLINE_DISTILL"
         )
-        && !matches!(kind, Kind::Any | Kind::Bool01)
+        && !matches!(kind, Kind::Any | Kind::Bool01 | Kind::BoolDefaultOn)
     {
         return Ok(J::String("default".into()));
     }
@@ -1183,6 +1185,9 @@ fn check_one(name: &str, kind: Kind, v: &str) -> Result<serde_json::Value, Strin
             "1" => Ok(J::Bool(true)),
             _ => Err(format!("{name}={v:?}: 0 or 1")),
         },
+        Kind::BoolDefaultOn => crate::tool_sam::switch(t)
+            .map(J::Bool)
+            .ok_or_else(|| format!("{name}={v:?}: expected 0, 1, off, on, false or true")),
         Kind::Word(ws) => {
             let l = t.to_ascii_lowercase();
             if ws.contains(&l.as_str()) {
@@ -1441,8 +1446,6 @@ fn nano_spec_ahead_and_tool_switches() {
         "OXE_NEMO_KV_FP8",
         "OXE_SNAPSHOT_DELTA_ZSTD",
         "OXE_NEMO_FLEET_SPEC_AHEAD",
-        "OXE_TOOL_ESCAPE_SAM",
-        "OXE_TOOL_SCHEMA_SPEC",
     ] {
         let check = |v: &str| check_env(&[(key.into(), v.into())]);
         for (value, enabled) in [("0", false), ("1", true), (" 1 ", true)] {
@@ -1451,6 +1454,21 @@ fn nano_spec_ahead_and_tool_switches() {
         for value in ["", "2", "true"] {
             assert_eq!(check(value).errors.len(), 1);
         }
+    }
+    for key in ["OXE_TOOL_ESCAPE_SAM", "OXE_TOOL_SCHEMA_SPEC"] {
+        let check = |v: &str| check_env(&[(key.into(), v.into())]);
+        for (value, enabled) in [
+            ("", true),
+            (" 1 ", true),
+            ("on", true),
+            ("true", true),
+            ("0", false),
+            (" OFF ", false),
+            ("false", false),
+        ] {
+            assert_eq!(check(value).effective[key]["effective"], enabled);
+        }
+        assert_eq!(check("2").errors.len(), 1);
     }
     for (v, want) in [
         ("off", "off"),
