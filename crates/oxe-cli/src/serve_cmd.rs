@@ -2846,6 +2846,8 @@ impl Host {
             return Err("mesh credentials cannot be set in the catalog".into());
         }
         base_environment.extend(cfg.environment.clone());
+        // Desktop reclaim is configured in the launcher's own environment.
+        base_environment.remove("OXE_DESKTOP_RECLAIM");
         for (switch, save, path, pack) in [
             (
                 "OXE_NEMO_ONLINE_DISTILL",
@@ -5176,13 +5178,18 @@ margin_bytes = 1
     }
     #[test]
     fn documented_runtime_environment_survives_scrubbing() {
-        let host = super::Host::with_child_env(long_context_config(), None, |key| {
+        let mut cfg = long_context_config();
+        cfg.environment
+            .insert("OXE_DESKTOP_RECLAIM".into(), "off".into());
+        let host = super::Host::with_child_env(cfg, None, |key| {
             (key.starts_with("OX")
                 || matches!(key, "FASTRPC_LIB" | "DSP_LIBRARY_PATH" | "SSH_AUTH_SOCK"))
             .then(|| format!("value-{key}"))
         })
         .unwrap();
         let env = &host.models["demo"].config.environment;
+        assert!(!host.base_environment.contains_key("OXE_DESKTOP_RECLAIM"));
+        assert!(!env.contains_key(std::ffi::OsStr::new("OXE_DESKTOP_RECLAIM")));
         for key in ["FASTRPC_LIB", "DSP_LIBRARY_PATH", "OXF_IO"] {
             let value = format!("value-{key}");
             assert_eq!(host.base_environment.get(key), Some(&value), "{key}");
