@@ -462,7 +462,14 @@ impl OxeArcadeView {
                 card = card.child(
                     row()
                         .flex_wrap()
-                        .child(badge(p, opt_ins::COMPACT_FOLDER))
+                        .child(badge(
+                            p,
+                            if f.format == "fitq2" {
+                                "FITQ 2.0"
+                            } else {
+                                opt_ins::COMPACT_FOLDER
+                            },
+                        ))
                         .child(label(weight_sizes(f), p.secondary)),
                 );
                 if f.residency_mode == "streamed-experts" {

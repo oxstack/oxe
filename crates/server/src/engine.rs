@@ -309,6 +309,11 @@ pub trait Engine: Send + 'static {
     fn resident_append(&self, _remaining: usize) -> Option<usize> {
         None
     }
+    /// Can this prefix be extended with the same arithmetic as a cold prompt?
+    /// Some accelerators select different kernels at batch boundaries.
+    fn can_extend_prefix(&self, _prompt_len: usize) -> bool {
+        true
+    }
     /// Maximum prompt rows between cancellation checks.
     fn prefill_limit(&self) -> usize {
         usize::MAX

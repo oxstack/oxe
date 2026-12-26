@@ -43,6 +43,7 @@ oxn = { path = "../oxn" }
 flate2 = "1"
 
 [dev-dependencies]
+fitq = { path = "../fitq", features = ["testkit"] }
 oxe-speculator = {path="../oxe-speculator"}
 tokenizer = { path = "../tokenizer" }
 

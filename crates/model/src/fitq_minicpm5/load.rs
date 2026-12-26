@@ -160,7 +160,22 @@ impl Checkpoint {
             .values()
             .filter(|r| r["kind"] != "signs")
             .count();
-        ensure(count == 3 + 6 * g.layers + 3 + (g.layers - 1) * (2 + 3 * (g.experts + 1)))?;
+        let mtp = if root["tensors"].get("mtp.proj.weight").is_some() {
+            Some(
+                self.exact("mtp.proj.weight", &[g.hidden, 2 * g.hidden])?
+                    .row(0, 2 * g.hidden * g.hidden)?,
+            )
+        } else {
+            None
+        };
+        ensure(
+            count
+                == usize::from(mtp.is_some())
+                    + 3
+                    + 6 * g.layers
+                    + 3
+                    + (g.layers - 1) * (2 + 3 * (g.experts + 1)),
+        )?;
         let d = g.hidden;
         let q = g.heads * HEAD;
         let kv = g.kv * HEAD;
@@ -208,6 +223,7 @@ impl Checkpoint {
             });
         }
         Ok(Weights {
+            mtp,
             embedding,
             head,
             norm,
@@ -279,6 +295,7 @@ pub(super) struct Layer<'a> {
     pub start: usize,
 }
 pub(super) struct Weights<'a> {
+    pub mtp: Option<Vec<f32>>,
     pub embedding: Exact<'a>,
     pub head: Matrix<'a>,
     pub norm: Vec<f32>,

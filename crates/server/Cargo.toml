@@ -55,6 +55,7 @@ toml_edit = "0.25"
 oxe-metal = { path = "../metal" }
 
 [dev-dependencies]
+fitq = { path = "../fitq", features = ["testkit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 tokio = { version = "1.54.1", features = ["test-util"] }
 nemoexp = { path = "../nemoexp", features = ["testkit"] }

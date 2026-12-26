@@ -688,6 +688,53 @@ fn fitq2_uses_native_mtp_unless_disabled_and_ignores_external_draft() {
 }
 
 #[test]
+fn fitq2_explicit_companion_is_paired_and_budgeted() {
+    let home = Home::new();
+    let target = home.0.join("target");
+    fs::create_dir(&target).unwrap();
+    let (manifest, shard) = fitq::grouped("target", "core");
+    fs::write(target.join("fitq_manifest.json"), manifest).unwrap();
+    fs::write(target.join("core.safetensors"), shard).unwrap();
+    let draft = home.0.join("draft");
+    let hash = format!("{:x}", Sha256::digest(b"{}"));
+    ::fitq::pack::draft_fixture(&draft, 128, false, &hash).unwrap();
+    let result = home
+        .cli()
+        .args(FIXTURE_ADMISSION)
+        .arg(&target)
+        .arg("--draft-model")
+        .arg(&draft)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["speculative"], true);
+    assert!(report["model"]["draft_bytes"].as_u64().unwrap() > 0);
+    let args = report["arguments"].as_array().unwrap();
+    assert!(args
+        .windows(2)
+        .any(|a| a == [json!("--draft-model"), json!(draft.canonicalize().unwrap())]));
+    assert!(args
+        .windows(2)
+        .any(|a| a == [json!("--spec-type"), json!("draft-dflash2")]));
+    let wrong = home.0.join("wrong");
+    ::fitq::pack::draft_fixture(&wrong, 128, false, &"b".repeat(64)).unwrap();
+    let result = home
+        .cli()
+        .args(FIXTURE_ADMISSION)
+        .arg(&target)
+        .arg("--draft-model")
+        .arg(&wrong)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+}
+
+#[test]
 fn fitq_published_model_identity_and_tables_are_not_resident() {
     let home = Home::new();
     let (manifest, shard) = fitq::grouped("target", "tables");

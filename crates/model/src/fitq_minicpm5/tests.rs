@@ -252,6 +252,9 @@ mod aarch64 {
         }
         fn write(mut self, path: &Path, g: Geometry) {
             self.tensors(g);
+            if self.v2 && g.hidden == MINI.hidden {
+                self.exact("mtp.proj.weight", vec![g.hidden, 2 * g.hidden], true);
+            }
             let v2 = self.v2;
             let snapshot = if v2 { "2.0" } else { "1.0" };
             let mut root = json!({"format":"FITQ","version":if v2{2}else{1},"tensors":{},"meta":{"snapshot":snapshot,"names":{"head":"lm_head","embedding":"model.embed_tokens","experts":"experts","layers":"model.layers"},"tensor_sha256":{}}});
@@ -458,10 +461,46 @@ mod aarch64 {
         let checkpoint = checkpoint?;
         assert!(checkpoint.bind(MODEL).is_err());
 
-        for mode in [KvQuant::Q8_0, KvQuant::Q4_0] {
+        if v2 {
+            for external in [false, true] {
+                let mut engine = Engine::bind_mode(&checkpoint, MINI, 32, None, KvQuant::F32)?;
+                let tmp = tempfile::tempdir()?;
+                if external {
+                    let dir = tmp.path().join("companion");
+                    fitq::pack::draft_fixture(&dir, MINI.hidden, false, &"a".repeat(64))?;
+                    engine.attach_dflash(fitq::dflash::DFlash2::open(&dir, 32, 1 << 30)?, 3)?;
+                } else {
+                    engine.enable_mtp(1 << 20)?;
+                }
+                engine.prefill(&[3, 6, 7], &mut Prefill::Cpu)?;
+                let mut state = vec![];
+                engine.transfer_state(fitq::state::Transfer::Save(&mut state), 3)?;
+                let ids = engine.speculative(4, 3)?;
+                engine.rewind(3, None)?;
+                let mut id = 4;
+                for &next in &ids {
+                    assert_eq!(
+                        next,
+                        verify(&engine.decode(id)?, 0., Proposal::None, || unreachable!())?.token
+                    );
+                    id = next;
+                }
+                engine.transfer_state(fitq::state::Transfer::Load(&state), 3)?;
+                assert_eq!(engine.speculative(4, 3)?, ids);
+            }
+        }
+        for mode in [KvQuant::F32, KvQuant::Q8_0, KvQuant::Q4_0] {
             let mut engine = Engine::bind_mode(&checkpoint, MINI, 80, None, mode)?;
             let prompt = [3; 65];
             let last = engine.prefill(&prompt, &mut Prefill::Cpu)?;
+            let mut state = vec![];
+            engine.transfer_state(fitq::state::Transfer::Save(&mut state), prompt.len())?;
+            assert_eq!(state.len(), engine.state_layout().bytes(prompt.len()));
+            let next = engine.decode(4)?;
+            engine.rewind(0, None)?;
+            engine.decode(6)?;
+            engine.transfer_state(fitq::state::Transfer::Load(&state), prompt.len())?;
+            equal(&next, &engine.decode(4)?);
             assert!(engine.set_qfloat(true).is_err());
             engine.rewind(0, None)?;
             for &id in &prompt[..64] {

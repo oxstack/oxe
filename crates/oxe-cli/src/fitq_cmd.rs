@@ -6,7 +6,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[cfg(test)]
 fn pack(path: &Path, hessian: Option<&Path>, out: &Path, gate: Option<f64>) -> Result<()> {
-    pack_budget(path, hessian, out, gate, None)
+    pack_budget(path, hessian, out, gate, None, false)
 }
 pub fn pack_budget(
     path: &Path,
@@ -14,6 +14,7 @@ pub fn pack_budget(
     out: &Path,
     gate: Option<f64>,
     budget: Option<fitq::rco::Budget>,
+    output_rotation: bool,
 ) -> Result<()> {
     let overlay = out.extension().is_some_and(|s| s == "fitq2");
     if overlay && budget.is_some() {
@@ -29,7 +30,13 @@ pub fn pack_budget(
         if gate.is_some() {
             return Err("sidecars require GGUF".into());
         }
-        return Ok(fitq::pack::pack_budget(path, hessian, out, budget)?);
+        return Ok(fitq::pack::pack_options(
+            path,
+            hessian,
+            out,
+            budget,
+            output_rotation,
+        )?);
     }
     let g = Gguf::open(path)?;
     let mut hasher = Sha256::new();
@@ -45,8 +52,43 @@ pub fn pack_budget(
         })
         .transpose()?;
     let mut writer = fitq::pack::Writer::new(out)?;
+    writer.output_rotation(output_rotation);
     if let Some(db) = gate {
         writer.sidecar(&digest, db)?;
+    } else if matches!(g.header.architecture(), Some("dflash" | "dflash2")) {
+        use gguf::Value;
+        use serde_json::json;
+        let target = g
+            .header
+            .get("dflash.config_sha256")
+            .or_else(|| g.header.get("dflash.target_config_sha256"))
+            .and_then(Value::as_str)
+            .ok_or("DFlash2 requires a target config SHA-256")?;
+        let mut config = json!({});
+        for (key, value) in &g.header.metadata {
+            let key = match key.as_str() {
+                "tokenizer.ggml.mask_token_id" => "mask_token_id",
+                key => {
+                    let Some(k) = key.strip_prefix("dflash.") else {
+                        continue;
+                    };
+                    k
+                }
+            };
+            config[key] = match (key, value) {
+                ("target_layers", Value::Array(a)) => json!(a
+                    .iter()
+                    .map(Value::as_u64)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or("invalid DFlash2 tap")?),
+                ("target_feature", Value::Str(v)) => json!(v),
+                ("attention.causal", Value::Bool(b)) => json!(b),
+                (_, v) if v.as_u64().is_some() => json!(v.as_u64()),
+                (_, v) if v.as_f64().is_some() => json!(v.as_f64()),
+                _ => continue,
+            };
+        }
+        writer.dflash(config, target)?;
     } else {
         writer.checkpoint(path, g.header.architecture())?;
     }
@@ -109,9 +151,7 @@ pub fn pack_budget(
                     && (!matches!(t.ty.0,0..=3|6..=8|10..=15|20|23|30)
                         || !n.is_multiple_of(16)
                         || !k.is_multiple_of(128)
-                        || k > 131072
-                        || n.checked_mul(k).is_none_or(|v| v > 1 << 26)
-                        || data.len() > 256 << 20)
+                        || k > 131072)
                 {
                     writer.original(&name)?;
                     continue;
@@ -121,26 +161,24 @@ pub fn pack_budget(
                         writer.tensor(&name, t.ty.info().unwrap().0, vec![n, k], data, h)?
                     }
                     _ => {
-                        let count = n
-                            .checked_mul(k)
-                            .filter(|&v| v <= 1 << 26)
-                            .ok_or("quantized matrix exceeds conversion budget")?;
-                        let mut raw = Vec::with_capacity(count * 4);
-                        for row in data.chunks_exact(stride) {
+                        writer.tensor_rows(&name, n, k, h, |i, decoded| {
+                            let row = &data[i * stride..][..stride];
                             #[cfg(target_arch = "aarch64")]
                             if let Some(q) = model::desc::qtype(t.ty).filter(|q| q.row_major()) {
-                                let mut decoded = vec![0.; k];
-                                kernels_sys::dequantize_row(q, row, &mut decoded);
-                                raw.extend(decoded.into_iter().flat_map(f32::to_le_bytes));
-                                continue;
+                                if !k.is_multiple_of(q.qk()) || q.row_bytes(k) != row.len() {
+                                    return Err(std::io::Error::other("invalid quantized row"));
+                                }
+                                kernels_sys::dequantize_row(q, row, decoded);
+                                return Ok(());
                             }
-                            raw.extend(
-                                oxe2::decode_row(t.ty.0, k, row)?
-                                    .into_iter()
-                                    .flat_map(f32::to_le_bytes),
-                            );
-                        }
-                        writer.tensor(&name, "F32", vec![n, k], &raw, h)?;
+                            let values = oxe2::decode_row(t.ty.0, k, row)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            if values.len() != k {
+                                return Err(std::io::Error::other("invalid decoded width"));
+                            }
+                            decoded.copy_from_slice(&values);
+                            Ok(())
+                        })?;
                     }
                 }
                 g.release_range(t, i * data.len(), data.len());
@@ -307,5 +345,34 @@ fn gguf_overlay_engine() -> Result<()> {
     assert_eq!(output, run(&mut engine, fast)?);
     assert_eq!(strict, run(&mut engine, FastMode::Strict)?);
     assert_eq!(fitq::counters::scalar_fallbacks(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "large GGUF streaming qualification"]
+fn wide_gguf_rotated_across_old_limit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let source = tmp.path().join("large.gguf");
+    let output = source.with_extension("fitq2");
+    let mut g = model::testkit::GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    g.str("general.architecture", "qwen4_moe");
+    let (k, n) = (2048, 32896);
+    g.tensor("output.weight", &[k, n], GgmlType::Q4_K, 317);
+    g.write(&source);
+    drop(g);
+    pack_budget(&source, None, &output, Some(-100.), None, true)?;
+    let f = fitq::container_v2::Folder::open_with_options(&output, Default::default())?;
+    let name = "output.weight";
+    let matrix = f
+        .mapped(f.shard_for(name).unwrap())
+        .unwrap()
+        .projection(name)?;
+    assert_eq!(matrix.out_signs.unwrap().len(), n as usize / 8);
+    assert_eq!((matrix.plan.k, matrix.plan.n), (k as usize, n as usize));
+    assert_eq!(matrix.weights.len(), matrix.plan.bytes()?);
     Ok(())
 }

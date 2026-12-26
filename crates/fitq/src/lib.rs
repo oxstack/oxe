@@ -6,6 +6,7 @@ pub mod container_v1;
 pub mod container_v2;
 pub mod cpu;
 pub mod descriptor;
+pub mod dflash;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod metal;
 pub mod mmap_vq;
@@ -13,6 +14,7 @@ pub mod pack;
 pub mod rco;
 pub mod reference;
 pub mod rotation;
+pub mod state;
 mod validate;
 pub mod counters {
     use std::sync::atomic::{AtomicU64, Ordering};

@@ -12,6 +12,7 @@ pub(super) struct Route {
     pub bank_bytes: u64,
     pub vision: bool,
     pub fitq_weights: Option<u64>,
+    pub fitq_format: Option<String>,
 }
 
 #[derive(Default)]
@@ -184,13 +185,16 @@ impl Hardware {
             {
                 return Ok(Self {
                     qwen4: target.architecture.starts_with("qwen4"),
-                    npu: caps.npu_available
-                        && caps.npu_fitq_supported
-                        && target.format == "fitq2"
-                        && !m.arguments.iter().any(|a| a == "--streamed-experts"),
+                    npu: caps.npu_available && caps.npu_fitq_supported && target.format == "fitq2",
                     moe: target.experts_bytes > 0 || target.architecture.contains("moe"),
-                    trained: 1_048_576,
-                    // FITQ2 has a fixed mixed 4-bit cache.
+                    trained: if target.native_family()
+                        == Some(oxe_control::checkpoint::NativeFamily::Mini)
+                    {
+                        524288
+                    } else {
+                        1_048_576
+                    },
+                    // Each native graph fixes its KV layout.
                     quant: target.format != "fitq2" && target.ple_bytes == 0,
                     fitq: Some(target),
                     ..Default::default()
@@ -322,12 +326,7 @@ fn configure(m: &mut ModelConfig, launch: LaunchProfile, hw: &Hardware) -> Resul
     let args = &mut m.arguments;
     remove_flags(args, &["--fast-alias", "--no-fast-alias", "--turbo-alias"]);
     launch.configure(args);
-    if hybrid {
-        // Native hybrid prefill cannot run alongside recursive verification.
-        remove_flags(args, &["--spec-type", "--spec-draft-n-max", "--draft-max"]);
-        args.extend(["--spec-type".into(), "none".into()]);
-    }
-    if launch.prefill == PrefillMode::CpuOnly && hw.nemo {
+    if launch.prefill == PrefillMode::CpuOnly && (hw.nemo || hw.fitq.is_some()) {
         args.extend(["--oxe-npu-prefill".into(), "off".into()]);
     }
 
@@ -498,6 +497,7 @@ pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Ro
                         .iter()
                         .any(|a| matches!(a.as_str(), "--mmproj" | "--multimodal")),
                 fitq_weights,
+                fitq_format: hw.fitq.as_ref().map(|c| c.format.clone()),
             });
         }
         if chat {

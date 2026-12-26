@@ -72,7 +72,30 @@ pub fn download_shards(data: &[u8]) -> io::Result<Vec<DownloadShard>> {
     Ok(shards)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeFamily {
+    Qwen,
+    Mini,
+    Nano,
+}
+
 impl Checkpoint {
+    pub fn native_family(&self) -> Option<NativeFamily> {
+        if self.format != "fitq2" || self.dflash2 {
+            return None;
+        }
+        Some(match self.architecture.as_str() {
+            "qwen4_moe" | "Qwen4MoeForCausalLM" => NativeFamily::Qwen,
+            "minicpm5_moe" | "MiniCPM5MoEForCausalLM" => NativeFamily::Mini,
+            "nemotron_h"
+            | "nemotron_h_moe"
+            | "nemochonk"
+            | "nemochonk_nano"
+            | "NemotronHForCausalLM" => NativeFamily::Nano,
+            _ => return None,
+        })
+    }
+
     pub fn matches_draft(&self, draft: &Self) -> bool {
         !self.dflash2
             && draft.dflash2
@@ -196,9 +219,13 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
             if nested.config_sha256.is_none() {
                 return Err(io::Error::other("invalid FITQ model identity"));
             }
+            model.dflash2 |= nested.dflash2;
             model.architecture = nested.architecture;
             model.attention_shape = nested.attention_shape;
             model.config_sha256 = nested.config_sha256;
+        }
+        if model.config_sha256.is_none() && meta["model"]["config_sha256"].is_string() {
+            model.config_sha256 = Checkpoint::new(&meta["model"], "fitq2")?.config_sha256;
         }
         model.a8_block_size = f.a8_block_size();
         for record in meta["shards"].as_array().unwrap() {
@@ -212,6 +239,21 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
                 .checked_add(s.bytes)
                 .ok_or_else(|| io::Error::other("FITQ size overflow"))?;
             model.classify(&s.group, s.bytes)?;
+        }
+        // Converted heads may share the core shard. Count tensor data only,
+        // and keep the full shard resident in MiniCPM5 and Nano admission.
+        let family = model.native_family();
+        if model.mtp_bytes == 0 && matches!(family, Some(NativeFamily::Mini | NativeFamily::Nano)) {
+            for name in f.manifest()["tensors"].as_object().unwrap().keys() {
+                let head = match family {
+                    Some(NativeFamily::Mini) => name == "mtp.proj.weight",
+                    Some(NativeFamily::Nano) => name.starts_with("mtp_") || name.contains(".mtp_"),
+                    _ => false,
+                };
+                if head {
+                    model.classify("mtp", f.tensor_bytes(name)? as u64)?;
+                }
+            }
         }
         return Ok(Some(model));
     }

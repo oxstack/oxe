@@ -130,7 +130,22 @@ mod native {
         assert!(batch.iter().flatten().all(|x| x.is_finite()));
         let draft = model.draft(6).unwrap();
         assert_eq!(draft, model.draft(6).unwrap());
+        let mut state = vec![];
+        model
+            .transfer_state(fitq::state::Transfer::Save(&mut state), tokens.len())
+            .unwrap();
+        assert_eq!(model.state_layout().bytes(tokens.len()), state.len());
         let next = model.decode(6).unwrap();
+        model.reset();
+        model
+            .transfer_state(fitq::state::Transfer::Load(&state), tokens.len())
+            .unwrap();
+        assert_eq!(model.draft(6).unwrap(), draft);
+        let burst = model.speculative(6, 2).unwrap();
+        assert_eq!(burst[0], crate::engine::winner_row(&next));
+        model.rewind_verified(tokens.len(), &[]).unwrap();
+        assert_eq!(model.draft(6).unwrap(), draft);
+        assert_eq!(model.decode(6).unwrap(), next);
         model.reset();
         let rows = tokens.map(|t| model.decode(t).unwrap()).to_vec();
         assert_eq!(bits(&rows), bits(&batch));
@@ -189,6 +204,36 @@ mod native {
         assert_eq!(crate::test_alloc::local_count(), before);
     }
 
+    #[test]
+    fn dflash_rewind_and_state() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = fixture(tmp.path(), 2);
+        let mut model = NemoFitq::load(&path, Resident, 32, 8 << 30, MINI, &BLOCKS)?;
+        let dir = tmp.path().join("companion");
+        fitq::pack::draft_fixture(&dir, MINI.d, true, &"a".repeat(64))?;
+        model.attach_dflash(fitq::dflash::DFlash2::open(&dir, 32, 1 << 30)?, 3)?;
+        model.prefill_last(&[4, 3, 6])?;
+        let mut state = vec![];
+        model.transfer_state(fitq::state::Transfer::Save(&mut state), 3)?;
+        let ids = model.speculative(5, 3)?;
+        model.rewind_verified(3, &[])?;
+        let mut id = 5;
+        for &next in &ids {
+            assert_eq!(next, crate::engine::winner_row(&model.decode(id)?));
+            id = next;
+        }
+        model.transfer_state(fitq::state::Transfer::Load(&state), 3)?;
+        assert_eq!(model.speculative(5, 3)?, ids);
+        // Sampled trim on partial acceptance must keep the verification journal
+        // armed so a subsequent stop/EOG/cancel rewind inside the kept span works.
+        model.transfer_state(fitq::state::Transfer::Load(&state), 3)?;
+        let (scored, rows) = model.score_points(5, 3)?;
+        assert!(scored.len() >= 3 && rows.len() == scored.len());
+        model.trim_verified(3, &scored[..2])?;
+        model.rewind_verified(3, &[])?;
+        assert_eq!(model.speculative(5, 3)?, ids);
+        Ok(())
+    }
     #[test]
     fn copy_replay_restores_teacher() {
         let tmp = tempfile::tempdir().unwrap();

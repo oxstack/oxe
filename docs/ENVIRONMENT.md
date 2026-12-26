@@ -695,7 +695,6 @@ Read only by tests, ignored tests and benches, never by a serving process.
 
 | Variable | Source | Values | Purpose | Status |
 |---|---|---|---|---|
-| `OXE_FITQ_TURBO_PREFILL` | server/src/fitq_engine.rs | 0 (default), 1 | Opt accelerated `:turbo` requests into approximate QFloat and available HMX projections during prefill. Strict and fast always use exact prefill. The first chunk fixes the routing budget for the session because stripe count is part of PrefillIdentity and must match during replay. | experiment |
 | `OXE_FITQ_WY` | qwen4exp/src/fitq_engine/wy.rs | 0 (default), 1 | Experimental Linux ARM64 chunkwise gated delta recurrence for Hybrid QFloat batches with asynchronous QKV and Z and a multiple of 64 tokens. Changes numerical identity. | experiment |
 | `OXE_FITQ_Q8_ATTN` | qwen4exp/src/fitq_engine/qsa.rs | 0 (default), 1 | Experimental Linux ARM64 Hybrid QFloat gated attention on Hexagon v73 for an initial 64–2048 token batch divisible by 64. Uses temporary Q8 values and FP16 queries. Changes numerical identity and requires ATTN v2. | experiment |
 | `OXE_FITQ_SPLIT_FQ6` | qwen4exp/src/fitq_experts.rs | 0 (default), 1 | With host FQ6 enabled, overlap the last quarter of wide strict output columns on Hexagon with the CPU projection. | experiment |

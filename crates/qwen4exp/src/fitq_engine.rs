@@ -10,6 +10,7 @@ mod metal;
 pub use metal::MetalProjection;
 mod qsa;
 mod schema;
+mod state;
 mod svd;
 #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
 mod wy;
@@ -1401,11 +1402,22 @@ impl<'a> Layer<'a> {
         x: &mut [f32],
         experts: &mut Experts<'_>,
         l: usize,
-        shared: Option<&[Linear<'_>; 3]>,
+        companion: Option<&mut fitq::dflash::DFlash2>,
         rollback: Option<&mut (Vec<f32>, Vec<f32>)>,
     ) -> Result<()> {
         self.mix_attention(exec, x, rollback)?;
-        self.feed_forward(exec, x, experts, l, shared)
+        // mix_attention returns its normalized attention input to MIX[2].
+        let d = self.attn_mix.norm.len() / 4;
+        let rows = x.len() / (4 * d);
+        if let Some(draft) = companion {
+            MIX.with_borrow(|w| draft.capture(l, true, rows, |i, j| w[2][i * d + j]))?;
+            self.feed_forward(exec, x, experts, l, None)?;
+            draft.capture(l, false, rows, |i, j| {
+                (0..4).map(|r| x[(4 * i + r) * d + j]).sum::<f32>() * 0.25
+            })
+        } else {
+            self.feed_forward(exec, x, experts, l, None)
+        }
     }
     fn mix_attention(
         &mut self,
@@ -1693,8 +1705,9 @@ impl<'a> Mtp<'a> {
         hidden: &mut [f32],
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let mut h = self.project(exec, embed, hidden)?;
+        self.layer.mix_attention(exec, &mut h, None)?;
         self.layer
-            .run(exec, &mut h, &mut self.experts, 0, Some(&self.shared), None)?;
+            .feed_forward(exec, &mut h, &mut self.experts, 0, Some(&self.shared))?;
         Ok((self.head.mix(exec, &h)?.0, h))
     }
 }
@@ -1727,7 +1740,7 @@ fn speculative_nan_only_fails_when_reached() {
     assert!(validate_forward(&logits[2..], false).is_err());
 }
 
-/// One strict causal session. State is private to this instance, never persisted.
+/// One strict causal session with an explicit materialized checkpoint format.
 /// A failed execution poisons the session since some layers may have advanced.
 pub struct FitqQwen4Engine<'a> {
     #[cfg(all(feature = "npu-prefill", target_arch = "aarch64", target_os = "linux"))]
@@ -1757,6 +1770,7 @@ pub struct FitqQwen4Engine<'a> {
     checkpoint: Option<(usize, [u32; 2])>,
     sampled_probs: [Vec<f64>; 2],
     trunk_input: Vec<f32>,
+    companion: Option<fitq::dflash::DFlash2>,
     rollback: Vec<(Vec<f32>, Vec<f32>)>,
     saved_history: Vec<f32>,
     saved_last: Vec<f32>,
@@ -1863,6 +1877,7 @@ impl<'a> FitqQwen4Engine<'a> {
             checkpoint: None,
             sampled_probs: Default::default(),
             trunk_input: Vec::new(),
+            companion: None,
             rollback: Vec::new(),
             saved_history: Vec::new(),
             saved_last: Vec::new(),
@@ -1878,6 +1893,14 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     /// Increase the default 2048-token context only after checking the explicit
     /// KV budget. Native MTP owns one additional independent QSA cache.
+    pub fn attach_dflash(&mut self, draft: fitq::dflash::DFlash2, depth: usize) -> Result<()> {
+        if self.position() != 0 {
+            return Err(invalid());
+        }
+        draft.bind(self.s.d, self.layers.len(), self.s.vocab, depth)?;
+        self.companion = Some(draft);
+        Ok(())
+    }
     pub fn set_context(&mut self, tokens: usize, kv_budget: u64) -> Result<()> {
         if self.pos != 0 || !(1..=1 << 20).contains(&tokens) {
             return Err(invalid());
@@ -2096,6 +2119,18 @@ impl<'a> FitqQwen4Engine<'a> {
         self.experts.routed_stripes = Some(stripes);
         Ok(())
     }
+    /// Persist scores only with the exact readout used to produce them.
+    pub fn readout_id(&self) -> &'static str {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if self.metal_head.is_some() {
+            return "metal";
+        }
+        #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
+        if self.gpu.is_some() {
+            return "adreno";
+        }
+        "cpu"
+    }
     pub fn identity(&self) -> Option<PrefillIdentity> {
         self.identity
     }
@@ -2250,7 +2285,7 @@ impl<'a> FitqQwen4Engine<'a> {
                         &mut x,
                         &mut self.experts,
                         0,
-                        None,
+                        self.companion.as_mut(),
                         save.then(|| &mut self.rollback[0]),
                     )
                 },
@@ -2262,7 +2297,7 @@ impl<'a> FitqQwen4Engine<'a> {
                     &mut x,
                     &mut self.experts,
                     i,
-                    None,
+                    self.companion.as_mut(),
                     save.then(|| &mut self.rollback[i]),
                 )?;
             }
@@ -2282,6 +2317,9 @@ impl<'a> FitqQwen4Engine<'a> {
             }
         } else {
             run_layers(exec)?;
+        }
+        if let Some(draft) = &mut self.companion {
+            draft.commit(self.pos, tokens.len())?;
         }
         let trunk = &mut *exec;
         let last = &x[x.len() - 4 * d..];
@@ -2466,8 +2504,65 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
-        let draft = self.draft_ids(exec, token, k)?;
+        let draft = self.proposals(exec, token, k)?;
         self.verify_burst(exec, &draft)
+    }
+    fn proposals(&mut self, exec: &mut Executor<'_, '_>, token: u32, k: usize) -> Result<Vec<u32>> {
+        let draft = if let Some(draft) = &self.companion {
+            let mut anchor = vec![0.; self.s.d];
+            let mut mask = anchor.clone();
+            self.embed.expand(token as usize * self.s.d, &mut anchor);
+            self.embed
+                .expand(draft.mask() as usize * self.s.d, &mut mask);
+            let mut ids = vec![token];
+            ids.extend(draft.propose(self.pos, token, k, &anchor, &mask, |x| {
+                self.output.run(exec, x)
+            })?);
+            self.last_proposals = k;
+            ids
+        } else {
+            self.draft_ids(exec, token, k)?
+        };
+        Ok(draft)
+    }
+    pub fn score_points(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+        k: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        if self.broken
+            || self.last.is_empty()
+            || !(1..=8).contains(&k)
+            || self.capacity - self.pos <= k
+            || token as usize >= self.s.vocab
+            || self.identity != Some(self.backend(exec))
+        {
+            return Err(invalid());
+        }
+        let ids = self.proposals(exec, token, k)?;
+        self.mark_spec();
+        self.broken = false;
+        let logits = self.forward(exec, &ids, true)?;
+        if logits.len() != ids.len() * self.s.vocab || !logits.iter().all(|x| x.is_finite()) {
+            return Err(invalid());
+        }
+        if let Some(copy) = &mut self.copy {
+            copy.history.extend_from_slice(&ids);
+        }
+        Ok((
+            ids,
+            logits
+                .chunks_exact(self.s.vocab)
+                .map(<[f32]>::to_vec)
+                .collect(),
+        ))
+    }
+    /// After sampled rejection keep the original boundary armed for stops.
+    pub fn trim_points(&mut self, exec: &mut Executor<'_, '_>, keep: &[u32]) -> Result<()> {
+        self.restore_spec()?;
+        self.mark_spec();
+        self.replay_verified(exec, keep)
     }
     fn draft_ids(&mut self, exec: &mut Executor<'_, '_>, token: u32, k: usize) -> Result<Vec<u32>> {
         let pos = self.pos;
