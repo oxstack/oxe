@@ -5898,7 +5898,10 @@ impl<E: Engine> Worker<E> {
                                         .saturating_sub(run.n_decoded),
                                 )
                                 .min(24);
-                            if let Some(block) = tool.propose(&run.tokens, cap) {
+                            if let Some(block) = tool
+                                .propose(&run.tokens, cap)
+                                .filter(|block| !self.engine.prefer_live_sam(block[0], cap))
+                            {
                                 // Even in a relaxed request, tool proposals use strict
                                 // target verification. Keep the request's KV taint and
                                 // restore its decode controls before the next round.

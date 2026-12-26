@@ -1,6 +1,7 @@
 //! Corpus token-frequency counting for picking a restricted vocabulary for the MTP draft head.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"MTPV1\0\0\0";
@@ -157,9 +158,55 @@ pub fn write_ids(path: &Path, ids: &[i32]) -> Result<(), String> {
     fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Qwen4's packed draft head is always this wide, even with a partial sidecar.
+pub const DRAFT_ROWS: usize = 16_384;
+
+/// A ranking is a preference, never an override of EOS or caller-supplied control IDs.
+/// Only accept whole, bounded lists of distinct in-vocabulary IDs.
+pub fn startup_ids(model: &Path, specials: &[i32]) -> Vec<i32> {
+    let path = std::env::var_os("OXE_QWEN4_MTP_VOCAB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let mut path = model.as_os_str().to_owned();
+            path.push(".mtp-vocab.bin");
+            PathBuf::from(path)
+        });
+    with_ranking(&path, specials)
+}
+
+fn with_ranking(path: &Path, specials: &[i32]) -> Vec<i32> {
+    let mut ids = specials.to_vec();
+    match read_ids(path) {
+        Ok(ranking) if valid_ranking(&ranking) => {
+            eprintln!("qwen4-mtp: MTPV1 ranking ({} IDs)", ranking.len());
+            ids.extend(ranking);
+        }
+        _ if path.exists() => eprintln!("qwen4-mtp: ignoring invalid MTPV1 sidecar"),
+        _ => {}
+    }
+    ids
+}
+
+fn valid_ranking(ids: &[i32]) -> bool {
+    let mut seen = vec![false; crate::model::N_VOCAB];
+    !ids.is_empty()
+        && ids.iter().all(|&id| {
+            seen.get_mut(id as usize)
+                .is_some_and(|v| !std::mem::replace(v, true))
+        })
+}
+
 #[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn read_ids(path: &Path) -> Result<Vec<i32>, String> {
-    let buf = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let limit = 16 + 4 * crate::model::N_VOCAB as u64;
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err("invalid MTPV1 file size or type".into());
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut buf))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     if buf.len() < 16 || buf[..8] != MAGIC[..] {
         return Err(format!("{}: not an MTPV1 id file", path.display()));
     }
@@ -241,6 +288,43 @@ fn has_ext(p: &Path, exts: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_prioritizes_specials_and_falls_back_for_bad_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf.mtp-vocab.bin");
+        let specials = [248046, 248044];
+        assert_eq!(with_ranking(&path, &specials), specials);
+        write_ids(&path, &[91_333, 1, 0]).unwrap();
+        assert_eq!(
+            with_ranking(&path, &specials),
+            [248046, 248044, 91_333, 1, 0]
+        );
+        write_ids(&path, &[91_333, -1]).unwrap();
+        assert_eq!(with_ranking(&path, &specials), specials);
+        let mut bad = MAGIC.to_vec();
+        bad.extend_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, bad).unwrap();
+        assert_eq!(with_ranking(&path, &specials), specials);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(17 + 4 * crate::model::N_VOCAB as u64)
+            .unwrap();
+        assert_eq!(with_ranking(&path, &specials), specials);
+    }
+
+    #[test]
+    fn ranking_is_all_or_nothing() {
+        assert!(valid_ranking(&[91_333, 2, 0]));
+        for ids in [
+            vec![],
+            vec![0, -1],
+            vec![crate::model::N_VOCAB as i32],
+            vec![1, 2, 1],
+        ] {
+            assert!(!valid_ranking(&ids));
+        }
+    }
 
     const COUNTS: [u64; 6] = [5, 9, 9, 0, 2, 9];
 

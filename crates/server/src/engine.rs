@@ -663,6 +663,11 @@ pub trait Engine: Send + 'static {
     fn linear_capable(&self) -> bool {
         self.triple_capable()
     }
+    /// An engine with a strong live copy can take priority over a tool
+    /// template. Called only when the template has an actual proposal.
+    fn prefer_live_sam(&mut self, _anchor: u32, _cap: usize) -> bool {
+        false
+    }
     /// Maximum external proposals, excluding the target-selected anchor.
     fn linear_draft_limit(&self) -> usize {
         15
