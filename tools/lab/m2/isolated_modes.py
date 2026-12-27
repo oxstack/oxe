@@ -2,11 +2,13 @@
 """Run one arm per server process by default. Emit one JSON record per response."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +20,55 @@ import urllib.request
 
 def temperature():
     return max(int(p.read_text()) for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"))
+
+
+def admit_process(capped):
+    group = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
+    scope = Path("/sys/fs/cgroup") / group
+
+    def limit(name):
+        try:
+            return (scope / name).read_text().split()
+        except OSError:
+            return []
+
+    if limit("memory.swap.max") != ["0"]:
+        raise RuntimeError("expected MemorySwapMax=0")
+    if capped and limit("cpu.max") != ["640000", "100000"]:
+        raise RuntimeError("expected CPUQuota=640% with a 100 ms period")
+    deadline = time.monotonic() + 180
+    while temperature() > 58500:
+        if time.monotonic() > deadline:
+            raise TimeoutError("process cooldown")
+        time.sleep(0.5)
+
+
+def guard_temperature(server, shutdown):
+    # Independent of request timing. Discard the whole arm if the server
+    # needed help cooling, even if it eventually returned a valid response.
+    peak = 0
+    paused = False
+    try:
+        while server.poll() is None:
+            current = temperature()
+            peak = max(peak, current)
+            if not paused and current >= 88500:
+                server.send_signal(signal.SIGSTOP)
+                paused = True
+            elif paused and current <= 67500:
+                server.send_signal(signal.SIGCONT)
+                paused = False
+            if shutdown.wait(0.1):
+                break
+    except (OSError, ValueError):
+        server.terminate()
+        raise
+    finally:
+        if paused:
+            server.send_signal(signal.SIGCONT)
+    print("PROCESS PEAK", peak, file=sys.stderr, flush=True)
+    if peak >= 88500:
+        raise RuntimeError("external cooling required, discard this arm")
 
 
 def sensor_paths():
@@ -273,9 +324,16 @@ def run(args, arm, resident_arms=None):
                 raise RuntimeError("unexpected multi-turn prefix reuse")
             history.extend(row["tokens"])
 
+    if args.thermal_guard:
+        admit_process(args.model == "nano" and not args.short)
     log = tempfile.TemporaryFile()
     server = subprocess.Popen(cmd, env=env, stderr=log)
+    guard = None
     try:
+        if args.thermal_guard:
+            shutdown = threading.Event()
+            pool = ThreadPoolExecutor(max_workers=1)
+            guard = pool.submit(guard_temperature, server, shutdown)
         deadline = time.monotonic() + 180
         while server.poll() is None and time.monotonic() < deadline:
             try:
@@ -402,11 +460,17 @@ def run(args, arm, resident_arms=None):
     finally:
         if server.poll() is None:
             server.terminate()
+        if guard is not None:
+            # Release a suspended child before waiting for clean shutdown.
+            shutdown.set()
+            pool.shutdown()
         status = server.wait()
         log.seek(0)
         while chunk := log.read(65536):
             sys.stderr.buffer.write(chunk)
         log.close()
+        if guard is not None:
+            guard.result()
         if status not in (0, -15):
             raise RuntimeError(f"server exited with status {status}")
 
@@ -423,6 +487,8 @@ if __name__ == "__main__":
                         help="exercise automatic server CPU selection and check peak width")
     parser.add_argument("--launch-mc", type=int, default=55000)
     parser.add_argument("--decode-mc", type=int, default=68500)
+    parser.add_argument("--thermal-guard", action="store_true",
+                        help="verify W4.3 scope limits, gate startup and reject externally cooled runs")
     draft = parser.add_mutually_exclusive_group()
     draft.add_argument("--sam", action="store_true",
                        help="require memory-pressure SAM-15 with a discoverable companion")
