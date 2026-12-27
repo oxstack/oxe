@@ -95,6 +95,12 @@ pub fn pack_budget(
         )?);
     }
     let g = Gguf::open(path)?;
+    if !overlay
+        && gguf::qwen4::is_35b(&g.header)
+        && !matches!(budget, Some(fitq::rco::Budget::Resident(_)))
+    {
+        return Err("Qwen4-35B requires --profile resident-32g-3 or resident-32g-3.5".into());
+    }
     let mut hasher = Sha256::new();
     std::io::copy(&mut std::io::BufReader::new(g.file()), &mut hasher)?;
     let digest = format!("{:x}", hasher.finalize());
@@ -430,6 +436,34 @@ fn wide_gguf_rotated_across_old_limit() -> Result<()> {
     assert_eq!(matrix.out_signs.unwrap().len(), n as usize / 8);
     assert_eq!((matrix.plan.k, matrix.plan.n), (k as usize, n as usize));
     assert_eq!(matrix.weights.len(), matrix.plan.bytes()?);
+    Ok(())
+}
+
+#[test]
+fn qwen4_35b_gguf_rejects_incompatible_profiles_before_packing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("model.gguf");
+    let mut g = model::testkit::GgufWriter {
+        kv: vec![],
+        n_kv: 0,
+        tensors: vec![],
+    };
+    g.str("general.architecture", "qwen4exp");
+    g.u32("qwen4exp.embedding_length", 2048);
+    g.tensor("output.weight", &[128, 16], GgmlType::BF16, 8);
+    g.write(&path);
+    let out = tmp.path().join("packed");
+    let err = pack_budget(
+        &path,
+        None,
+        &out,
+        None,
+        Some(fitq::rco::Budget::Mixed(3.5)),
+        true,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("resident-32g"));
+    assert!(!out.exists());
     Ok(())
 }
 

@@ -18,6 +18,11 @@ pub struct RequestTiming {
 }
 
 impl RequestTiming {
+    pub(crate) fn note_tool_call(&self) {
+        self.first_tool
+            .call_once(|| crate::telemetry::first_tool_call(self.started));
+    }
+
     pub(crate) fn start() -> Self {
         Self {
             started: Instant::now(),
@@ -5896,45 +5901,17 @@ impl<E: Engine> Worker<E> {
                     let mut series_trial = None;
                     if popped.is_none() && depth > 0 {
                         if let Some(tool) = &mut run.tool_sam {
-                            let cap = depth
-                                .min(self.engine.linear_draft_limit())
-                                .min(n_ctx.saturating_sub(self.engine.n_past() + 1))
-                                .min(
-                                    usize::try_from(p.n_predict)
-                                        .unwrap_or(usize::MAX)
-                                        .saturating_sub(run.n_decoded),
-                                )
-                                .min(24);
-                            if let Some(block) = tool
-                                .propose(&run.tokens, cap)
-                                .filter(|block| !self.engine.prefer_live_sam(block[0], cap))
-                            {
-                                // Even in a relaxed request, tool proposals use strict
-                                // target verification. Keep the request's KV taint and
-                                // restore its decode controls before the next round.
-                                if controls.is_fast() {
-                                    self.engine.set_decode_mode(FastMode::Strict);
-                                }
-                                linear = self.engine.decode_linear(block, false)?;
-                                if let Some(verified) = &linear {
-                                    tool_round = true;
-                                    let measured =
-                                        self.engine.spec_counters().0.saturating_sub(drafted0);
-                                    let proposed = if measured == 0 {
-                                        block.len().saturating_sub(1) as u64
-                                    } else {
-                                        measured
-                                    };
-                                    crate::telemetry::tool_sam(
-                                        proposed,
-                                        verified.extra.len() as u64,
-                                    );
-                                }
-                                if controls.is_fast() {
-                                    self.engine
-                                        .select_decode_mode(controls, run.copy_until > 0)?;
-                                }
-                            }
+                            linear = tool.verify(
+                                &mut self.engine,
+                                &run.tokens,
+                                depth,
+                                usize::try_from(p.n_predict)
+                                    .unwrap_or(usize::MAX)
+                                    .saturating_sub(run.n_decoded),
+                                controls,
+                                run.copy_until > 0,
+                            )?;
+                            tool_round = linear.is_some();
                         }
                     }
                     if let Some(series) = run

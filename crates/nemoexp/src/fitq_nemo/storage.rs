@@ -340,6 +340,8 @@ impl Store {
 // avoid unsafe allocation and permit the final partial page in frozen files.
 #[derive(Default)]
 pub(super) struct Arena {
+    pub monitor: fitq::counters::ExpertMonitor,
+    firsts: Vec<usize>,
     limit: usize,
     used: usize,
     fifo: VecDeque<usize>,
@@ -348,6 +350,33 @@ pub(super) struct Arena {
     pub reads: u64,
 }
 impl Arena {
+    pub fn track_experts(&mut self, total: usize, firsts: Vec<usize>, resident: bool) {
+        let ready = if resident { total } else { 0 };
+        self.monitor =
+            fitq::counters::ExpertMonitor::new(total, std::iter::repeat_n(ready, firsts.len()));
+        self.firsts = firsts;
+    }
+    // Each expert binds consecutive up/down projections. A FIFO insertion
+    // or eviction changes residency only if the other half is cached.
+    fn update_pair(&self, id: usize, inserted: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some(layer) = self
+            .firsts
+            .partition_point(|&first| first <= id)
+            .checked_sub(1)
+        else {
+            return;
+        };
+        let first = self.firsts[layer];
+        let offset = id - first;
+        if offset / 2 < self.monitor.total && self.hot.contains_key(&(first + (offset ^ 1))) {
+            if inserted {
+                self.monitor.ready[layer].fetch_add(1, Relaxed);
+            } else {
+                self.monitor.ready[layer].fetch_sub(1, Relaxed);
+            }
+        }
+    }
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -382,18 +411,47 @@ impl Arena {
             }
         }
         self.reads += 1;
-        let data = &buf[skip..needed];
         if len > self.limit {
-            return Ok(data);
+            return Ok(&self.scratch[pad + skip..pad + needed]);
         }
         while self.used > self.limit - len {
             let old = self.fifo.pop_front().ok_or_else(invalid)?;
             self.used -= self.hot.remove(&old).ok_or_else(invalid)?.len();
+            self.update_pair(old, false);
         }
         self.used += len;
         self.fifo.push_back(id);
-        self.hot.insert(id, data.to_vec());
+        self.hot
+            .insert(id, self.scratch[pad + skip..pad + needed].to_vec());
+        self.update_pair(id, true);
         Ok(&self.hot[&id])
+    }
+}
+
+#[test]
+fn streamed_monitor_counts_complete_pairs_through_eviction() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(4096).unwrap();
+    let mut arena = Arena::new(16);
+    arena.track_experts(2, vec![3, 9], false);
+    let monitor = arena.monitor.clone();
+    for (id, counts) in [
+        (3, [0, 0]),
+        (4, [1, 0]),
+        (4, [1, 0]),
+        (10, [0, 0]),
+        (9, [0, 1]),
+    ] {
+        arena.get(id, &file, 0, 8).unwrap();
+        assert_eq!(
+            monitor
+                .ready
+                .iter()
+                .map(|n| n.load(Relaxed))
+                .collect::<Vec<_>>(),
+            counts
+        );
     }
 }
 

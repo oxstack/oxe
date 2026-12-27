@@ -28,6 +28,8 @@ fn rate(tokens: u64, elapsed_ms: f64) -> Option<f64> {
 
 #[derive(Default)]
 struct MovingLatency {
+    #[cfg(test)]
+    observations: usize,
     last: f64,
     ema: f64,
     measured: bool,
@@ -35,6 +37,8 @@ struct MovingLatency {
 impl MovingLatency {
     const fn new() -> Self {
         Self {
+            #[cfg(test)]
+            observations: 0,
             last: 0.,
             ema: 0.,
             measured: false,
@@ -42,6 +46,10 @@ impl MovingLatency {
     }
 
     fn observe(&mut self, ms: f64) {
+        #[cfg(test)]
+        {
+            self.observations += 1;
+        }
         self.last = ms;
         self.ema = if self.measured {
             self.ema + (ms - self.ema) / 5.
@@ -57,6 +65,11 @@ impl MovingLatency {
             ema_ms: self.ema.round() as u64,
         })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn tool_observations() -> usize {
+    LIVE.tool.lock().unwrap().observations
 }
 
 pub(crate) fn first_tool_call(started: Instant) {

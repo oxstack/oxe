@@ -357,7 +357,7 @@ impl FitqModel {
                 let map = unsafe { Mmap::map(&file)? };
                 #[cfg(target_os = "linux")]
                 {
-                    if sh["group"] != "experts" {
+                    if sh["group"] != "experts" && sh["group"] != "expert" {
                         map.advise(memmap2::Advice::Random)?;
                     }
                 }

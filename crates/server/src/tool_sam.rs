@@ -330,6 +330,49 @@ impl ToolSam {
             patch.commit(id, &piece);
         }
     }
+    /// Serve serial requests and solo batch ticks with the same strict
+    /// verification, live-copy priority and per-stage accounting.
+    pub fn verify(
+        &mut self,
+        engine: &mut impl crate::engine::Engine,
+        history: &[u32],
+        depth: usize,
+        remaining: usize,
+        controls: crate::engine::FastMode,
+        copy: bool,
+    ) -> crate::engine::Result<Option<crate::engine::VerifiedBlock>> {
+        let cap = depth
+            .min(engine.linear_draft_limit())
+            .min(engine.n_ctx().saturating_sub(engine.n_past() + 1))
+            .min(remaining)
+            .min(24);
+        let Some(block) = self.propose(history, cap) else {
+            return Ok(None);
+        };
+        if engine.prefer_live_sam(block[0], cap) {
+            return Ok(None);
+        }
+        let before = engine.spec_counters().0;
+        if controls.is_fast() {
+            engine.set_decode_mode(crate::engine::FastMode::Strict);
+        }
+        let result = engine.decode_linear(block, false);
+        if controls.is_fast() {
+            engine.select_decode_mode(controls, copy)?;
+        }
+        let verified = result?;
+        if let Some(v) = &verified {
+            let measured = engine.spec_counters().0.saturating_sub(before);
+            let proposed = if measured == 0 {
+                (block.len() - 1) as u64
+            } else {
+                measured
+            };
+            crate::telemetry::tool_sam(proposed, v.extra.len() as u64);
+        }
+        Ok(verified)
+    }
+
     pub fn propose(&mut self, history: &[u32], cap: usize) -> Option<&[u32]> {
         let anchor = *history.last()?;
         if cap < 2 || self.thinking_until.is_some() {
@@ -375,7 +418,7 @@ impl ToolSam {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::engine::{Engine, FastConfig, FastMode, StubEngine, StubSnapshot, VerifiedBlock};
     use crate::generate::Worker;
@@ -520,7 +563,7 @@ mod tests {
         assert!(hits * 5 > ids.len() * 4);
     }
 
-    fn schema() -> GenParams {
+    pub(crate) fn schema() -> GenParams {
         let tools = json!([{"type":"function","function":{"name":"Edit","parameters":{
             "type":"object","properties":{"file_path":{"type":"string"},"old_string":{"type":"string"}},
             "required":["file_path","old_string"]}}}]);
@@ -553,10 +596,10 @@ mod tests {
         }
     }
 
-    struct Target {
-        inner: StubEngine,
-        accepted: usize,
-        rejected: usize,
+    pub(crate) struct Target {
+        pub(crate) inner: StubEngine,
+        pub(crate) accepted: usize,
+        pub(crate) rejected: usize,
         first_verify: Option<usize>,
     }
     impl Engine for Target {
@@ -588,6 +631,9 @@ mod tests {
         fn set_fast_mode(&mut self, mode: FastMode) {
             self.inner.set_fast_mode(mode);
         }
+        fn set_greedy_request(&mut self, greedy: bool, mode: FastMode) {
+            self.inner.set_greedy_request(greedy, mode);
+        }
         fn linear_capable(&self) -> bool {
             true
         }
@@ -597,6 +643,7 @@ mod tests {
             _: bool,
         ) -> crate::engine::Result<Option<VerifiedBlock>> {
             assert_eq!(self.inner.fast_mode, FastMode::Strict);
+            assert!(self.inner.greedy);
             let past = self.n_past();
             self.first_verify.get_or_insert(past);
             let mut winners = vec![];
@@ -620,7 +667,7 @@ mod tests {
         }
     }
 
-    fn target(inner: StubEngine) -> Target {
+    pub(crate) fn target(inner: StubEngine) -> Target {
         Target {
             inner,
             accepted: 0,

@@ -787,6 +787,7 @@ struct ActiveSlot {
     extra: Option<OxeBatchSlot>,
     /// Draft state used when `extra.is_none()` (Slot 0) in multi-slot mode.
     primary_draft: OxeBatchDraft,
+    tool_sam: Option<Box<crate::tool_sam::ToolSam>>,
     prompt: Vec<Token>,
     /// Reverify this continuation if the primary drafter misses on the next tick.
     sibling_hint: Option<Token>,
@@ -936,6 +937,9 @@ impl ActiveSlot {
         self.sampler.accept(t);
         let is_eog = tok.is_eog(t) && !self.gp.ignore_eos;
         self.tokens.push(t);
+        if let Some(tool) = &mut self.tool_sam {
+            tool.commit(tok, t);
+        }
 
         let piece = piece_for(t);
         self.generated.push_str(&self.dec.push(&piece));
@@ -1485,6 +1489,7 @@ fn start_slot<E: Engine>(
         ),
         extra: None,
         primary_draft: OxeBatchDraft::new(),
+        tool_sam: None,
         sibling_hint: None,
         all_tokens: req.prompt.clone(),
         affinity: Affinity::new(&req.prompt),
@@ -2038,6 +2043,7 @@ fn admit_extra_slot<E: Engine>(
         ),
         extra: Some(extra),
         primary_draft: OxeBatchDraft::new(),
+        tool_sam: None,
         sibling_hint: None,
         all_tokens: req.prompt.clone(),
         affinity: Affinity::new(&req.prompt),
@@ -2909,33 +2915,71 @@ fn step_single_slot_fast<E: Engine>(
 
     let adaptive = slot.adaptive.report.mode != "off";
     let costs = adaptive.then(|| w.engine.spec_times());
-    if slot.greedy_spec_ok() {
-        let cap = w.engine.spec_max_depth();
-        let mut depth = slot.ev.as_ref().map_or(cap, |ev| ev.choose(cap, pos0));
+    // Use the same request and context limits for solo tool, neural and
+    // sampled verification. A zero limit always falls through to plain decode.
+    let cap = w.engine.spec_max_depth();
+    let depth = if w.mtp_max_ctx.is_some_and(|m| pos0 >= m) {
+        0
+    } else {
+        slot.gp
+            .spec_depth
+            .or_else(|| w.spec_table.as_ref().map(|s| s.depth_for(pos0)))
+            .unwrap_or(cap)
+            .min(cap)
+    };
+    if slot.greedy_spec_ok() && depth > 0 {
+        let depth = slot
+            .ev
+            .as_ref()
+            .map_or(depth, |ev| ev.choose(depth, pos0))
+            .min(w.engine.spec_budget(slot.gp.n_predict, slot.n_decoded));
+        let depth = slot.adaptive.cap(depth);
         if adaptive {
-            depth = slot
-                .adaptive
-                .cap(depth.min(slot.gp.spec_depth.unwrap_or(cap)));
             w.engine.adaptive_limit(depth);
         }
-        if (adaptive || slot.ev.is_some()) && depth > 0 {
+        let adjust = depth > 0 && (depth != cap || adaptive || slot.ev.is_some());
+        if adjust {
             w.engine.spec_set_depth(depth);
         }
         let measurement = slot
             .ev
             .as_ref()
             .map(|_| (depth, w.engine.neural_copy_rounds(), Instant::now()));
-        let result = w.engine.decode_spec_argmax(t);
+        let mut tool_round = false;
+        let result = (|| {
+            if depth == 0 {
+                return Ok(None);
+            }
+            if let Some(tool) = &mut slot.tool_sam {
+                let remaining = usize::try_from(slot.gp.n_predict)
+                    .unwrap_or(usize::MAX)
+                    .saturating_sub(slot.n_decoded);
+                if let Some(block) = tool.verify(
+                    &mut w.engine,
+                    &slot.tokens,
+                    depth,
+                    remaining,
+                    FastMode::Strict,
+                    false,
+                )? {
+                    tool_round = true;
+                    return Ok(Some((block.extra, block.winners)));
+                }
+            }
+            w.engine.decode_spec_argmax(t)
+        })();
         // A peer may arrive on the very next step, including on error.
         if adaptive {
             w.engine.adaptive_limit(usize::MAX);
         }
-        if (adaptive || measurement.is_some()) && cap > 0 {
+        if adjust {
             w.engine.spec_set_depth(cap);
         }
         match result {
             Ok(Some((extra, g_vec))) => {
-                checkpoint.record(w.engine.cascade_checkpoint());
+                if !tool_round {
+                    checkpoint.record(w.engine.cascade_checkpoint());
+                }
                 let spec_after = w.engine.spec_counters();
                 if let Some((d, v)) = costs {
                     let (draft, verify) = w.engine.spec_times();
@@ -2968,7 +3012,9 @@ fn step_single_slot_fast<E: Engine>(
                         has_more_in_burst,
                     ) {
                         Ok(true) => {
-                            if !has_more_in_burst {
+                            if has_more_in_burst {
+                                w.engine.consume_spec_token(g);
+                            } else {
                                 slot.all_tokens.push(t);
                                 slot.adaptive.observe(
                                     drafted,
@@ -2982,7 +3028,7 @@ fn step_single_slot_fast<E: Engine>(
                         }
                         Ok(false) => {
                             if i + 1 < total {
-                                let _ = w.engine.spec_rewind(1 + i);
+                                w.engine.spec_rewind(1 + i)?;
                             }
                             slot.all_tokens.push(t);
                             slot.adaptive.observe(drafted, i, 0);
@@ -2992,7 +3038,7 @@ fn step_single_slot_fast<E: Engine>(
                         }
                         Err(e) => {
                             if i + 1 < total {
-                                let _ = w.engine.spec_rewind(1 + i);
+                                w.engine.spec_rewind(1 + i)?;
                             }
                             slot.stop = StopType::None;
                             return Err(e);
@@ -3036,18 +3082,9 @@ fn step_single_slot_fast<E: Engine>(
         && slot.gp.json_schema.is_none()
         && slot.thinking_budget.is_none()
         && slot.forced_tool.is_none()
-        && !w.mtp_max_ctx.is_some_and(|m| pos0 >= m)
-        && w.engine.spec_max_depth() > 0
     {
-        let max = w.engine.spec_max_depth();
-        let depth = slot
-            .gp
-            .spec_depth
-            .or_else(|| w.spec_table.as_ref().map(|s| s.depth_for(pos0)))
-            .unwrap_or(max)
-            .min(max);
-        if depth > 0 && slot.guard.as_mut().is_none_or(|g| g.allow()) {
-            let limit = slot.adaptive.cap(depth);
+        let limit = slot.adaptive.cap(depth);
+        if limit > 0 && slot.guard.as_mut().is_none_or(|g| g.allow()) {
             if adaptive {
                 w.engine.adaptive_limit(limit);
             }
@@ -3058,7 +3095,7 @@ fn step_single_slot_fast<E: Engine>(
                 t,
                 slot.gp.n_probs > 0 || w.trace_logits.is_some(),
             );
-            w.engine.spec_set_depth(max);
+            w.engine.spec_set_depth(cap);
             if adaptive {
                 w.engine.adaptive_limit(usize::MAX);
             }
@@ -5051,6 +5088,7 @@ mod tests {
             affinity: Affinity::default(),
             extra: None,
             primary_draft: OxeBatchDraft::new(),
+            tool_sam: None,
             prompt: vec![2],
             sibling_hint: None,
             all_tokens: vec![2],

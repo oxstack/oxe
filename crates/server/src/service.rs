@@ -674,13 +674,34 @@ impl<E: Engine> State<E> {
         if let (Some(probe), Some(runtime)) = (&self.hardware_probe, &mut snapshot.runtime) {
             probe(runtime);
         }
+        if let Some(backend) = self
+            .cfg
+            .engine_status
+            .as_ref()
+            .and_then(|info| info["active_backend"].as_str())
+            .filter(|name| !name.trim().is_empty())
+        {
+            snapshot.silicon.get_or_insert_with(|| json!({}))["active_backend"] = json!(backend);
+        }
         snapshot
+    }
+
+    fn engine_status(&self, throughput: &oxe_control::status::ThroughputTelemetry) -> Json {
+        let mut status = self.cfg.engine_status.clone().unwrap_or(Json::Null);
+        if status["format"] == "fitq2" {
+            if let Some(experts) = throughput.runtime.as_ref().and_then(|r| r.experts) {
+                status["expert_slots_per_layer"] = json!(experts.resident);
+                status["experts_per_layer"] = json!(experts.total);
+            }
+        }
+        status
     }
 
     fn props(&self) -> Json {
         let adaptive = crate::adaptive_drafter::totals();
+        let throughput = self.throughput();
         json!({
-            "throughput": self.throughput(),
+            "throughput": throughput,
             "default_generation_settings": {"params": api::generation_settings(&GenParams { n_predict: self.default_max_tokens, ..GenParams::default() }), "n_ctx": self.n_ctx, "max_output_tokens": self.max_output_json()},
             "thinking_budget": self.tmpl.as_ref().is_some_and(|t| t.supports_thinking
                 && t.format.thinking_markers().iter().all(|m| self.tok.token_id(m).is_some())),
@@ -708,7 +729,7 @@ impl<E: Engine> State<E> {
             "is_sleeping": false,
             "fitq2_attached":self.fitq2.is_some(),
             "fitq_scalar_fallbacks":fitq::counters::scalar_fallbacks(),
-            "engine_status": self.cfg.engine_status.clone().unwrap_or(Json::Null),
+            "engine_status": self.engine_status(&throughput),
             // v0.2.0: the request hints this server implements (a client sends H4 / H6 only when listed)
             // `sampling`: the OpenAI sampler fields this server applies (others are refused or ignored)
             "oxe_hints": {"snapshot_keep": crate::cache::MAX_SNAP, "prefill_only": true, "cache_warming": true, "hint_clear": true,
@@ -1448,8 +1469,9 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                 return Reply::Json(503, json!({"status":"draining"}));
             }
             let quantum = st.fair.quantum();
+            let throughput = st.throughput();
             let mut health = json!({"status":"ok",
-                "throughput": st.throughput(),
+                "throughput": throughput,
                 "multi_stream": quantum.is_some() || st.uses_native_batch(),
                 "fair_quantum_ms": quantum.map_or(0, |q| q.as_millis())});
             if matches!(path, "/v1/status" | "/status") {
@@ -1465,18 +1487,13 @@ pub(crate) async fn handle_for_tenant<E: Engine>(
                     health.as_object_mut().unwrap().extend(fields);
                 }
             }
-            if let Some(info) = &st.cfg.engine_status {
-                for field in [
-                    "active_backend",
-                    "expert_slots_per_layer",
-                    "experts_per_layer",
-                ] {
-                    if let Some(value) = info.get(field) {
-                        health[field] = value.clone();
-                        if field == "active_backend" {
-                            health["throughput"]["silicon"][field] = value.clone();
-                        }
-                    }
+            if let Some(backend) = health["throughput"]["silicon"]["active_backend"].as_str() {
+                health["active_backend"] = json!(backend);
+            }
+            let info = st.engine_status(&throughput);
+            for field in ["expert_slots_per_layer", "experts_per_layer"] {
+                if let Some(value) = info.get(field) {
+                    health[field] = value.clone();
                 }
             }
             #[cfg(feature = "npu-device")]
@@ -3486,9 +3503,7 @@ async fn chat_completion<E: Engine>(
     let timing = gp.request_timing.clone();
     let note_call = move || {
         if let Some(request) = &timing {
-            request
-                .first_tool
-                .call_once(|| crate::telemetry::first_tool_call(request.started));
+            request.note_tool_call();
         }
     };
     let pc = match prepare_chat(&st, &b) {

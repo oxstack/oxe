@@ -398,6 +398,14 @@ pub struct Engine<'a> {
     npu: npu::Buffers,
 }
 impl<'a> Engine<'a> {
+    pub fn expert_monitor(&self) -> fitq::counters::ExpertMonitor {
+        // Layer zero is dense. MiniCPM5 admits resident checkpoints only.
+        fitq::counters::ExpertMonitor::new(
+            self.g.experts,
+            std::iter::repeat_n(self.g.experts, self.g.layers - 1),
+        )
+    }
+
     pub fn new(
         checkpoint: &'a Checkpoint,
         context: usize,

@@ -1784,6 +1784,10 @@ pub struct FitqQwen4Engine<'a> {
     s: Shape,
 }
 impl<'a> FitqQwen4Engine<'a> {
+    pub fn expert_monitor(&self) -> fitq::counters::ExpertMonitor {
+        self.experts.expert_monitor()
+    }
+
     /// Called between batches while the owner has exclusive access to all pagers.
     pub fn elastic_slabs(&mut self, allowance: Option<usize>) -> usize {
         self.experts.elastic_slabs(allowance)
@@ -2424,7 +2428,9 @@ impl<'a> FitqQwen4Engine<'a> {
             return Err(invalid());
         }
         let copy = self.copy.as_mut().ok_or_else(invalid)?;
+        self.last_proposals = 0;
         if let Some(ids) = copy.draft(token, limit) {
+            self.last_proposals = ids.len() - 1;
             let emitted = self.verify_burst(exec, &ids)?;
             self.copy.as_mut().unwrap().record(ids.len(), emitted.len());
             return Ok(emitted);
@@ -2863,6 +2869,18 @@ impl<'a> FitqQwen4Engine<'a> {
         temperature: f64,
         draws: [f64; 3],
     ) -> Result<usize> {
+        self.sampled_step_outcome(exec, token, temperature, draws)
+            .map(|(id, _)| id)
+    }
+
+    /// Return the exact target draw and whether the draft was accepted.
+    pub fn sampled_step_outcome(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+        temperature: f64,
+        draws: [f64; 3],
+    ) -> Result<(usize, bool)> {
         if !temperature.is_finite()
             || temperature <= 0.
             || draws.iter().any(|u| !(0.0..1.).contains(u))
@@ -2921,14 +2939,10 @@ impl<'a> FitqQwen4Engine<'a> {
                 r -= v
             }
         }
-        crate::fitq_draft::verify_masses(
-            p,
-            q,
-            totals,
-            candidate.ok_or_else(invalid)?,
-            draws[1],
-            draws[2],
-        )
+        let candidate = candidate.ok_or_else(invalid)?;
+        let id = crate::fitq_draft::verify_masses(p, q, totals, candidate, draws[1], draws[2])?;
+        // The normalized residual has zero mass at a rejected candidate.
+        Ok((id, id == candidate))
     }
     fn verify_logits(
         &mut self,
