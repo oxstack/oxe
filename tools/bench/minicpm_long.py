@@ -34,7 +34,7 @@ def request(port, path, data=None):
         conn.close()
 
 
-def turns(port, boundary, short):
+def turns(port, boundary, short, long_output):
     """Freeze the source and append tools' context independently of model output."""
     def source(name):
         return subprocess.check_output(
@@ -78,15 +78,15 @@ def turns(port, boundary, short):
     j = next(i for i in range(len(ids)) if ids[i:i + len(key)] == key)
     t = ids[:j] + tokens(src + "\n" + rest)[:18000 - len(ids) + len(key)] + ids[j + len(key):]
     require(len(t) == 18000, "unexpected template")
-    yield "cold", t, 64
+    yield "cold", t, long_output
     t = cut(20100, t, "\nNow write a regression test for the implementation above. "
             "Include boundary cases.\n", "\nThe test runner returned this source fragment.\n"
             + rest[20000:])
-    yield "append", t, 64
+    yield "append", t, long_output
     t = cut(21000, t, "\nExplain how to address this failure with a minimal code change. "
             "Include a Rust code example.\n", "\nHere is the failing test output and "
             "surrounding code.\n" + src)
-    yield "follow", t, 64
+    yield "follow", t, long_output
 
 
 def sample(pid, log):
@@ -107,7 +107,7 @@ def sample(pid, log):
 def replay(args, port, pid, log, mode):
     hashes = {}
     fast = mode == "fast"
-    for name, prompt, limit in turns(port, args.boundary, args.short):
+    for name, prompt, limit in turns(port, args.boundary, args.short, args.long_output):
         data = dict(prompt=prompt, model="mini:fast" if fast else "mini", temperature=0,
                     ignore_eos=True, n_predict=limit, return_tokens=True, cache_prompt=True,
                     repeat_penalty=1, speculative=mode != "plain", exactness=not fast)
@@ -137,6 +137,8 @@ def main():
     focus.add_argument("--short", action="store_true", help="stop after the warm edit")
     focus.add_argument("--boundary", action="store_true",
                        help="65,536 input tokens plus generation space in the next KV page")
+    focus.add_argument("--long-output", type=int, choices=(64, 256), default=64,
+                       help="generated tokens per long turn for the sustained decode check")
     parser.add_argument("--q8", action="store_true")
     args = parser.parse_args()
     require(not args.q8 or args.mode == "fast", "use FP16 for strict comparisons")

@@ -2,16 +2,25 @@
 
 Preview measurements on Linux, Snapdragon X Plus (8 cores, 32 GiB, Hexagon
 v73 HMX), MiniCPM5-15B-A2.5B Q4_K_M with DSpark. The baseline is
-`029fb575168f4523364d32f405356701a43947d7`. The measured implementation is
-[6b42cdb6](https://github.com/oxstack/oxe/commit/6b42cdb6ee0537f6a4f3191692bde1626477e06a).
+`029fb575168f4523364d32f405356701a43947d7`. The measured server revision is
+[7c2fa4b4](https://github.com/oxstack/oxe/commit/7c2fa4b4955c09800969a82920c29ce1ba8d80c4).
 Snapdragon X Elite has a separate device schedule and was not measured.
 
-In the fast replay with automatic grouping and paging, the 18K coding
-prompt took **40.48 s** to prefill, down from **113.03 s**. At 21K the
-next 900 prompt tokens took **4.31 s** and decode reached **31.23 tok/s**.
-The biggest memory saving was in native strict mode, where using one
-device session reduced the 21K RSS plus DMA estimate by **3.65 GiB**.
-Short warm-edit results were mixed.
+In the automatic fast replay the 18K coding prompt took **40.34 s** to
+prefill, down from **112.99 s**. Across the three long requests, including
+64 generated tokens per request, prefill plus decode fell from **176.38
+to 61.91 s**. Both 4K prefill and total warm-edit time improved. Strict
+RSS plus reserved DMA fell by 3.46 GiB at 21K. Fast memory savings were
+smaller. Warm decode by itself regressed in the automatic 64-token test.
+
+With 256 generated tokens per turn and V huge pages disabled on both arms,
+sustained 21K decode improved from **19.26 to 22.50 tok/s**. With
+automatic paging both baselines failed on that request and both
+candidates finished. See [sustained generation](#sustained-generation-and-mirror-eviction).
+
+The [first preview](https://github.com/oxstack/oxe/blob/d053ae5f53f9272c8b77613483548305a391d947/docs/lab-notes/MINICPM5-SNAPDRAGON-LONG.md)
+had mixed short results. The measurements below include the follow-up
+pressure check, shared expert window and CPU scheduling changes.
 
 ## What changed
 
@@ -61,13 +70,37 @@ Short warm-edit results were mixed.
   transposed V arena with huge pages. At turn boundaries it reserves
   unfilled KV capacity and can drop idle prefill scratch before evicting
   the NPU. Explicit weight backing and V huge-page choices take precedence.
+* On the full eight-core X Plus mask, automatic device prefill uses
+  seven workers for large prompts. CPU decode, verification and small
+  CPU prompts can also use the remaining core. Restricted masks, thread
+  limits, explicit placement and X Elite keep their existing policies.
+  Only greedy argmax and compact top-1 may skip the server's eager draft
+  projection. Full logits can be used by the sampling fallback.
+* On a partial long-context X Plus W4A8 mirror below the 95% admission
+  target the loader reserves another 512 MiB for scratch and cold experts.
+  A layer can share temporary expert slots with other layers in its session.
+  Previously a window of up to 128 slots could occupy a whole 512 MiB
+  mapping despite needing only 195 MiB. Uniform W4A8 windows now take
+  only the tail they need. For example, 1,270 slots across ten layers
+  fit 123 permanent slots per layer and a shared 38-slot window. Two
+  slots are left over. A synthetic test checks the slot ranges and
+  exercises 483 layer-count and capacity combinations.
+* The pressure check previously read Linux smaps at every turn to count
+  resident mapped weights. With all 161 experts resident, three diagnostic
+  reads of the process memory map after the warm edit took 163, 107 and
+  105 ms. The check now tries charging the entire mapping to the host and
+  each cgroup first. If that fits, measuring the resident fraction cannot
+  change the decision. The old RSS check remains for tighter limits.
+  In a single diagnostic before and after this change the nine-token
+  warm prompt phase fell from 187 to 91 ms.
 
 ## Replay
 
 Build the base and candidate in separate clean checkouts with the same
 toolchain and locally configured device runtime. Set `BASE_SERVER` and
 `NEW_SERVER` to the resulting executables and `MODEL` and `DRAFT` to the
-target and DSpark GGUF files. Run the replay from the candidate checkout.
+target and DSpark GGUF files. Use the replay script
+from the checkout containing this note, which adds the 256-token option.
 
 ```sh
 systemd-run --user --scope -p MemorySwapMax=0 -- env \
@@ -90,26 +123,36 @@ visit "$NEW_SERVER" fast
 visit "$BASE_SERVER" fast
 visit "$BASE_SERVER" strict
 visit "$NEW_SERVER" plain
+for server in "$BASE_SERVER" "$NEW_SERVER" "$NEW_SERVER" "$BASE_SERVER"; do
+    bash tools/bench/snapdragon_scope.sh python3 tools/bench/minicpm_long.py \
+        --server "$server" --model "$MODEL" --draft "$DRAFT" --mode fast
+done
 bash tools/bench/snapdragon_scope.sh python3 tools/bench/minicpm_long.py \
     --server "$NEW_SERVER" --model "$MODEL" --draft "$DRAFT" --mode strict --boundary
 ```
 
-The paired runs start a fresh loopback server per visit with 65,536 context,
-2,048 microbatch, device prefill, seven draft tokens and one active sequence.
-Idle re-prefill and parked-session RAM are off. Both arms use one microbatch
-per pass and the same V paging policy. In preliminary automatic-group runs
-the baseline evicted its mirrors and sometimes returned HTTP 500 when the
-next turn could not restore the same session geometry. The controls make a
-complete baseline measurable. Each visit ends with SIGTERM and a wait.
+Each visit starts a fresh loopback server with 65,536 context, 2,048
+microbatch, device prefill, seven draft tokens and one active sequence.
+Idle re-prefill and parked-session RAM are off. The fixed block sets one
+microbatch per pass and disables V huge pages in both arms. The fast loop
+uses automatic grouping and V paging. Start with both overrides unset.
+Run the automatic fast loop three times for the 64-token series. Repeat
+it once with `--long-output 256` for the sustained comparison, then
+again with that option and `OXE_KV_V_THP=0` for the paging control.
+
+In preliminary automatic-group runs the baseline evicted its mirrors and
+sometimes returned HTTP 500 when the next turn could not restore the
+same session geometry. Each visit ends with SIGTERM and a wait.
 
 The replay uses public Rust source frozen at the baseline, a rendered coding
 chat with tool definitions, and fixed source extensions independent of the
 generated answer. It measures a fresh 4,096-token input, a rename task and a
 warm edit reusing 412 tokens, then a distinct 18,000-token input and two
-requests growing that prefix to 20,100 and 21,000. The long requests each
-generate 64 tokens at temperature zero. Warm prefill counts only new prompt
-tokens. An extra matching generated token can increase the next cache hit by
-one. The workload is a deterministic local replay with no private client data.
+requests growing that prefix to 20,100 and 21,000. The long requests use
+temperature zero and generate 64 tokens each unless stated otherwise.
+Warm prefill counts only new prompt tokens. An extra matching generated
+token can increase the next cache hit by one. The replay uses fixed
+inputs and contains no private client data.
 
 Strict and plain use the native MoE prefill path. Fast enables W4A8 and the
 fast alias. All paired runs use FP16 target KV and strict prompt mode. For
@@ -117,8 +160,8 @@ an opt-in Q8_0 diagnostic use `--mode fast --q8`. With attention v2 the
 aligned Q8_0 staging requirement at the wire limit is 34 MiB per session.
 This changes the target KV precision and remains an explicit choice.
 
-For the short checks add `--short` to replay just the first three requests.
-Omit both environment overrides to test automatic grouping and V paging.
+For the automatic fast short-only ABBA add `--short` to the fast loop
+to replay only the first three requests.
 For an in-process parity replay use `--mode pair`. Plain mode leaves the
 same draft model loaded and disables speculation per request. Compare both
 the SHA-256 of the output token array and the server's exactness receipt
@@ -126,73 +169,122 @@ over positions, token IDs and FP32 winning scores.
 
 ## Measurements
 
-Two visits per arm and mode in A, B, B, A order, with A the baseline.
-Rates are pooled token counts divided by summed phase durations. The 4K
-row measures whole-prompt prefill. The warm edit uses 80 generated tokens.
-The first run of each mode includes a cold prompt cache, as do subsequent
-fresh processes. Filesystem cache state was left to Linux.
+Each ABBA block runs the baseline, the candidate twice, then the
+baseline again. Each visit starts a fresh process. A denotes baseline
+and B denotes candidate. Rates use total tokens divided by total phase
+time. Warm edit time sums the server prompt and decode phases.
+It excludes transport and checkpointing. Prompt caches start cold on
+each new process. Linux managed the filesystem cache throughout.
+
+### Fixed grouping and paging
 
 | Mode | Input | Prefill tok/s A → B | Mean prefill s A → B | Decode tok/s A → B |
 | --- | --- | ---: | ---: | ---: |
-| Strict | 18,000 cold | 158.34 → 304.20 | 113.68 → 59.17 | 11.34 → 16.40 |
-| Strict | 20,100 warm | 56.59 → 207.49 | 37.11 → 10.12 | 21.34 → 23.37 |
-| Strict | 21,000 warm | 46.54 → 189.07 | 19.32 → 4.75 | 23.70 → 27.78 |
-| Fast | 18,000 cold | 162.49 → 345.23 | 110.78 → 52.14 | 22.28 → 30.40 |
-| Fast | 20,100 warm | 56.54 → 228.69 | 37.14 → 9.18 | 22.26 → 29.82 |
-| Fast | 21,000 warm | 51.47 → 209.20 | 17.47 → 4.30 | 20.93 → 32.06 |
+| Strict | 18,000 cold | 158.53 → 303.87 | 113.54 → 59.24 | 20.20 → 27.30 |
+| Strict | 20,100 warm | 56.43 → 213.72 | 37.21 → 9.83 | 21.02 → 23.70 |
+| Strict | 21,000 warm | 51.78 → 194.22 | 17.36 → 4.63 | 27.39 → 27.65 |
+| Fast | 18,000 cold | 162.89 → 347.01 | 110.50 → 51.87 | 22.30 → 32.57 |
+| Fast | 20,100 warm | 56.63 → 229.85 | 37.08 → 9.14 | 21.06 → 30.59 |
+| Fast | 21,000 warm | 51.50 → 213.97 | 17.46 → 4.21 | 23.96 → 24.03 |
 
-The 20,100 turn adds 2,100 tokens. The final turn adds 899 or 900. Timings
-are server phase durations. Cumulative attention calls on the three long
-turns stayed at 532 on A strict and 588 on A fast. B advanced through
-588, 672, 728 on strict and 644, 728, 784 on fast. Neither baseline nor
-candidate reported a device error or a MoE CPU retry in the paired series.
+Cumulative attention calls stayed at 532 on A strict and 588 on A fast
+across the three long requests. B advanced through 588, 672, 728 in
+strict and 644, 728, 784 in fast. The 20,100 turn adds 2,100 tokens.
+The final turn adds 899 or 900.
 
-Cold strict decode varied considerably across visits (8.21 and 18.33 tok/s
-on A, 11.85 and 26.62 on B). The single B plain control reached 31.03,
-29.11 and 28.65 tok/s on these three turns. Greedy speculation still has
-a cost on weak copies. The fast results also depend on the generated text,
-which can change the draft hit rate. The 4K run generates only four tokens
-and should not be used to estimate sustained decode.
+The biggest decode gains here came at 18K and 20,100. At 21K the
+difference in pooled decode was small. The two B fast visits at 21K
+ran at 18.52 and 34.19 tok/s with matching output hashes. Plain B strict
+ran at 32.27, 30.25 and 29.91 tok/s across the three long requests.
+Speculation can still cost time on weak copies. Across builds the
+generated answers and the draft hit rate can also change.
 
-### Short requests
+### Automatic fast settings
 
-| Mode | 4,096 prefill tok/s A → B | Warm edit prefill ms A → B | Warm edit decode tok/s A → B |
-| --- | ---: | ---: | ---: |
-| Strict | 507.08 → 518.52 | 209.91 → 181.49 | 143.62 → 181.31 |
-| Fast | 866.75 → 861.54 | 269.76 → 234.57 | 200.12 → 209.68 |
+The first fast ABBA showed wide variation in decode, so we ran another
+two blocks with the same inputs and configuration. All six visits per
+arm are included. On each long turn the server generated 64 tokens.
 
-The separate 417-token rename primer took 2.40 → 2.45 s in strict mode
-(prefill 482.20 → 408.98 tok/s) and 1.14 → 1.12 s in fast mode, summing
-prefill and decode. The warm edit reuses 412 tokens and adds nine.
+| Input | Prefill tok/s A → B | Mean prefill s A → B | Decode tok/s A → B | Mean prompt + decode s A → B |
+| --- | ---: | ---: | ---: | ---: |
+| 18,000 cold | 159.31 → 446.21 | 112.99 → 40.34 | 17.37 → 30.99 | 116.67 → 42.41 |
+| 20,100 warm | 56.32 → 229.99 | 37.28 → 9.13 | 22.64 → 20.63 | 40.11 → 12.23 |
+| 21,000 warm | 51.40 → 214.31 | 17.51 → 4.20 | 30.69 → 20.83 | 19.60 → 7.27 |
 
-Fast 4K was 0.60% slower in the first block. Including two more ABBA
-blocks with the same controls (six visits per arm), 4K averaged
-864.54 → 866.95 tok/s. Warm-edit decode averaged 205.46 → 203.00 tok/s
-and total warm prefill plus decode took 609 → 629 ms. This is a small
-regression in the pooled warm measurement. With automatic grouping
-and paging, the first short-only ABBA gave 848.56 → 886.65 tok/s at
-4K and 211.02 → 204.46 tok/s for warm decode. A zero-regression
-claim across all settings is unsupported.
+Device attention stayed at 308 calls on A and advanced through 364,
+448 and 504 on B. Over the three long requests combined, prefill plus
+decode took **176.38 → 61.91 s** and decode averaged 22.33 → 23.30 tok/s.
+Pooled decode on the two warm turns **regressed from 26.06 to 20.73 tok/s**.
+The candidate ranged from 10.13 to 28.67 tok/s at 20,100 and 8.91 to 33.15
+at 21,000. The median 21K visit ran at 33.48 tok/s on A and 26.31 on B.
+A accepted 259 draft tokens across the six 21K requests and B accepted
+16. Four A visits accepted 46 out of 46 drafts on that turn. Both output
+content and proposal counts differed, so these turns measure the user
+experience with this replay, including the change in copy opportunities.
 
-### Fast with automatic grouping and V paging
+A separate ABBA on B tested whether adding the eighth decode worker
+explained the slow turns. Set `OXE_CPU_AVOID_IRQ0=on` for visits 1 and 4,
+leaving it unset for visits 2 and 3. Both schedules use seven workers for
+large prompts. At 21K the seven-worker decode runs reached 32.07 and 16.20
+tok/s and eight workers reached 32.97 and 34.18. This small test does not
+isolate a single cause for the slow visits. It is excluded from the main
+A versus B comparison.
 
-For a second full fast ABBA (`fast_auto`), run the same four fast visits
-without setting `OXE_PF_GROUP` or `OXE_KV_V_THP`. Keep the same server
-arguments. These numbers reflect the server's choice of group size and
-the new V paging policy. Do not pool them with the fixed-setting runs.
+### Sustained generation and mirror eviction
 
-| Input | Prefill tok/s A → B | Mean prefill s A → B | Decode tok/s A → B |
-| --- | ---: | ---: | ---: |
-| 18,000 cold | 159.25 → 444.63 | 113.03 → 40.48 | 20.71 → 30.87 |
-| 20,100 warm | 48.83 → 228.51 | 43.01 → 9.19 | 23.18 → 26.48 |
-| 21,000 warm | 47.30 → 208.90 | 19.03 → 4.31 | 16.02 → 31.23 |
+For a separate fast ABBA we kept the same prompts and automatic settings
+and generated **256 tokens per long request**. Both baselines completed
+the first two long turns and returned HTTP 500 on the 21K request. Both
+candidates finished. There is no paired 21K speedup for this series.
 
-Device attention calls stayed at 308 on A and advanced from 364 to
-448 to 504 on B. The two 21K decode rates were 12.69 and 21.72 tok/s
-on A and 32.25 and 30.28 on B. Input and output lengths were fixed.
-4K prefill rose from 857.30 to 896.35 tok/s. Warm edit decode went
-from 206.71 to 204.25 tok/s. Mean warm prefill plus decode was
-577 → 582 ms.
+| Input | Prefill tok/s A → B | Mean prefill s A → B | Decode tok/s A → B | Mean prompt + decode s A → B |
+| --- | ---: | ---: | ---: | ---: |
+| 18,000 cold | 158.83 → 446.80 | 113.33 → 40.29 | 21.18 → 35.82 | 125.42 → 47.43 |
+| 20,100 warm | 56.59 → 231.58 | 37.11 → 9.07 | 6.95 → 26.26 | 73.92 → 18.82 |
+| 21,000 warm | failed → 216.46 | failed → 4.16 | failed → 25.30 | failed → 14.28 |
+
+At 20,100 the A decode visits reached 6.50 and 7.47 tok/s and B reached
+25.88 and 26.65 tok/s. On the second A visit the server logged a pressure
+release of the device and host mirrors, then failed to restore the same
+layout for the next prompt. Its DMA budget dropped from 9,330 to 6,719 MiB.
+Device prefill was required. The first failure returned the same HTTP
+status but lacks the server log needed to confirm its cause. Device stats
+are the last prefill report and can precede an eviction.
+
+
+We repeated the 256-token ABBA with `OXE_KV_V_THP=0` on both arms and
+automatic grouping. All four visits completed. This removes the paging
+difference and lets us compare sustained generation through 21K.
+
+| Input | Prefill tok/s A → B | Mean prefill s A → B | Decode tok/s A → B | Mean prompt + decode s A → B |
+| --- | ---: | ---: | ---: | ---: |
+| 18,000 cold | 159.31 → 445.00 | 112.99 → 40.45 | 23.08 → 36.81 | 124.08 → 47.40 |
+| 20,100 warm | 46.85 → 231.21 | 44.82 → 9.08 | 19.21 → 23.74 | 58.15 → 19.87 |
+| 21,000 warm | 45.31 → 215.35 | 19.86 → 4.18 | 19.26 → 22.50 | 33.16 → 15.56 |
+
+The three requests combined took 215.38 → 82.83 s in server phases,
+including 768 generated tokens per visit. Pooled decode went from
+20.37 to 26.38 tok/s. This control used different output lengths from
+the 64-token runs and has only two visits per arm. It cannot predict
+the hit rate on another coding session.
+
+### Short prompts with a 65,536-token context
+
+The warm edit reuses 412 tokens, processes nine and generates 80.
+The 4K request generates only four tokens, so its decode rate is a poor
+measure of sustained generation. The fourth row repeats just the three
+short prompts in a separate ABBA using automatic fast settings.
+
+| Series | 4K prefill tok/s A → B | Warm prefill ms A → B | Warm decode tok/s A → B | Warm total ms A → B |
+| --- | ---: | ---: | ---: | ---: |
+| Strict fixed | 516.88 → 529.18 | 191.12 → 108.78 | 175.70 → 187.58 | 646.44 → 535.26 |
+| Fast fixed | 850.30 → 902.62 | 267.96 → 84.04 | 209.65 → 197.51 | 649.56 → 489.07 |
+| Fast auto | 834.45 → 904.23 | 239.06 → 82.58 | 206.12 → 189.79 | 627.19 → 504.10 |
+| Fast auto short-only | 850.57 → 918.31 | 206.01 → 81.31 | 197.79 → 212.37 | 610.48 → 458.00 |
+
+Both 4K prompt throughput and combined warm-edit latency improved in
+every series above. The warm decode phase alone slowed in the fixed
+and automatic full fast replays.
 
 ### Separate short-context check
 
@@ -210,120 +302,127 @@ done
 
 Each cycle includes prose, code, cold and warm edits, and a 4K prompt.
 The warm edit reuses 330 tokens, processes 14 new ones and generates 32.
-The second block also logged the server's prompt token count and phase
-durations. Use harmonic means of each same-length rate. The final column
-sums prefill and generation times, excluding transport and checkpointing.
-Repeated prompts allow cross-turn copies. The first warm edit and later
-cycles have different draft counts.
+For the raw table the runner additionally logged `prompt_n`, `prompt_ms`
+and `predicted_ms` from each server timings object. For the same-length
+prompts one can equivalently take the harmonic mean of the per-request
+rates from the unmodified runner. The first warm edit and later cycles
+have different draft counts as repeated prompts allow cross-turn copies.
 
-| Block and arm | 4K prefill tok/s | Warm prefill tok/s | Warm decode tok/s | Warm total ms |
+| Block | 4K prefill tok/s A → B | Warm prefill ms A → B | Warm decode tok/s A → B | Warm total ms A → B |
 | --- | ---: | ---: | ---: | ---: |
-| 1 A | 526.45 | 56.86 | 165.43 | 439.65 |
-| 1 B | 531.39 | 63.85 | 151.22 | 430.88 |
-| 2 A | 520.04 | 66.10 | 155.56 | 417.49 |
-| 2 B | 529.29 | 62.45 | 157.72 | 427.08 |
-| Both A | 523.22 | 61.14 | 160.35 | 428.57 |
-| Both B | 530.34 | 63.14 | 154.40 | 428.98 |
+| 1 | 523.44 → 534.63 | 238.98 → 99.76 | 158.19 → 151.56 | 441.27 → 310.90 |
+| 2 | 529.00 → 538.35 | 239.98 → 98.66 | 164.18 → 161.89 | 434.89 → 296.33 |
+| Both | 526.21 → 536.48 | 239.48 → 99.21 | 161.13 → 156.55 | 438.08 → 303.61 |
 
-Over 16 cycles per arm the warm prefill saved 7.27 ms on average and
-decode cost 7.68 ms more. The difference in total time changed sign
-between blocks. The first warm edit in each process proposed 32–48
-drafts on A and 46–50 on B. Small timings and variable draft selection
-limit causal attribution. The new long-context controller is inactive
-at these positions.
+Over 16 cycles per arm, warm prefill saved 140.27 ms and decode cost
+5.80 ms more. The first warm edit per process proposed 32–46 drafts on
+A and 53 on B. The remaining cycles alone averaged 239.43 → 241.13
+tok/s in decode. The long-context draft controller is inactive here.
 
-### Memory
+### Memory and I/O
 
-Mean snapshots after 21,000 input tokens and 64 generated tokens. The
-last column adds process RSS and `reserved_dma_bytes` as a planning
-estimate. File-backed pages are reclaimable. This sum does not measure
-unique physical memory or the maximum over a visit.
+Mean snapshots after 21,000 input tokens and 64 generated tokens.
+RSS plus `reserved_dma_bytes` is a planning estimate. Clean file-backed
+pages are reclaimable. The sum cannot establish unique physical bytes
+or peak use over a visit.
 
 | Mode | Anonymous MiB | File MiB | RSS MiB | DMA MiB | RSS + DMA GiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Strict A | 3,061 | 8,937 | 12,006 | 5,848 | 17.44 |
-| Strict B | 2,867 | 8,940 | 11,820 | 2,304 | 13.79 |
-| Fast A | 2,784 | 8,677 | 11,469 | 7,902 | 18.92 |
-| Fast B | 2,651 | 8,883 | 11,547 | 8,094 | 19.18 |
-| Fast auto A | 3,481 | 8,758 | 12,246 | 7,902 | 19.68 |
-| Fast auto B | 2,738 | 8,931 | 11,682 | 8,094 | 19.31 |
+| Strict A | 2,991 | 8,948 | 11,946 | 5,728 | 17.26 |
+| Strict B | 2,908 | 8,948 | 11,868 | 2,264 | 13.80 |
+| Fast fixed A | 2,683 | 8,770 | 11,461 | 7,902 | 18.91 |
+| Fast fixed B | 2,615 | 8,939 | 11,567 | 8,094 | 19.20 |
+| Fast auto A | 3,470 | 8,761 | 12,239 | 7,902 | 19.67 |
+| Fast auto B | 2,775 | 8,936 | 11,724 | 8,094 | 19.35 |
 
-The native schedule went from two sessions to one. The fast schedule
-retained four sessions with all 161 experts per layer. Each session now
-reserves another 48 MiB for attention. With V huge pages disabled in
-both arms the fast sum increased by 0.26 GiB despite lower anonymous RSS.
-With automatic grouping and paging, anonymous RSS fell by 742 MiB
-and the sum fell by 0.36 GiB using unrounded measurements. Mean process
-storage reads after load in this series were 17.82 → 17.47 MiB.
+Native strict went from two sessions to one. In fast both arms kept all
+161 experts per layer across four sessions. Each session needs an extra
+48 MiB for attention. With V huge pages disabled in both arms, fast RSS
+plus DMA **increased by 0.29 GiB**. Automatic paging saved 694 MiB
+of anonymous memory and 0.32 GiB on the sum, using unrounded values.
 
-The baseline selected mapped weights in the paired visits. In the
-additional `memory` visit its automatic policy selected an anonymous
-repack with 10,050 MiB anonymous at load. Candidate strict averaged
-1,196 MiB anonymous and 8,925 MiB file-backed at load. The difference
-in anonymous footprint measures reclaimability. Both load RSS figures
-are around 10 GiB. Page faults still occurred. Mean process storage
-reads from load to the last turn were 22.24 → 26.66 MiB in strict
-and 19.13 → 17.57 MiB in fast, including reads unrelated to weights.
+The paired visits already used file-backed CPU weights on both arms.
+An [earlier load under different memory pressure](https://github.com/oxstack/oxe/blob/d053ae5f53f9272c8b77613483548305a391d947/docs/lab-notes/MINICPM5-SNAPDRAGON-LONG.csv)
+selected anonymous backing on A, with 10,050 MiB anonymous at load
+(`memory` series). B fast automatic loads averaged 1,237 MiB anonymous
+and 8,927 MiB file-backed. The change makes the CPU weights reclaimable.
+A full warm mapping still consumes about 9 GiB and the CPU needs it for
+decode. The separate W4A8 representation serves device prefill.
+
+Page faults still occurred. From load to the final turn, mean process
+storage reads were 17.56 → 17.61 MiB in strict, 17.56 → 17.57 MiB in fixed
+fast and 18.30 → 17.58 MiB in automatic fast. Mean major fault deltas in
+the same order were 1,078 → 1,082, 1,076 → 1,078 and 1,091 → 1,082.
+These process counters include activity unrelated to the CPU weights.
 
 ### Greedy exactness
 
-Both B strict visits matched B plain for all six requests and 356 generated
-tokens. The two strict visits proposed 15, 33 and 0 drafts and 15, 30 and 0
-drafts on the long turns. The last turn used plain steps. For each visit,
-concatenate the raw bytes of each token digest followed by its exactness
-receipt in request order and hash with SHA-256. All three visits gave
+Both B strict visits matched B plain on all six requests and 356 generated
+tokens. They proposed 15, 31 and 0 drafts and 17, 33 and 0 drafts on the
+three long turns. The last turn used plain steps. For each visit concatenate
+the raw bytes of each token-array SHA-256 followed by its exactness receipt
+in request order and hash the result with SHA-256. All three visits gave
 `0a819c19adf23a5de653eb44fd36c8dae2833a1a158be3c1504628cdc95504bf`.
 
-This verifies strict speculation against plain on the same build, FP16 KV,
-prefill backend and prompt schedule. The long output hashes changed across
-builds as the prefill moved from CPU fallback to HMX. The short token
-hashes matched across builds within each mode.
+This checks greedy strict speculation against plain on the same build with
+FP16 KV, matching prefill backend and prompt schedule. The long outputs
+changed across builds when device attention replaced CPU fallback. The
+short token hashes matched across builds within each mode and schedule.
 
 ### Wire limit
 
 With automatic grouping, B strict processed 65,536 fresh FP16 input tokens
-in 435.57 s (150.46 tok/s) in 16 prefill chunks and generated one token.
-The server requires room for generation, so this test adds a page, setting
-context to 65,792. The first chunk issued 28 attention calls and the other
-15 added 56 each, for 868 total. The last host query preserves the full
-causal prefix. The attention counter, the 65,535 split unit test and the
-server token count cover different parts of this check. The single output
-only tests completion at the boundary. RSS was 13,728 MiB and device
-reservations were 2,288 MiB at the end.
+in 433.76 s (151.09 tok/s) and generated one token. The server requires
+room for generation, so the boundary test adds one page and sets context
+to 65,792. The observed 868 attention calls are consistent with 28 on
+the first group and 56 on each of the next 15 groups. The split unit test
+checks that the 65,536th query keeps its full prefix on the host. A single
+output tests completion at the boundary. RSS was 13,762 MiB and device
+reservations were 2,304 MiB at the end.
 
 ### Explicit Q8_0
 
-A single fast visit with automatic grouping and `--oxe-kv-quant q8_0`
-reported 364, 448 and 504 cumulative Q8 attention calls, accounting
-for every device attention call. At 18,000, 20,100 and 21,000 the
-prefill rates were 393.77, 166.79 and 154.03 tok/s and decode rates
-were 29.09, 20.30 and 26.75 tok/s. The final RSS plus DMA estimate
-was 18.95 GiB. Warm-edit decode reached 137.85 tok/s. Different output
-hashes and draft acceptance make this a precision and workload trade-off.
-The server keeps FP16 as the default in both modes.
+One automatic fast visit with `--oxe-kv-quant q8_0` reported 364, 448 and
+504 cumulative Q8 attention calls, accounting for every device attention
+call. At 18,000, 20,100 and 21,000 the prefill rates were 395.23, 158.26
+and 157.34 tok/s and decode rates were 34.62, 12.75 and 28.97 tok/s.
+RSS plus DMA at the end was 19.18 GiB. Warm-edit decode reached 154.92
+tok/s. Output hashes differed and warm prefill was slower than automatic
+FP16. Q8 remains an explicit choice.
 
 ### Evidence and checks
 
-The [64K replay measurements](MINICPM5-SNAPDRAGON-LONG.csv) number each
-fresh process within its series. `paired` ends with the B plain control.
-`short_fixed` repeats the fast checks twice in ABBA order with fixed
-grouping and paging. `short_auto` covers a separate ABBA with those two
-overrides removed. `boundary` and `kv8` are standalone checks. Memory
-and I/O counters are snapshots, with reads and major faults cumulative
-since process start. The earlier `memory` visit lacks the major fault
-counter. Empty receipts indicate fast mode or a load snapshot. The
-separate 8K benchmark is summarized in the table above.
+The [long replay CSV](MINICPM5-SNAPDRAGON-LONG.csv) numbers fresh
+processes within each series. `paired` ends with the B plain control.
+`short_auto` runs the first three prompts only. `fast_auto` contains
+three ABBA blocks. `sustained` and `sustained_v` contain the 256-token
+runs with automatic paging and V huge pages disabled respectively.
+`http_500` marks failed requests with absent timings. The `cpu_team`
+series compares worker counts on B alone. `boundary` and `kv8`
+are standalone checks. The [8K CSV](MINICPM5-SNAPDRAGON-SHORT.csv)
+includes each cycle of both short-context ABBA blocks. Empty receipts
+indicate fast mode, load or a failed request. Storage reads and major
+faults are cumulative from process startup in the CSV.
 
-The scope wrapper sets a 26 GiB memory limit and `MemorySwapMax=0`.
-Each load row also records the whole visit's allocator and swap checks.
-Every recorded visit had zero peak swap bytes and 490,336 available
-pages in the reserved CMA pool before launch and after SIGTERM and exit.
-The allocation, release and failure counters were unchanged. This tests
-allocator ownership. The instantaneous free-page count in a memory
-summary can also reflect movable cache pages.
+Each scope has a 26 GiB limit and `MemorySwapMax=0`. The first row of
+each visit records allocator and swap checks. All 47 recorded visits
+had zero peak swap bytes and 490,336 available pages in the reserved
+CMA pool before launch and after SIGTERM and exit. Allocation, release
+and failure counter deltas were zero. This checks allocator ownership.
+The instantaneous free-page count in a memory summary can also reflect
+movable cache pages. No recorded long replay reported a device error
+or a MoE CPU retry in the device counters.
+
+During development an 8K run concurrent with a build released its
+prefill mirror under pressure and failed to restore the original
+geometry. The server had required device prefill. That incomplete
+diagnostic recovered CMA and used zero swap. It is excluded from the
+paired measurements. With insufficient headroom the server can still
+release mirrors and refuse an incompatible restore.
 
 Formatting, workspace Clippy across all targets with warnings denied,
-device-feature Clippy, the tree scan and 24 targeted tests passed.
-The tests cover command bounds, staging budgets, split and Q8 paths,
-masked softmax, tap suffixes, deferred KV, strict greedy verification,
-cache taint, exactness receipts and environment documentation.
+device-feature Clippy, the tree scan and 33 targeted tests passed.
+Coverage includes command limits, staging and cgroup budgets, window
+offsets, Q8 paths, masked softmax, tap suffixes, deferred KV, greedy
+parity, sampled rewind, cache taint, pressure restore, exactness receipts
+and environment documentation.
