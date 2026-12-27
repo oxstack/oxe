@@ -537,6 +537,17 @@ pub(super) struct Qsa<'a> {
     s: Shape,
 }
 impl<'a> Qsa<'a> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn projections(&mut self) -> [&mut Linear<'a>; 5] {
+        [
+            &mut self.q,
+            &mut self.k,
+            &mut self.v,
+            &mut self.out,
+            &mut self.iqk,
+        ]
+    }
+
     pub(super) fn exchange(&mut self, bank: &mut Bank) {
         std::mem::swap(&mut self.index, &mut bank.index);
         std::mem::swap(&mut self.cells, &mut bank.cells);

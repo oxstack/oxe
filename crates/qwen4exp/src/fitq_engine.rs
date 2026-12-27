@@ -434,7 +434,8 @@ fn project_group(
     if let (Some(team), Weight::Packed(first)) = (exec.team(), &layers[0].weight) {
         let k = first.plan.k;
         let t = x.len() / k;
-        if t > 0
+        if !first.on_metal()
+            && t > 0
             && t <= LIMIT
             && x.len() == t * k
             && layers.iter().all(|l| {
@@ -1763,7 +1764,7 @@ pub struct FitqQwen4Engine<'a> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     metal_head: Option<metal::Head<'a>>,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    head_mapping: Option<&'a [u8]>,
+    metal_views: &'a Views<'a>,
     serial_head: bool,
     last_head_ns: u64,
     short_commit_ns: Option<u64>,
@@ -1860,7 +1861,7 @@ impl<'a> FitqQwen4Engine<'a> {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             metal_head: None,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-            head_mapping: v.head_mapping(),
+            metal_views: v,
             output: Linear::load(v, "lm_head.weight", s.d, s.vocab)?,
             head_digest: v.model.manifest()["meta"]["tensor_sha256"]["lm_head.weight"]
                 .as_str()
@@ -2051,10 +2052,17 @@ impl<'a> FitqQwen4Engine<'a> {
         if m.checked()?.is_none() {
             return Err(invalid());
         }
-        self.metal_head = Some(metal::Head::new(
-            self.head_mapping.ok_or_else(invalid)?,
+        if self.pos != 0 || self.metal_head.is_some() {
+            return Err(invalid());
+        }
+        let head = metal::Head::new(
+            self.metal_views
+                .metal_mapping(m.desc.shard as usize)
+                .ok_or_else(invalid)?,
             &m.projection(),
-        )?);
+        )?;
+        self.bind_metal_layers()?;
+        self.metal_head = Some(head);
         Ok(())
     }
     pub fn enable_adreno(&mut self) -> Result<()> {
@@ -2123,7 +2131,7 @@ impl<'a> FitqQwen4Engine<'a> {
     pub fn readout_id(&self) -> &'static str {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if self.metal_head.is_some() {
-            return "metal";
+            return "metal-resident-v1";
         }
         #[cfg(all(feature = "fitq-adreno", target_arch = "aarch64"))]
         if self.gpu.is_some() {
@@ -2521,6 +2529,12 @@ impl<'a> FitqQwen4Engine<'a> {
             self.last_proposals = k;
             ids
         } else {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let k = if self.metal_head.is_some() {
+                k.min(3)
+            } else {
+                k
+            };
             self.draft_ids(exec, token, k)?
         };
         Ok(draft)

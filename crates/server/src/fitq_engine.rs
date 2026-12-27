@@ -507,6 +507,8 @@ impl Native {
             Architecture::Qwen => (),
         }
 
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let depth = if external { depth } else { depth.min(3) };
         let mtp = depth > 0 && !external;
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
             let model = if preverified {
@@ -575,6 +577,7 @@ impl Native {
             }
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             let metal = match std::env::var("OXE_FITQ2").as_deref() {
+                _ if std::env::var("OXE_METAL").is_ok_and(|v| v.trim() == "off") => false,
                 Err(std::env::VarError::NotPresent) | Ok("off") => false,
                 Ok(policy @ ("auto" | "on")) => {
                     let enabled = if budget - plan.total >= 512 << 20 {
@@ -584,7 +587,7 @@ impl Native {
                     };
                     match enabled {
                         Ok(()) => {
-                            eprintln!("FITQ Metal output projection enabled");
+                            eprintln!("FITQ Metal trunk, experts and readout enabled");
                             true
                         }
                         Err(e)
@@ -592,7 +595,7 @@ impl Native {
                                 && !std::env::var("OXE_FORBID_FALLBACK")
                                     .is_ok_and(|v| v.trim() == "1") =>
                         {
-                            eprintln!("FITQ Metal head unavailable, using CPU ({e})");
+                            eprintln!("FITQ Metal unavailable, using CPU ({e})");
                             false
                         }
                         Err(e) => return Err(e),
@@ -602,7 +605,11 @@ impl Native {
             };
             #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
             let metal = false;
-            let gpu = if !metal && mtp && budget - plan.total >= 512 << 20 {
+            let gpu = if !cfg!(target_os = "macos")
+                && !metal
+                && mtp
+                && budget - plan.total >= 512 << 20
+            {
                 match session.enable_adreno() {
                     Ok(()) => true,
                     Err(e) => {
@@ -717,7 +724,7 @@ impl Native {
                 }
             }
             if metal {
-                crate::routing::opened("CPU + Metal FITQ head");
+                crate::routing::opened("CPU + Metal FITQ projections");
             } else if gpu {
                 crate::routing::opened("CPU + Adreno");
             }
@@ -1196,7 +1203,13 @@ impl Engine for Native {
         remaining.saturating_sub(1)
     }
     fn arith_id(&self) -> String {
-        let backend = if self.accelerated { "hybrid" } else { "cpu" };
+        let backend = if self.readout == "metal-resident-v1" {
+            "metal"
+        } else if self.accelerated {
+            "hybrid"
+        } else {
+            "cpu"
+        };
         let kv = self.kv_layout;
         format!("fitq2-{backend}-a8-{kv}-{}", self.readout)
     }
@@ -1957,6 +1970,17 @@ mod tests {
 
     #[test]
     fn materialized_state_restores_gdn_qsa_and_mtp_after_rollback() {
+        check_materialized(false);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires Apple GPU"]
+    fn metal_fitq_materialized_state() {
+        check_materialized(true);
+    }
+
+    fn check_materialized(_metal: bool) {
         use crate::engine::{FastConfig, FastMode};
         let dir = tempfile::tempdir().unwrap();
         testkit::write(dir.path());
@@ -1965,6 +1989,10 @@ mod tests {
             let model = FitqModel::open(&path, false)?;
             let views = model.load()?;
             let mut session = testkit::mtp_session(&views)?;
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            if _metal {
+                session.enable_metal()?;
+            }
             session.set_context_copy(true)?;
             run(
                 requests,
@@ -1992,6 +2020,19 @@ mod tests {
         assert_eq!(native.snapshot_size_hint(), Native::snapshot_bytes(&snap));
         let mut saved = native.save_state_vec().unwrap();
         assert_eq!(saved.len(), native.state_size_hint());
+        assert_eq!(&saved[..8], b"FITQ2ST2");
+        let mut reference = testkit::mtp_session(&views).unwrap();
+        reference.set_context_copy(true).unwrap();
+        reference.prefill(&mut Executor::Cpu, &prompt).unwrap();
+        let mut state = Vec::new();
+        reference
+            .transfer_state(
+                fitq::state::Transfer::Save(&mut state),
+                &prompt,
+                &Executor::Cpu,
+            )
+            .unwrap();
+        assert_eq!(*snap.state, state);
         let next = plain.step(17).unwrap();
         let after = plain.step(23).unwrap();
         let turbo = FastMode::Turbo(FastConfig::default_turbo());

@@ -488,6 +488,13 @@ impl Executor<'_, '_> {
         out: &mut [f32],
     ) -> Result<()> {
         let checked = m.checked()?;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if let Some(shard) = &m.metal {
+            return shard
+                .lock()
+                .map_err(|_| invalid())?
+                .project(&p, a, tokens, out);
+        }
         #[cfg(feature = "npu-prefill")]
         if let Self::Hexagon(stage) = self {
             if tokens >= 16 {
@@ -786,6 +793,14 @@ fn bitmap_matches_naive_scatter() {
     assert!(scatter_routes(&[&[r, r]], &mut buckets, &mut order).is_err());
 }
 impl<'a> Experts<'a> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(super) fn resident_matrices(&mut self) -> Result<impl Iterator<Item = &mut Matrix<'a>>> {
+        if self.pager.is_some() {
+            return Err(invalid());
+        }
+        Ok(self.matrices.iter_mut().flatten())
+    }
+
     pub fn open(
         views: &'a Views<'_>,
         mode: FitqExpertResidency,
@@ -1020,6 +1035,7 @@ impl<'a> Experts<'a> {
         #[cfg(not(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
         let resident = true;
         let shard = resident
+            && !rows[0][0].on_metal()
             && t <= 8
             && order.len() < 2 * exec.team().map_or(0, |team| team.pool.nthreads())
             && k == 2048
@@ -1650,6 +1666,8 @@ impl MatrixFixture {
                 rot_out: 128,
                 shard: 0,
             },
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: None,
             checked: Default::default(),
             plan,
             weights: &weights[..plan.bytes().unwrap()],

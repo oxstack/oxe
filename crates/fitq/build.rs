@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 fn main() {
+    println!("cargo:rerun-if-changed=../metal/src/archive.h");
     println!("cargo:rerun-if-changed=csrc");
     if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
         if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {

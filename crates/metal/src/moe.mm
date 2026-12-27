@@ -1223,7 +1223,7 @@ extern "C" bool oxe_mini_linear_probe(const char *source, const void *weights, s
                 auto data=static_cast<const uint32_t *>(y.contents);
                 for (unsigned i=rows*n;i<16*n;++i) if (data[i]!=UINT32_MAX) return false;
             }
-            if (n==65536 && (rows==1 || rows==4 || rows==8 || rows==16)) {
+            if (n==65536 && (rows==1 || rows==4 || rows==8 || rows==9 || rows==16)) {
               for (unsigned trial=0;trial<8;++trial) {
                 auto begin=std::chrono::steady_clock::now();
                 auto timed=[queue commandBuffer];

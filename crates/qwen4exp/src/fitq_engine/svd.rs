@@ -569,16 +569,17 @@ fn legacy_shortlist_reranks_even_without_dynamic_reranking() {
     let views = model.load().unwrap();
     // Equal approximate scores nominate the lowest blocks. Limit the synthetic
     // packed matrix to 32 rotations so any expansion beyond them fails.
+    let original = views.matrix("lm_head.weight").unwrap();
+    let weights = original.weights.repeat(32 * (D / 128));
+    let signs = original.signs.repeat(D / 128);
+    let out_signs = original.out_signs.unwrap().repeat(32);
+    let scales = original.scales.repeat(32);
     let mut m = views.matrix("lm_head.weight").unwrap();
     m.plan.k = D;
     m.plan.n = 32 * 128;
-    let weights = m.weights.repeat(m.plan.n / 128 * (D / 128));
-    let signs = m.signs.repeat(D / 128);
-    let out_signs = m.out_signs.unwrap().repeat(32);
     m.weights = &weights;
     m.signs = &signs;
     m.out_signs = Some(&out_signs);
-    let scales = m.scales.repeat(32);
     m.scales = std::borrow::Cow::Borrowed(&scales);
     let mut output = super::Linear::load(&views, "lm_head.weight", 128, 128).unwrap();
     output.weight = super::Weight::Packed(Box::new(m));
