@@ -439,7 +439,7 @@ cores for prompt segments of at least 64 tokens. Use
 is the Apple Linux default because forced Vulkan attention changed greedy output.
 
 > **Recommended drafting setup:**
-> - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: use built-in `blk.40` MTP + widened SAM. To reuse an existing DFlash2 file, pass `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf`.
+> - **`Qwen4-35B-A3B` (`UD-Q4_K_S`)**: use built-in `blk.40` MTP + widened SAM. To reuse an existing DFlash2 file, pass `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf`. For coding-agent and tool-calling loops, an agent-tuned drop-in DFlash2 checkpoint (`dari-ai/Qwen4-35B-A3B-DFlash2-Agent`) measured **+34.6% to +44.1%** on tool/agent turns (with `-8.2%` to `-14.7%` on plain prose/non-tool edits) in a Snapdragon X Plus ABBA check ([lab note](docs/lab-notes/V012-QWEN4-DFLASH2-AGENT-X-PLUS.md)).
 > - **`MiniCPM5-15B-A2.5B` (`Q4_K_M`)**: pair with `MiniCPM5-15B-A2.5B-DSpark.gguf` (`Tree-DSpark + SAM-15 + WorkspaceSam + TokenRecycler/Ouroboros`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 4096` *(Adreno Vulkan `vk_attn` auto-enabled by default!)*.
 > - **`Nanbeige4.3-3B` (`Q6_K`)**: pair with `Nanbeige4.3-3B-Dflash2-Q4_K_M.gguf` (native `DFlash2 + SAM + WorkspaceSam + TokenRecycler/Ouroboros`, auto-discovered) + `--oxe-npu-prefill device --ubatch-size 4096` *(Adreno `vk_attn` Wave 3 `Q8 GQA=6` + Hybrid GPU/CPU KV-head split auto-enabled!)*.
 >

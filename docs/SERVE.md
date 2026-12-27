@@ -580,7 +580,11 @@ disable the defaults.
 
 A nearby DFlash2 file is ignored. To use it, pass
 `--draft-model /path/to/Qwen4-35B-A3B-DFlash2-BF16.gguf` to `oxe models add`.
-Existing explicit draft paths in `models.toml` continue to work.
+Existing explicit draft paths in `models.toml` continue to work. For coding-agent
+and tool-calling workloads, the drop-in `dari-ai/Qwen4-35B-A3B-DFlash2-Agent`
+checkpoint improved tool/agent decode by **+34.6% to +44.1%** (while trading
+`-8.2%` to `-14.7%` on plain prose/non-tool edits) in a Snapdragon X Plus ABBA
+comparison ([lab note](lab-notes/V012-QWEN4-DFLASH2-AGENT-X-PLUS.md)).
 
 The native `qwen4` engine stores compact `Q8_0`/`Q4_0` KV (`kv_bytes_per_position = 11520`, ~12.7 KiB/tok total),
 and streams the 11.5 GiB n-gram table from SSD via async `io_uring` `O_DIRECT` into a bounded
