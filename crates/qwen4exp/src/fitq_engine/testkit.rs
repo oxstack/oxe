@@ -100,6 +100,9 @@ impl Fixture {
                 half::bf16::from_f32(v).to_le_bytes()
             })
             .collect();
+        self.bf_data(name, shape, data);
+    }
+    fn bf_data(&mut self, name: &str, shape: &[usize], data: Vec<u8>) {
         self.put(
             name,
             json!({"kind":"exact","dtype":"BF16","shape":shape,"role":"native"}),
@@ -186,12 +189,36 @@ impl Fixture {
         }
     }
     pub(super) fn write(dir: &Path) {
+        Self::build(dir, &[]);
+    }
+    fn build(dir: &Path, sequence: &[u8]) {
         let mut f = Self {
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"snapshot":"2.0","model":{"config_sha256":"a".repeat(64)},"names":{"layers":"model.language_model.layers.","experts":"mlp.experts","embedding":"model.language_model.embed_tokens.weight","head":"lm_head.weight"},"tensor_sha256":{},"signature":"0".repeat(64)},"tensors":{}}),
             files: std::array::from_fn(|_| Shard::new()),
         };
-        f.bf(&format!("{ROOT}.embed_tokens.weight"), &[128, 128]);
-        f.matrix("lm_head.weight", 128, 128, CodeId::Fq6);
+        let embed = format!("{ROOT}.embed_tokens.weight");
+        if sequence.is_empty() {
+            f.bf(&embed, &[128, 128]);
+            f.matrix("lm_head.weight", 128, 128, CodeId::Fq6);
+        } else {
+            // A dominant one-hot residual and a sparse readout make the
+            // chosen ASCII transitions win through the real causal graph.
+            let mut embeddings = vec![half::bf16::ZERO; 128 * 128];
+            let mut head = embeddings.clone();
+            for i in 0..128 {
+                embeddings[129 * i] = half::bf16::from_f32(128.);
+            }
+            for pair in sequence.windows(2) {
+                head[usize::from(pair[1]) * 128 + usize::from(pair[0])] = half::bf16::ONE;
+            }
+            for (name, data) in [(embed.as_str(), embeddings), ("lm_head.weight", head)] {
+                f.bf_data(
+                    name,
+                    &[128, 128],
+                    data.into_iter().flat_map(half::bf16::to_le_bytes).collect(),
+                );
+            }
+        }
         f.mix(&format!("{ROOT}.hyper_connection_mixer"), false);
         for l in 0..4 {
             f.layer(&format!("{ROOT}.layers.{l}"), l == 3)
@@ -274,6 +301,11 @@ impl Fixture {
 /// Signed synthetic checkpoint for native integration tests, not accepted by new().
 pub fn write(dir: &Path) {
     Fixture::write(dir);
+}
+/// Signed miniature with a reproducible greedy continuation for HTTP tests.
+pub fn write_sequence(dir: &Path, sequence: &[u8]) {
+    assert!(sequence.is_ascii() && sequence.len() >= 2);
+    Fixture::build(dir, sequence);
 }
 pub fn session<'a>(views: &'a Views<'_>) -> Result<FitqQwen4Engine<'a>> {
     FitqQwen4Engine::load(

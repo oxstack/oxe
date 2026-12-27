@@ -1768,6 +1768,7 @@ pub struct FitqQwen4Engine<'a> {
     serial_head: bool,
     last_head_ns: u64,
     short_commit_ns: Option<u64>,
+    scored_ids: Vec<u32>,
     checkpoint: Option<(usize, [u32; 2])>,
     sampled_probs: [Vec<f64>; 2],
     trunk_input: Vec<f32>,
@@ -1879,6 +1880,7 @@ impl<'a> FitqQwen4Engine<'a> {
             serial_head: false,
             last_head_ns: 0,
             short_commit_ns: None,
+            scored_ids: Vec::new(),
             checkpoint: None,
             sampled_probs: Default::default(),
             trunk_input: Vec::new(),
@@ -1924,6 +1926,7 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         self.identity = None;
         self.checkpoint = None;
+        self.scored_ids.clear();
         self.broken = false;
         self.last.clear();
         self.ple.prev = [self.ple.eos; 2];
@@ -2244,6 +2247,19 @@ impl<'a> FitqQwen4Engine<'a> {
             return Err(invalid());
         }
         self.identity.get_or_insert(backend);
+        self.scored_ids.clear();
+        // Keep the prompt identity, but use the same A8 decode graph for
+        // every verified row, even across the QFloat prefill threshold.
+        #[cfg(feature = "npu-prefill")]
+        let mut cpu;
+        #[cfg(feature = "npu-prefill")]
+        let exec = match exec {
+            Executor::HybridQFloat(team, ..) if all || tokens.len() == 1 => {
+                cpu = Executor::CpuTeam(team);
+                &mut cpu
+            }
+            _ => exec,
+        };
         self.broken = true;
         let d = self.s.d;
         let mut x = std::mem::take(&mut self.trunk_input);
@@ -2416,42 +2432,47 @@ impl<'a> FitqQwen4Engine<'a> {
         max_emit: usize,
         draft_k: usize,
     ) -> Result<Vec<u32>> {
+        self.greedy_step_with_sam(exec, token, max_emit, draft_k, &[])
+    }
+
+    /// A bounded, request-scoped SAM proposal may supply the first rung
+    /// of the copy ladder. Only the target can advance the committed history.
+    pub fn greedy_step_with_sam(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+        max_emit: usize,
+        draft_k: usize,
+        sam: &[u32],
+    ) -> Result<Vec<u32>> {
         let limit = max_emit.min(self.capacity - self.pos);
         if self.broken
             || self.last.is_empty()
             || limit == 0
             || !(1..=8).contains(&draft_k)
             || token as usize >= self.s.vocab
-        {
-            return Err(invalid());
-        }
-        // QFloat has a distinct numerical identity. Greedy copy verification
-        // must use the same A8 graph as the committed prefix.
-        if self.identity != Some(self.backend(exec))
-            || !matches!(
-                self.identity,
-                Some(PrefillIdentity::OryonA8_128 | PrefillIdentity::HexagonA8_128)
-            )
+            || self.identity != Some(self.backend(exec))
         {
             return Err(invalid());
         }
         let copy = self.copy.as_mut().ok_or_else(invalid)?;
         self.last_proposals = 0;
-        if let Some(ids) = copy.draft(token, limit) {
-            self.last_proposals = ids.len() - 1;
-            let emitted = self.verify_burst(exec, &ids)?;
+        if let Some(ids) = copy.propose(token, limit, sam) {
+            let emitted = self.verify_linear(exec, &ids)?;
             self.copy.as_mut().unwrap().record(ids.len(), emitted.len());
             return Ok(emitted);
         }
         if limit > 1 {
             copy.miss();
         }
-        if self.mtp.is_some() && limit > 1 {
+        if (self.mtp.is_some() || self.companion.is_some()) && limit > 1 {
             let k = draft_k.min(limit - 1);
             let emitted = self.speculative_step_with(exec, token, k)?;
-            let copy = self.copy.as_mut().unwrap();
-            copy.mtp_proposals += self.last_proposals;
-            copy.mtp_accepted += emitted.len() - 1;
+            if self.companion.is_none() {
+                let copy = self.copy.as_mut().unwrap();
+                copy.mtp_proposals += self.last_proposals;
+                copy.mtp_accepted += emitted.len() - 1;
+            }
             return Ok(emitted);
         }
         Ok(vec![greedy(&self.prefill(exec, &[token])?)? as u32])
@@ -2518,10 +2539,16 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
-        let draft = self.proposals(exec, token, k)?;
+        let draft = self.proposals(exec, token, k, true)?;
         self.verify_burst(exec, &draft)
     }
-    fn proposals(&mut self, exec: &mut Executor<'_, '_>, token: u32, k: usize) -> Result<Vec<u32>> {
+    fn proposals(
+        &mut self,
+        exec: &mut Executor<'_, '_>,
+        token: u32,
+        k: usize,
+        greedy: bool,
+    ) -> Result<Vec<u32>> {
         let draft = if let Some(draft) = &self.companion {
             let mut anchor = vec![0.; self.s.d];
             let mut mask = anchor.clone();
@@ -2530,6 +2557,11 @@ impl<'a> FitqQwen4Engine<'a> {
                 .expand(draft.mask() as usize * self.s.d, &mut mask);
             let mut ids = vec![token];
             ids.extend(draft.propose(self.pos, token, k, &anchor, &mask, |x| {
+                if let (true, Some(svd::Proposal::Legacy(head))) = (greedy, &self.draft_head) {
+                    let mut scores = Vec::new();
+                    head.project(exec, x, &mut scores)?;
+                    return Ok(scores);
+                }
                 self.output.run(exec, x)
             })?);
             self.last_proposals = k;
@@ -2560,12 +2592,14 @@ impl<'a> FitqQwen4Engine<'a> {
         {
             return Err(invalid());
         }
-        let ids = self.proposals(exec, token, k)?;
-        self.mark_spec();
-        self.broken = false;
+        let ids = self.proposals(exec, token, k, false)?;
+        let inline = self.begin_verify(ids.len());
         let logits = self.forward(exec, &ids, true)?;
         if logits.len() != ids.len() * self.s.vocab || !logits.iter().all(|x| x.is_finite()) {
             return Err(invalid());
+        }
+        if inline {
+            self.scored_ids.clone_from(&ids);
         }
         if let Some(copy) = &mut self.copy {
             copy.history.extend_from_slice(&ids);
@@ -2580,6 +2614,15 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     /// After sampled rejection keep the original boundary armed for stops.
     pub fn trim_points(&mut self, exec: &mut Executor<'_, '_>, keep: &[u32]) -> Result<()> {
+        if !keep.is_empty()
+            && keep.len() < self.scored_ids.len()
+            && self.scored_ids.starts_with(keep)
+            && self.identity == Some(self.backend(exec))
+        {
+            self.commit_short_prefix(keep);
+            self.scored_ids.clear();
+            return Ok(());
+        }
         self.restore_spec()?;
         self.mark_spec();
         self.replay_verified(exec, keep)
@@ -2671,6 +2714,7 @@ impl<'a> FitqQwen4Engine<'a> {
         self.checkpoint = Some((pos, prev));
     }
     fn restore_spec(&mut self) -> Result<()> {
+        self.scored_ids.clear();
         let (pos, prev) = self.checkpoint.take().ok_or_else(invalid)?;
         // Restore by swapping ownership, without copying the state back.
         let mut pending = self.pending.iter().copied();
@@ -2698,7 +2742,7 @@ impl<'a> FitqQwen4Engine<'a> {
         }
         Ok(())
     }
-    /// Reserve K intermediate states for short greedy verification. Callers
+    /// Reserve K intermediate states for short verification. Callers
     /// include this separate allowance in admission before enabling the path.
     pub fn reserve_verify(&mut self, k: usize, budget: usize) -> Result<()> {
         if !(1..=8).contains(&k)
@@ -2709,15 +2753,17 @@ impl<'a> FitqQwen4Engine<'a> {
             return Err(invalid());
         }
         let mut elements = self.ple.conv.history.len();
+        let mut banks = 1;
         for layer in &self.layers {
             if let Attention::Gdn(g) = &layer.attention {
+                banks += 2;
                 elements = elements
                     .checked_add(g.state.len())
                     .and_then(|v| v.checked_add(g.conv.history.len()))
                     .ok_or_else(invalid)?;
             }
         }
-        if elements > budget / 4 / k {
+        if crate::fitq_admission::checkpoint_bytes(elements, banks, k)? > budget {
             return Err(Error::other("FITQ verify checkpoint budget exceeded"));
         }
         let allocate = |n| (0..k).map(|_| vec![0.; n]).collect::<Vec<_>>();
@@ -2737,6 +2783,7 @@ impl<'a> FitqQwen4Engine<'a> {
     }
 
     fn commit_short_prefix(&mut self, ids: &[u32]) {
+        let timer = std::time::Instant::now();
         let (start, prev) = self.checkpoint.unwrap();
         let index = ids.len() - 1;
         self.pos = start + ids.len();
@@ -2773,8 +2820,10 @@ impl<'a> FitqQwen4Engine<'a> {
             .copy_from_slice(&self.trunk_input[index * width..ids.len() * width]);
         self.trunk_input.truncate(ids.len() * width);
         if let Some(copy) = &mut self.copy {
+            copy.history.truncate(start);
             copy.history.extend_from_slice(ids);
         }
+        self.short_commit_ns = Some(timer.elapsed().as_nanos() as u64);
     }
 
     /// Restore the last speculative boundary, replaying only kept inputs.
@@ -2798,18 +2847,39 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     fn replay_verified(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<()> {
         // Keep exact replay below the fused prefill threshold as well.
-        for chunk in ids.chunks(32) {
+        #[cfg(feature = "npu-prefill")]
+        let width = if matches!(exec, Executor::HybridQFloat(..)) {
+            1
+        } else {
+            32
+        };
+        #[cfg(not(feature = "npu-prefill"))]
+        let width = 32;
+        for chunk in ids.chunks(width) {
             let logits = self.prefill(exec, chunk)?;
             self.recycle_logits(logits);
         }
         Ok(())
     }
-    fn verify_burst(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<Vec<u32>> {
-        if !(1..=128).contains(&ids.len()) {
+    /// Verify a target-selected anchor and external greedy proposals.
+    /// Reject malformed candidates before arming the rollback journal.
+    pub fn verify_linear(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<Vec<u32>> {
+        if self.broken
+            || self.last.is_empty()
+            || self.identity != Some(self.backend(exec))
+            || !(2..=128).contains(&ids.len())
+            || ids.len() > self.capacity - self.pos
+            || ids.iter().any(|&id| id as usize >= self.s.vocab)
+        {
             return Err(invalid());
         }
+        self.last_proposals = ids.len() - 1;
+        self.verify_burst(exec, ids)
+    }
+    fn begin_verify(&mut self, width: usize) -> bool {
         self.mark_spec();
-        let inline = ids.len() > 1 && ids.len() <= self.ple.conv.checkpoints.len() + 1;
+        self.short_commit_ns = None;
+        let inline = width > 1 && width <= self.ple.conv.checkpoints.len() + 1;
         if inline {
             self.ple.conv.recording = true;
             for layer in &mut self.layers {
@@ -2819,6 +2889,13 @@ impl<'a> FitqQwen4Engine<'a> {
             }
         }
         self.broken = false;
+        inline
+    }
+    fn verify_burst(&mut self, exec: &mut Executor<'_, '_>, ids: &[u32]) -> Result<Vec<u32>> {
+        if !(1..=128).contains(&ids.len()) {
+            return Err(invalid());
+        }
+        let inline = self.begin_verify(ids.len());
         let mut winners = Vec::new();
         let logits = self.forward_with_draft(exec, ids, true, None, Some(&mut winners))?;
         self.broken = true;
@@ -2839,11 +2916,8 @@ impl<'a> FitqQwen4Engine<'a> {
             emitted
         };
         self.recycle_logits(logits);
-        self.short_commit_ns = None;
         if inline && emitted.len() < ids.len() {
-            let start = std::time::Instant::now();
             self.commit_short_prefix(&ids[..emitted.len()]);
-            self.short_commit_ns = Some(start.elapsed().as_nanos() as u64);
         } else if emitted.len() < ids.len() {
             self.restore_spec()?;
             // A correction may itself contain a stop sequence.

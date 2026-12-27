@@ -14,6 +14,22 @@ pub(super) struct ContextCopy {
 }
 
 impl ContextCopy {
+    pub fn propose(&self, token: u32, limit: usize, sam: &[u32]) -> Option<Vec<u32>> {
+        // Avoid scanning the prompt for a short match already found by SAM.
+        // Confirmed runs may still expand through the wider copy ladder.
+        if self.level > 0 || sam.is_empty() {
+            if let Some(ids) = self.draft(token, limit) {
+                return Some(ids);
+            }
+        }
+        let count = sam.len().min(15).min(limit.saturating_sub(1));
+        (count > 0).then(|| {
+            std::iter::once(token)
+                .chain(sam[..count].iter().copied())
+                .collect()
+        })
+    }
+
     pub fn draft(&self, token: u32, limit: usize) -> Option<Vec<u32>> {
         let width = limit.min(WIDTHS[self.level]);
         let h = &self.history;

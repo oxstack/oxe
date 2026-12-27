@@ -9,15 +9,38 @@ use std::{
 };
 use tokenizer::{gguf_meta::Meta, Tokenizer};
 
-pub const CHAT: &str = r#"{%- if tools -%}{{ raise_exception('FITQ text chat does not support tools') }}{%- endif -%}
-{%- if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{ raise_exception('unsupported reasoning effort') }}{%- endif -%}
+pub const CHAT: &str = r#"{%- if reasoning_effort is defined and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}{{ raise_exception('unsupported reasoning effort') }}{%- endif -%}
 {%- set effort = reasoning_effort|default('high') if enable_thinking|default(true) else 'off' -%}
-{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.<|im_end|>\n' -}}
-{%- for m in messages -%}
-{%- if m.role not in ('system','assistant','user') or m.tool_calls or m.content is not string -%}{{ raise_exception('expected a text message') }}{%- endif -%}
-{{- '<|im_start|>' ~ m.role ~ '\n' -}}
-{%- if m.role == 'assistant' -%}{{- '<think>' ~ (m.reasoning_content|default('', true)|trim) ~ '</think>' ~ (m.content|trim) -}}{%- else -%}{{- m.content -}}{%- endif -%}
+{{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
+{%- if tools -%}
+{{- '\n\n# Tools\n<tools>' -}}
+{%- for tool in tools -%}{{- '\n' ~ (tool|tojson) -}}{%- endfor -%}
+{{- '\n</tools>\n\nUse this format for a tool call, with one parameter block per argument.\n<tool_call>\n<function=name>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>' -}}
+{%- endif -%}
 {{- '<|im_end|>\n' -}}
+{%- for m in messages -%}
+{%- if m.role not in ('system','assistant','user','tool') or (m.tool_calls and m.role != 'assistant') or m.content is not string -%}{{ raise_exception('expected a text message') }}{%- endif -%}
+{%- if m.role == 'tool' -%}
+{%- if loop.first or messages[loop.index0-1].role != 'tool' -%}{{- '<|im_start|>user' -}}{%- endif -%}
+{{- '\n<tool_response>\n' ~ m.content ~ '\n</tool_response>' -}}
+{%- if loop.last or messages[loop.index0+1].role != 'tool' -%}{{- '<|im_end|>\n' -}}{%- endif -%}
+{%- else -%}
+{{- '<|im_start|>' ~ m.role ~ '\n' -}}
+{%- if m.role == 'assistant' -%}
+{{- '<think>' ~ (m.reasoning_content|default('', true)|trim) ~ '</think>' ~ (m.content|trim) -}}
+{%- for call in m.tool_calls -%}
+{%- set fn = call.function -%}
+{%- if fn.arguments is not mapping or '<' in fn.name or '>' in fn.name or '\n' in fn.name or '\r' in fn.name -%}{{ raise_exception('invalid tool call') }}{%- endif -%}
+{{- '\n<tool_call>\n<function=' ~ fn.name ~ '>\n' -}}
+{%- for k, v in fn.arguments.items() -%}
+{%- if '<' in k or '>' in k or '\n' in k or '\r' in k -%}{{ raise_exception('invalid parameter name') }}{%- endif -%}
+{{- '<parameter=' ~ k ~ '>\n' ~ (v if v is string else v|tojson) ~ '\n</parameter>\n' -}}
+{%- endfor -%}
+{{- '</function>\n</tool_call>' -}}
+{%- endfor -%}
+{%- else -%}{{- m.content -}}{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- endif -%}
 {%- endfor -%}
 {%- if add_generation_prompt -%}{{- '<|im_start|>assistant\n<think>' -}}{%- if effort == 'off' -%}{{- '</think>' -}}{%- endif -%}{%- endif -%}"#;
 

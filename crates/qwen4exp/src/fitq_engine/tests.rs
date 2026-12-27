@@ -712,3 +712,131 @@ fn ordered_group_norm_rotation_and_router() {
         }
     }
 }
+
+#[test]
+fn verify_admission_matches_banks_and_partial_commit() -> Result<()> {
+    use crate::fitq_admission::{checkpoint_bytes, verify_workspace};
+    let dir = tempfile::tempdir()?;
+    Fixture::write(dir.path());
+    let model = FitqModel::open(dir.path(), false)?;
+    let views = model.load()?;
+    let bytes = |s: Shape, k| {
+        let gdn = (0..s.layers).filter(|i| i % 4 != 3).count();
+        let values = gdn * (s.values * 16384 + (s.keys * 2 + s.values) * 384) + 36 * s.d;
+        checkpoint_bytes(values, gdn * 2 + 1, k).unwrap()
+    };
+    assert_eq!(verify_workspace(0)?, 0);
+    assert_eq!(verify_workspace(1)?, 0);
+    assert!(verify_workspace(9).is_err());
+    for k in 2..=8 {
+        assert_eq!(verify_workspace(k)?, bytes(QWEN, k));
+        let mut target = testkit::mtp_session(&views)?;
+        let budget = bytes(MINI, k);
+        target.set_context_copy(true)?;
+        assert!(target.reserve_verify(k, budget - 1).is_err());
+        target.reserve_verify(k, budget)?;
+        let allocated = |banks: &Vec<Vec<f32>>| {
+            banks.capacity() * size_of::<Vec<f32>>()
+                + banks
+                    .iter()
+                    .map(|b| b.capacity() * size_of::<f32>())
+                    .sum::<usize>()
+        };
+        let mut actual = allocated(&target.ple.conv.checkpoints);
+        for layer in &target.layers {
+            if let Attention::Gdn(g) = &layer.attention {
+                actual += allocated(&g.checkpoints) + allocated(&g.conv.checkpoints);
+            }
+        }
+        assert_eq!(actual, budget);
+        let mut plain = testkit::session(&views)?;
+        let prompt = [1, 3, 5];
+        let mut cpu = Executor::Cpu;
+        let row = plain.prefill(&mut cpu, &prompt)?;
+        target.prefill(&mut cpu, &prompt)?;
+        let anchor = greedy(&row)? as u32;
+        let hit = greedy(&plain.step(anchor)?)? as u32;
+        let correction = greedy(&plain.step(hit)?)? as u32;
+        let mut ids = vec![anchor, hit];
+        ids.resize(k + 1, (correction + 1) % 128);
+        assert_eq!(target.verify_linear(&mut cpu, &ids)?, [hit, correction]);
+        assert!(target.last_verify_times().1.is_some(), "replayed depth {k}");
+        assert_eq!(target.position(), plain.position());
+        assert_eq!(target.step(correction)?, plain.step(correction)?);
+
+        let (scored, _) = target.score_points(&mut cpu, 3, k)?;
+        target.trim_points(&mut cpu, &scored[..2])?;
+        assert!(target.last_verify_times().1.is_some());
+        assert_eq!(
+            target.copy.as_ref().unwrap().history.len(),
+            target.position()
+        );
+        for &id in &scored[..2] {
+            plain.step(id)?;
+        }
+        assert_eq!(target.step(4)?, plain.step(4)?);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "npu-prefill")]
+#[test]
+fn qfloat_copy_linear_and_mtp_use_plain_decode_arithmetic() -> Result<()> {
+    use oxn::fitq::{Code, Shape as Tile, Staging};
+    let dir = tempfile::tempdir()?;
+    Fixture::write(dir.path());
+    let model = FitqModel::open(dir.path(), false)?;
+    let views = model.load()?;
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..1], std::time::Duration::ZERO)?;
+    let team = crate::fitq_experts::CpuTeam::for_test(&pool);
+    let mut emu = oxn::emu::Emu::new(8 << 20, 1);
+    let mut stage = Staging::new(
+        &mut emu,
+        Tile {
+            m: 64,
+            k: 128,
+            n: 128,
+            code: Code::Fq6,
+        },
+    )
+    .map_err(Error::other)?;
+    let mut exec = Executor::HybridQFloat(&team, &mut stage, 128);
+    let mut target = testkit::mtp_session(&views)?;
+    target.reserve_verify(5, 2 << 20)?;
+    target.set_context_copy(true)?;
+    let mut plain = testkit::session(&views)?;
+    let prompt = [
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 1, 2, 3, 4, 5,
+    ];
+    assert_eq!(
+        target.prefill(&mut exec, &prompt)?,
+        plain.prefill(&mut exec, &prompt)?
+    );
+    assert_eq!(target.identity(), Some(PrefillIdentity::HexagonQFloat(128)));
+    let mut token = 6;
+    for source in 0..5 {
+        let winners = match source {
+            0 => target.context_copy_step_with(&mut exec, token, 16, 5)?,
+            1 => target.greedy_step_with_sam(&mut exec, token, 16, 5, &[37; 15])?,
+            2 => target.verify_linear(&mut exec, &[token, 121, 122, 123])?,
+            3 => {
+                let mut wide = [37; 64];
+                wide[0] = token;
+                target.verify_linear(&mut exec, &wide)?
+            }
+            _ => target.speculative_step_with(&mut exec, token, 5)?,
+        };
+        for winner in winners {
+            assert_eq!(greedy(&plain.step(token)?)? as u32, winner);
+            token = winner;
+        }
+        assert_eq!(target.position(), plain.position());
+    }
+    assert_eq!(
+        target.context_copy_stats().unwrap().0.iter().sum::<usize>(),
+        2
+    );
+    assert_eq!(target.step(token)?, plain.step(token)?);
+    Ok(())
+}

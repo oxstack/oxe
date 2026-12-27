@@ -5162,12 +5162,52 @@ mod tests {
         let limits = BatchSpec::Auto.budgets(64, slots.len());
         let chains = slots
             .each_mut()
-            .map(|s| qwen4_driver::propose(s, 15, 64, limits));
+            .map(|s| qwen4_driver::propose(s, 15, 64, limits, false));
         assert!(chains[0].tokens.starts_with(&[7, 8, 9, 10, 11]));
         for c in &chains[1..] {
             assert_eq!(c.tokens, [7]);
             assert_eq!(c.neural, 0);
         }
+    }
+
+    #[test]
+    fn mixed_sweep_scopes_native_workspace_and_tool_proposals() {
+        use crate::workspace_sam::{WorkspaceSamKey, WorkspaceSamScope, WorkspaceSamStore};
+        let store = Arc::new(WorkspaceSamStore::new());
+        let scope =
+            |tenant| WorkspaceSamScope::new(WorkspaceSamKey::new(tenant, "test"), store.clone());
+        scope(1).observe_tokens(&(1..=32).collect::<Vec<_>>());
+        let mut slot = make_slot(FastMode::Strict);
+        slot.gp = crate::tests::greedy();
+        slot.gp.n_predict = 32;
+        slot.gp.spec_depth = None;
+        slot.prompt = (1..6).collect();
+        slot.pending_tok = Some(6);
+        slot.tokens = vec![6];
+        slot.n_decoded = 1;
+        for (tenant, ephemeral, expected) in [(1, false, 16), (2, false, 1), (1, true, 1)] {
+            slot.gp.sam_scope = Some(scope(tenant));
+            slot.gp.ephemeral = ephemeral;
+            let c = qwen4_driver::propose(&mut slot, 5, 128, (16, 5), true);
+            assert!(!c.tool);
+            assert_eq!(c.tokens, (6..6 + expected).collect::<Vec<_>>());
+        }
+
+        let tok = crate::tests_hotfix::synthetic_tokenizer();
+        slot.gp = crate::tool_sam::tests::schema();
+        slot.gp.spec_depth = None;
+        slot.tokens = tok.encode("<tool_call>\n", false, false);
+        slot.pending_tok = slot.tokens.last().copied();
+        let mut tool = crate::tool_sam::ToolSam::new(&tok, &[], &slot.gp);
+        for &id in &slot.tokens {
+            tool.commit(&tok, id);
+        }
+        slot.tool_sam = Some(Box::new(tool));
+        let c = qwen4_driver::propose(&mut slot, 16, 128, (16, 5), true);
+        assert!(c.tool);
+        assert_eq!(c.neural, 0);
+        assert_eq!(c.tokens.first().copied(), slot.pending_tok);
+        assert_eq!(tok.decode(&c.tokens[1..], true), r#"{"name":"Edit","#);
     }
 
     #[test]

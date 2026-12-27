@@ -92,7 +92,7 @@ impl FitqQwen4Engine<'_> {
         }
         Ok((touched, misses))
     }
-    /// Load a fixed-size 35B sidecar. Only recursive greedy proposals use it.
+    /// Load a fixed-size 35B sidecar. Only greedy draft projections use it.
     pub fn load_draft_head(&mut self, path: &Path, rerank: bool) -> Result<()> {
         self.install_head(path, rerank, true)
     }
@@ -102,15 +102,25 @@ impl FitqQwen4Engine<'_> {
     }
     fn install_head(&mut self, path: &Path, rerank: bool, explicit: bool) -> Result<()> {
         let key = self.head_digest.as_deref().ok_or_else(invalid)?;
-        if self.mtp.is_none()
-            || self.s.d != D
-            || self.s.vocab != N
+        if (self.mtp.is_none() && self.companion.is_none())
             || !cfg!(target_endian = "little")
             || (rerank && !matches!(self.output.weight, super::Weight::Packed(_)))
         {
             return Err(invalid());
         }
         let mut file = std::fs::File::open(path)?;
+        #[cfg(feature = "fitq-testkit")]
+        if self.s.d == super::testkit::MINI.d && self.s.vocab == super::testkit::MINI.vocab {
+            // The miniature has just one rotation block. Use the raw
+            // low-rank proposal and verify against its packed target.
+            self.draft_head = Some(Proposal::Legacy(DraftHead::read_for::<128, 128>(
+                file, key,
+            )?));
+            return Ok(());
+        }
+        if self.s.d != D || self.s.vocab != N {
+            return Err(invalid());
+        }
         use std::io::Seek;
         let mut magic = [0; 9];
         file.read_exact(&mut magic)?;
@@ -143,7 +153,13 @@ impl FitqQwen4Engine<'_> {
     }
 }
 impl DraftHead {
-    fn read(mut file: impl Read, key: &str) -> Result<Self> {
+    fn read(file: impl Read, key: &str) -> Result<Self> {
+        Self::read_for::<D, N>(file, key)
+    }
+    fn read_for<const WIDTH: usize, const VOCAB: usize>(
+        mut file: impl Read,
+        key: &str,
+    ) -> Result<Self> {
         let mut header = [0; 72];
         file.read_exact(&mut header)?;
         let legacy = &header[..8] == b"FQSV2561";
@@ -170,11 +186,11 @@ impl DraftHead {
                 _ => return Err(invalid()),
             }
         };
-        let split = (rank + extra) * D;
-        let mut floats = vec![0f32; split + N];
-        let mut halves = vec![0u16; if legacy { 0 } else { N * (EXACT + 1) }];
+        let split = (rank + extra) * WIDTH;
+        let mut floats = vec![0f32; split + VOCAB];
+        let mut halves = vec![0u16; if legacy { 0 } else { VOCAB * (EXACT + 1) }];
         let mut signs = vec![0u8; if legacy { 0 } else { rank / 8 }];
-        let mut weights = vec![0u8; N * rank];
+        let mut weights = vec![0u8; VOCAB * rank];
         for bytes in [
             bytemuck::cast_slice_mut(&mut floats),
             bytemuck::cast_slice_mut(&mut halves),
@@ -197,9 +213,9 @@ impl DraftHead {
         }
         let tail = if legacy {
             eprintln!("deprecated FQSV2561 proposal head, rebuild with fitq-head-svd.py");
-            vec![0.; N]
+            vec![0.; VOCAB]
         } else {
-            exact.split_off(N * EXACT)
+            exact.split_off(VOCAB * EXACT)
         };
         if tail.iter().any(|v| *v < 0.) {
             return Err(invalid());
@@ -217,29 +233,41 @@ impl DraftHead {
         })
     }
 
-    pub(super) fn propose(
+    // DFlash2 needs approximate scores for its predecessor-conditioned
+    // selector. MTP uses the same projection followed by block reranking.
+    pub(super) fn project(
         &self,
         exec: &Executor<'_, '_>,
         h: &[f32],
-        output: &super::Linear<'_>,
-        blocks: Option<usize>,
-    ) -> Result<(usize, f32)> {
-        let _timer = Timer::start(6);
-        if h.len() != D {
+        out: &mut Vec<f32>,
+    ) -> Result<f32> {
+        #[cfg(feature = "fitq-testkit")]
+        if self.scales.len() == super::testkit::MINI.vocab {
+            return self.project_for::<128>(exec, h, out);
+        }
+        self.project_for::<D>(exec, h, out)
+    }
+    fn project_for<const WIDTH: usize>(
+        &self,
+        exec: &Executor<'_, '_>,
+        h: &[f32],
+        out: &mut Vec<f32>,
+    ) -> Result<f32> {
+        if h.len() != WIDTH {
             return Err(invalid());
         }
         let mut storage = [0.; 512 + EXACT];
-        let hidden = &mut storage[..self.basis.len() / D];
+        let hidden = &mut storage[..self.basis.len() / WIDTH];
         parallel(exec.team(), hidden, 8, |off, part| {
             for (v, row) in part
                 .iter_mut()
-                .zip(self.basis[off * D..].as_chunks::<D>().0)
+                .zip(self.basis[off * WIDTH..].as_chunks::<WIDTH>().0)
             {
                 let mut sums = [0f32; 8];
                 #[cfg(target_arch = "aarch64")]
                 {
                     use core::arch::aarch64::*;
-                    // SAFETY: D is divisible by eight and both inputs have D
+                    // SAFETY: WIDTH is divisible by eight and both inputs have WIDTH
                     // elements. Keep both chains and the scalar final reduction.
                     unsafe {
                         let mut lo = vdupq_n_f32(0.);
@@ -285,7 +313,7 @@ impl DraftHead {
             plan: MatrixPlan {
                 code: CodeId::Plain8,
                 order: TileOrder::InputMajor,
-                n: N,
+                n: self.scales.len(),
                 k: self.rank,
                 unit: 1.,
             },
@@ -293,22 +321,34 @@ impl DraftHead {
             scales: &self.scales,
             out_signs: None,
         };
-        SCRATCH.with_borrow_mut(|scratch| {
-            scratch.out.resize(N, 0.);
-            parallel(exec.team(), &mut scratch.out, 128, |off, dst| {
-                p.project_range(off, dst.len(), a, dst, Backend::Sdot)?;
-                if !bias.is_empty() {
-                    for (score, row) in dst
-                        .iter_mut()
-                        .zip(self.exact[off * EXACT..].as_chunks::<EXACT>().0)
-                    {
-                        for (w, x) in row.iter().zip(bias) {
-                            *score += w * x;
-                        }
+        out.resize(self.scales.len(), 0.);
+        parallel(exec.team(), out, 128, |off, dst| {
+            p.project_range(off, dst.len(), a, dst, Backend::Sdot)?;
+            if !bias.is_empty() {
+                for (score, row) in dst
+                    .iter_mut()
+                    .zip(self.exact[off * EXACT..].as_chunks::<EXACT>().0)
+                {
+                    for (w, x) in row.iter().zip(bias) {
+                        *score += w * x;
                     }
                 }
-                Ok(())
-            })?;
+            }
+            Ok(())
+        })?;
+        Ok(norm)
+    }
+
+    pub(super) fn propose(
+        &self,
+        exec: &Executor<'_, '_>,
+        h: &[f32],
+        output: &super::Linear<'_>,
+        blocks: Option<usize>,
+    ) -> Result<(usize, f32)> {
+        let _timer = Timer::start(6);
+        SCRATCH.with_borrow_mut(|scratch| {
+            let norm = self.project(exec, h, &mut scratch.out)?;
             if !self.rerank && blocks.is_none() {
                 return super::greedy(&scratch.out).map(|id| (id, f32::INFINITY));
             }
@@ -382,6 +422,30 @@ impl DraftHead {
             }
         })
     }
+}
+
+#[test]
+fn full_size_v2_projection_loads() {
+    // Stream the zero-filled rank-256 payload so the test only allocates
+    // the loader's own weights and the nonzero row scales.
+    let key = "ab".repeat(32);
+    let rank = 256usize;
+    let scales = 1f32.to_le_bytes().repeat(N);
+    let payload = || {
+        std::io::Cursor::new((rank as u32).to_le_bytes())
+            .chain(std::io::repeat(0).take(((rank + EXACT) * D * 4) as u64))
+            .chain(scales.as_slice())
+            .chain(std::io::repeat(0).take((N * (2 * (EXACT + 1) + rank) + rank / 8) as u64))
+    };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut payload(), &mut hash).unwrap();
+    let mut header = b"FQSV2562".to_vec();
+    header.extend([0xab; 32]);
+    header.extend(hash.finalize());
+    let head = DraftHead::read(header.as_slice().chain(payload()), &key).unwrap();
+    assert_eq!(head.scales.len(), N);
+    assert_eq!(head.weights.len(), N * rank);
+    assert_eq!(head.basis.len(), (rank + EXACT) * D);
 }
 
 #[test]
