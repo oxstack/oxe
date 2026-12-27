@@ -93,7 +93,7 @@ pub fn take_fused_counts() -> [usize; 3] {
 pub(super) fn overlap(
     team: &CpuTeam<'_>,
     device: impl FnOnce() -> Result<()>,
-    cpu: impl Fn() -> Result<()> + Sync,
+    cpu: impl Fn(usize) -> Result<()> + Sync,
 ) -> Result<()> {
     use std::sync::{Mutex, OnceLock};
     use std::thread::{current, ThreadId};
@@ -113,9 +113,9 @@ pub(super) fn overlap(
     let error = OnceLock::new();
     team.pool.run(|ctx| {
         let result = if ctx.tid == 0 {
-            caller.invoke().and_then(|_| cpu())
+            caller.invoke().and_then(|_| cpu(ctx.tid))
         } else {
-            cpu()
+            cpu(ctx.tid)
         };
         if let Err(e) = result {
             let _ = error.set(e);
@@ -538,11 +538,25 @@ impl Executor<'_, '_> {
                 let Self::Hybrid(team, stage) = self else {
                     unreachable!()
                 };
+                // On the eight-core X Plus, offload eight of 64 column tiles
+                // so the remaining 56 partition evenly among Oryon workers.
+                static SPLIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+                let split = SPLIT.get_or_init(|| match std::env::var("OXE_FITQ_SPLIT_FQ6") {
+                    Ok(s) => Some(s == "1"),
+                    Err(_) => std::env::var_os("OXE_FITQ_HOST_FQ6").map(|_| false),
+                });
+                let end = match split {
+                    Some(true) => n - (n / 4 / 128) * 128,
+                    None if tokens == 2048
+                        && (p.plan.k, n) == (2048, 8192)
+                        && team.pool.nthreads() == 8 =>
+                    {
+                        n - n / 8
+                    }
+                    _ => n,
+                };
+                let split = end < n;
                 let team = Some(*team);
-                static SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let split = *SPLIT
-                    .get_or_init(|| std::env::var("OXE_FITQ_SPLIT_FQ6").as_deref() == Ok("1"));
-                let end = if split { n - (n / 4 / 128) * 128 } else { n };
                 if split {
                     crate::fitq_npu_prefill::submit_columns(
                         stage,
@@ -691,6 +705,36 @@ impl Pager {
         Self::load(&mut self.reader, file, m)
     }
 }
+#[cfg(all(
+    feature = "npu-prefill",
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
+struct StreamedBatch<'a, 'm> {
+    pager: &'a mut Pager,
+    batch: &'a [usize],
+    rows: &'a [[Matrix<'m>; 3]],
+    start: usize,
+    stride: usize,
+}
+
+#[cfg(all(
+    feature = "npu-prefill",
+    any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))
+))]
+impl oxn::fitq::MoeSource for StreamedBatch<'_, '_> {
+    fn load(&mut self, expert: usize, projection: usize) -> Result<(&[u8], &[f32])> {
+        let e = self.batch[expert];
+        let m = &self.rows[e][projection];
+        let weights = if e + 1 == self.stride {
+            m.weights
+        } else {
+            self.pager.read((self.start + e) * 3 + projection, m)?
+        };
+        let scales = m.checked()?.ok_or_else(invalid)?.values();
+        Ok((weights, scales))
+    }
+}
+
 /// Each row is gate, up, down. Expert 256 (when present) is the shared expert.
 pub struct Experts<'a> {
     buckets: Vec<Vec<(usize, usize)>>,
@@ -1066,6 +1110,30 @@ impl<'a> Experts<'a> {
                 contributions[slot * k..][..k].copy_from_slice(v);
             }
         };
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        if let (Some(team), Some(pager)) = (exec.team(), &self.pager) {
+            // A private bounded DMA buffer/ring per worker; immutable hot
+            // weights and file descriptors are shared across the team.
+            while self.workers.len() < team.pool.nthreads() {
+                let (stride, budget) = pager.worker_reserve;
+                let suspended = pager.slabs.as_ref().is_some_and(|s| s.resident() == 0);
+                let slabs = if !suspended && self.workers.len() < 16 && budget != 0 {
+                    crate::slru::Slabs::allocate(stride, budget)?
+                } else {
+                    None
+                };
+                self.workers.push(std::sync::Mutex::new(Pager {
+                    slabs,
+                    worker_reserve: (0, 0),
+                    files: pager.files.clone(),
+                    hot: pager.hot.clone(),
+                    reader: Reader::new()?,
+                    reads: 0,
+                }));
+            }
+        }
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        let workers = &self.workers;
         #[cfg(feature = "npu-prefill")]
         let limit = if t >= 64 && matches!(exec, Executor::Hybrid(..) | Executor::HybridQFloat(..))
         {
@@ -1084,7 +1152,9 @@ impl<'a> Experts<'a> {
                 .copied()
                 .filter(|&e| k >= 1024 && buckets[e].len() >= 64)
                 .collect();
-            hot.sort_unstable_by_key(|&e| (std::cmp::Reverse(buckets[e].len()), e));
+            hot.sort_unstable_by_key(|&e| {
+                (e + 1 != self.stride, std::cmp::Reverse(buckets[e].len()), e)
+            });
             if let Some(limit) = limit {
                 budget_routed(&mut hot, self.stride - 1, limit, |e| buckets[e].len());
             }
@@ -1108,6 +1178,10 @@ impl<'a> Experts<'a> {
                         break;
                     }
                     end += 1;
+                    // Keep the shared panel at a stable offset across requests.
+                    if e + 1 == self.stride {
+                        break;
+                    }
                 }
                 if batch_start == end {
                     return Err(invalid());
@@ -1118,170 +1192,167 @@ impl<'a> Experts<'a> {
             if !hot.is_empty() {
                 order.retain(|e| !hot.contains(e));
                 let output = std::sync::Mutex::new(&mut scatter);
+                order.sort_unstable_by_key(|&e| {
+                    std::cmp::Reverse(cost(&rows[e][0]) * buckets[e].len() as u64)
+                });
                 let pending = std::sync::Mutex::new(order.iter());
-                let mut command = |batch: &[usize], mut bank: Option<&[u8]>| -> Result<()> {
-                    // Reuse one command's worth of staging across the
-                    // ubatch. Per-expert slices stay token-major.
-                    thread_local! {static MOE:std::cell::RefCell<MoeBuffers>=Default::default();}
-                    MOE.with_borrow_mut(|MoeBuffers { act, alpha }| {
-                        act.clear();
-                        alpha.clear();
-                        let mut spans = Vec::with_capacity(batch.len());
-                        for &e in batch {
-                            let m = &rows[e][0];
-                            if m.signs != rows[e][1].signs {
-                                return Err(invalid());
-                            }
-                            let (_, group) = inputs
-                                .groups
-                                .iter()
-                                .find(|(s, _)| *s == m.signs)
-                                .ok_or_else(invalid)?;
-                            let start = act.len();
-                            for &(token, _) in &buckets[e] {
-                                for block in group.chunks_exact(t) {
-                                    act.extend_from_slice(&block[token].q);
-                                    alpha.push(block[token].scale);
-                                }
-                            }
-                            spans.push(start..act.len());
-                        }
-                        let experts = batch
-                            .iter()
-                            .zip(spans)
-                            .map(|(&e, span)| {
-                                let scales = &alpha[span.start / 128..span.end / 128];
-                                let mut expert =
-                                    crate::fitq_npu_prefill::expert(&rows[e], &act[span], scales)?;
-                                if let Some(mut bytes) = bank {
-                                    for p in [&mut expert.gate, &mut expert.up, &mut expert.down] {
-                                        (p.weights, bytes) = bytes
-                                            .split_at_checked(p.weights.len())
-                                            .ok_or_else(invalid)?;
-                                    }
-                                    bank = Some(bytes);
-                                }
-                                Ok(expert)
-                            })
-                            .collect::<Result<Vec<_>>>()?;
-                        let ff = rows[0][0].plan.n;
-                        static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        let staged = if *PACK.get_or_init(|| {
-                            std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0")
-                        }) {
-                            stage.prepare_moe(k, ff, &experts, 0)
-                        } else {
-                            stage.prepare_moe_native(k, ff, &experts, 0)
+                let cpu = |_tid: usize| {
+                    #[cfg(any(
+                        target_os = "linux",
+                        all(target_os = "macos", target_arch = "aarch64")
+                    ))]
+                    let mut pager = workers.get(_tid).map(|p| p.lock().unwrap());
+                    loop {
+                        let next = pending.lock().unwrap().next();
+                        let Some(&e) = next else {
+                            return Ok(());
                         };
-                        let mut resident = staged.map_err(std::io::Error::other)?;
-                        let result = resident.run_view(turbo).map_err(std::io::Error::other)?;
-                        let [calls, experts, rows] = FUSED.get();
-                        FUSED.set([calls + 1, experts + batch.len(), rows + act.len() / k]);
+                        inputs.run(
+                            &mut Executor::Cpu,
+                            e,
+                            &rows[e],
+                            |y| output.lock().unwrap()(e, y),
+                            #[cfg(any(
+                                target_os = "linux",
+                                all(target_os = "macos", target_arch = "aarch64")
+                            ))]
+                            pager
+                                .as_deref_mut()
+                                .filter(|_| e + 1 != buckets.len())
+                                .map(|p| (p, start + e)),
+                        )?;
+                    }
+                };
+                let device = || {
+                    use oxn::fitq::{MoeBank, MoeSource};
+                    static PACK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let packed = *PACK
+                        .get_or_init(|| std::env::var("OXE_FITQ_PACK_MOE").as_deref() != Ok("0"));
+                    let (mut runner, mut first, second) =
+                        stage.moe_banks(layer).map_err(std::io::Error::other)?;
+                    let mut consume = |i: usize, bank: &MoeBank<'_>| -> Result<()> {
+                        let result = runner.run(bank, turbo).map_err(std::io::Error::other)?;
+                        let [calls, experts, count] = FUSED.get();
+                        FUSED.set([
+                            calls + 1,
+                            experts + batches[i].len(),
+                            count + result.len() / k,
+                        ]);
                         let mut off = 0;
-                        for &e in batch {
+                        for &e in batches[i] {
                             let len = buckets[e].len() * k;
                             output.lock().unwrap()(e, &result[off..off + len]);
                             off += len;
                         }
                         Ok(())
-                    })
-                };
-                // The shared expert stays mapped. Only routed matrices use
-                // direct I/O. CPU leftovers run through their own pagers below.
-                #[cfg(target_os = "linux")]
-                if let Some(pager) = self.pager.as_mut() {
-                    let bytes = batches
-                        .iter()
-                        .map(|batch| {
-                            batch
-                                .iter()
-                                .flat_map(|&e| &rows[e])
-                                .map(|m| m.weights.len())
-                                .sum()
-                        })
-                        .max()
-                        .ok_or_else(invalid)?;
-                    let mut stream =
-                        oxe_core::layer_stream::LayerStreamer::allocate(bytes, 128 << 20)?;
-                    let stride = self.stride;
-                    let mut ledger = UPLOAD.get();
-                    let result = stream.run(
-                        batches.len(),
-                        &Default::default(),
-                        &mut ledger,
-                        |i, dst| {
-                            let mut rest = &mut dst[..];
-                            for &e in batches[i] {
-                                for (j, m) in rows[e].iter().enumerate() {
-                                    let src = if e + 1 == stride {
-                                        m.weights
-                                    } else {
-                                        pager.read((start + e) * 3 + j, m)?
-                                    };
-                                    let (head, tail) =
-                                        rest.split_at_mut_checked(src.len()).ok_or_else(invalid)?;
-                                    head.copy_from_slice(src);
-                                    rest = tail;
+                    };
+                    // Only the loader owns this pager. Never hand the owner's
+                    // FastRPC handle to a worker or re-enter the CPU team.
+                    #[cfg(any(
+                        target_os = "linux",
+                        all(target_os = "macos", target_arch = "aarch64")
+                    ))]
+                    let pager = self.pager.as_mut();
+                    thread_local! { static MOE: std::cell::RefCell<MoeBuffers> = Default::default(); }
+                    let result = MOE.with_borrow_mut(|MoeBuffers { act, alpha }| {
+                        #[cfg(any(
+                            target_os = "linux",
+                            all(target_os = "macos", target_arch = "aarch64")
+                        ))]
+                        let mut pager = pager;
+                        let mut prepare = |i: usize, bank: &mut MoeBank<'_>| -> Result<()> {
+                            let batch = batches[i];
+                            act.clear();
+                            alpha.clear();
+                            let mut spans = Vec::with_capacity(batch.len());
+                            for &e in batch {
+                                let m = &rows[e][0];
+                                if m.signs != rows[e][1].signs {
+                                    return Err(invalid());
                                 }
+                                let (_, group) = inputs
+                                    .groups
+                                    .iter()
+                                    .find(|(s, _)| *s == m.signs)
+                                    .ok_or_else(invalid)?;
+                                let begin = act.len();
+                                for &(token, _) in &buckets[e] {
+                                    for block in group.chunks_exact(t) {
+                                        act.extend_from_slice(&block[token].q);
+                                        alpha.push(block[token].scale);
+                                    }
+                                }
+                                spans.push(begin..act.len());
                             }
-                            Ok(())
-                        },
-                        |i, b| command(batches[i], Some(b)),
-                    );
-                    UPLOAD.set(ledger);
-                    result?;
-                }
-                if resident {
-                    overlap(
-                        team,
-                        || batches.iter().try_for_each(|batch| command(batch, None)),
-                        || loop {
-                            let next = pending.lock().unwrap().next();
-                            let Some(&e) = next else {
-                                return Ok(());
-                            };
-                            inputs.run(
-                                &mut Executor::Cpu,
-                                e,
-                                &rows[e],
-                                |y| output.lock().unwrap()(e, y),
-                                #[cfg(any(
-                                    target_os = "linux",
-                                    all(target_os = "macos", target_arch = "aarch64")
-                                ))]
-                                None,
-                            )?;
-                        },
-                    )?;
-                    order.clear();
-                }
+                            let experts = batch
+                                .iter()
+                                .zip(spans)
+                                .map(|(&e, span)| {
+                                    let scales = &alpha[span.start / 128..span.end / 128];
+                                    if resident {
+                                        crate::fitq_npu_prefill::expert(
+                                            &rows[e], &act[span], scales,
+                                        )
+                                    } else {
+                                        crate::fitq_npu_prefill::streamed_expert(
+                                            &rows[e], &act[span], scales,
+                                        )
+                                    }
+                                })
+                                .collect::<Result<Vec<_>>>()?;
+                            #[cfg(any(
+                                target_os = "linux",
+                                all(target_os = "macos", target_arch = "aarch64")
+                            ))]
+                            let mut source = pager.as_deref_mut().map(|pager| StreamedBatch {
+                                pager,
+                                batch,
+                                rows,
+                                start,
+                                stride: self.stride,
+                            });
+                            #[cfg(not(any(
+                                target_os = "linux",
+                                all(target_os = "macos", target_arch = "aarch64")
+                            )))]
+                            let source: Option<&mut dyn MoeSource> = None;
+                            #[cfg(any(
+                                target_os = "linux",
+                                all(target_os = "macos", target_arch = "aarch64")
+                            ))]
+                            let source = source.as_mut().map(|s| s as &mut dyn MoeSource);
+                            bank.prepare(k, rows[0][0].plan.n, &experts, packed, source)
+                        };
+                        let mut ledger = UPLOAD.get();
+                        let result = if let Some(second) = second {
+                            oxe_core::layer_stream::LayerStreamer::from_banks([first, second]).run(
+                                batches.len(),
+                                &Default::default(),
+                                &mut ledger,
+                                prepare,
+                                &mut consume,
+                            )
+                        } else {
+                            // Compatibility for callers with four slots only.
+                            (0..batches.len()).try_for_each(|i| {
+                                let begin = std::time::Instant::now();
+                                prepare(i, &mut first)?;
+                                let ns = begin.elapsed().as_nanos().min(u64::MAX as _) as u64;
+                                ledger.storage_only_ns = ledger.storage_only_ns.saturating_add(ns);
+                                consume(i, &first)
+                            })
+                        };
+                        UPLOAD.set(ledger);
+                        result
+                    });
+                    let restored = runner.finish().map_err(std::io::Error::other);
+                    result.and(restored)
+                };
+                overlap(team, device, cpu)?;
+                order.clear();
             }
         }
         if let Some(team) = exec.team() {
-            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-            if let Some(pager) = &self.pager {
-                // A private bounded DMA buffer/ring per worker; immutable hot
-                // weights and file descriptors are shared across the team.
-                while self.workers.len() < team.pool.nthreads() {
-                    let (stride, budget) = pager.worker_reserve;
-                    let suspended = pager.slabs.as_ref().is_some_and(|s| s.resident() == 0);
-                    let slabs = if !suspended && self.workers.len() < 16 && budget != 0 {
-                        crate::slru::Slabs::allocate(stride, budget)?
-                    } else {
-                        None
-                    };
-                    self.workers.push(std::sync::Mutex::new(Pager {
-                        slabs,
-                        worker_reserve: (0, 0),
-                        files: pager.files.clone(),
-                        hot: pager.hot.clone(),
-                        reader: Reader::new()?,
-                        reads: 0,
-                    }));
-                }
-            }
-            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-            let workers = &self.workers;
             let tasks = &mut self.tasks;
             if shard && !order.is_empty() {
                 // Start with the heaviest (usually shared) expert.
@@ -1912,7 +1983,7 @@ fn shared_does_not_spend_routed_stripes() {
 fn streamed_hybrid_reads_the_requested_layer() {
     let fixture = MatrixFixture::new();
     let matrix = |k, n| fixture.matrix(CodeId::Fq2p5, k, n);
-    let matrices: Vec<_> = (0..4)
+    let matrices: Vec<_> = (0..6)
         .map(|_| [matrix(1024, 128), matrix(1024, 128), matrix(128, 1024)])
         .collect();
     let hot = matrices
@@ -1920,7 +1991,7 @@ fn streamed_hybrid_reads_the_requested_layer() {
         .enumerate()
         .flat_map(|(index, row)| {
             row.iter().map(move |m| {
-                if index == 2 {
+                if matches!(index, 3 | 4) {
                     Some(Box::<[u8]>::from(m.weights))
                 } else {
                     None
@@ -1934,7 +2005,7 @@ fn streamed_hybrid_reads_the_requested_layer() {
         order: vec![],
         tasks: vec![],
         groups: vec![],
-        stride: 2,
+        stride: 3,
         routed_stripes: None,
         descriptors: vec![],
         matrices,
@@ -1942,25 +2013,39 @@ fn streamed_hybrid_reads_the_requested_layer() {
         workers: vec![],
     };
     let cpus = sched::online_allowed_cpus();
-    let pool = sched::Pool::new(&cpus[..1], std::time::Duration::ZERO).unwrap();
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO).unwrap();
     let team = CpuTeam::for_test(&pool);
     let mut emulator = oxn::emu::Emu::new(8 << 20, 1);
     let mut stage =
-        oxn::fitq::Staging::new(&mut emulator, crate::fitq_npu_prefill::CAPACITY).unwrap();
+        oxn::fitq::Staging::new_pipelined(&mut emulator, crate::fitq_npu_prefill::CAPACITY)
+            .unwrap();
     let mut exec = Executor::Hybrid(&team, &mut stage);
     let x: Vec<_> = (0..64 * 1024)
         .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
         .collect();
-    let routes = [Route {
-        expert: 0,
-        weight: 1.,
-    }];
+    // Two complete M64 experts, including the shared lane, use both
+    // staging banks. A third, sparse route runs through a worker pager.
+    let routes = [
+        Route {
+            expert: 2,
+            weight: 0.125,
+        },
+        Route {
+            expert: 0,
+            weight: 0.5,
+        },
+        Route {
+            expert: 1,
+            weight: 0.375,
+        },
+    ];
+    let buckets: [&[Route]; 64] =
+        std::array::from_fn(|i| if i < 17 { &routes[..] } else { &routes[..2] });
     let mut run = |e: &mut Experts<'_>| {
         let mut out = vec![f32::NAN; x.len()];
         take_fused_counts();
-        e.forward(&mut exec, 1, &x, &[&routes[..]; 64], &mut out)
-            .unwrap();
-        assert_eq!(take_fused_counts(), [1, 1, 64]);
+        e.forward(&mut exec, 1, &x, &buckets, &mut out).unwrap();
+        assert_eq!(take_fused_counts(), [2, 2, 128]);
         assert!(out.iter().all(|v| v.is_finite()));
         out.into_iter().map(f32::to_bits).collect::<Vec<_>>()
     };

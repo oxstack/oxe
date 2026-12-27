@@ -109,6 +109,7 @@ enum Output {
 }
 type Replies = SyncSender<io::Result<Output>>;
 struct Batch {
+    experimental: bool,
     op: Op,
     reset: bool,
     tokens: Vec<u32>,
@@ -125,6 +126,8 @@ pub struct Native {
     tx: Option<SyncSender<Batch>>,
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
+    experimental: bool,
+    experimental_graph: Option<&'static str>,
     emulated: bool,
     experts: ExpertMonitor,
     external: bool,
@@ -572,6 +575,23 @@ impl Native {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let depth = if external { depth } else { depth.min(3) };
         let mtp = depth > 0 && !external;
+        // Both diagnostics are explicit opt-ins to the experimental graph.
+        // A fast alias alone must never change prompt arithmetic.
+        let experimental = if cfg!(all(
+            feature = "npu-device",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )) && matches!(backend, Some("auto" | "device"))
+            && std::env::var("OXE_FITQ_Q8_ATTN").as_deref() == Ok("1")
+        {
+            match std::env::var("OXE_FITQ_WY").as_deref() {
+                Ok("1") => Some("hybrid-qfloat-wy-q8"),
+                Ok("0") => Some("hybrid-qfloat-q8"),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
             let model = if preverified {
                 FitqModel::open_preverified(&path, !mtp)?
@@ -599,23 +619,51 @@ impl Native {
                 ctx,
                 Default::default(),
             );
-            let estimate = |npu| {
+            let estimate = |npu, pipeline| {
                 FitqAdmissionEstimate::new(
                     weights,
                     mode,
                     ctx.next_multiple_of(2048) as u64,
-                    (2 << 30) + checkpoints as u64 + extra + if mtp { 68 << 20 } else { 0 },
+                    (2 << 30)
+                        + checkpoints as u64
+                        + extra
+                        + if mtp { 68 << 20 } else { 0 }
+                        + pipeline,
                     npu,
                 )
             };
-            let requested = estimate(backend.is_some())?;
+            #[cfg(feature = "npu-device")]
+            let (sessions, requested) = if matches!(backend, Some("auto" | "device")) {
+                let plan = |n| {
+                    let bytes = oxn::fitq::Staging::pipeline_bytes(n).map_err(io::Error::other)?;
+                    estimate(true, bytes as u64)
+                };
+                if let Ok(value) = std::env::var("OXN_DEVICE_SESSIONS") {
+                    let n = value
+                        .parse()
+                        .map_err(|_| io::Error::other("FITQ expects 1..=4 device sessions"))?;
+                    (n, plan(n)?)
+                } else {
+                    // Keep the single-PD pipeline available under memory pressure.
+                    let pair = plan(2)?;
+                    if pair.total <= budget {
+                        (2, pair)
+                    } else {
+                        (1, plan(1)?)
+                    }
+                }
+            } else {
+                (1, estimate(backend.is_some(), 0)?)
+            };
+            #[cfg(not(feature = "npu-device"))]
+            let requested = estimate(backend.is_some(), 0)?;
             // Preserve CPU admission for memory-constrained auto requests.
             // An explicit accelerator must fit before any weights are loaded.
             let (plan, backend) = if backend == Some("auto")
                 && requested.total > budget
                 && matches!(mode, FitqExpertResidency::Streamed { .. })
             {
-                (estimate(false)?, None)
+                (estimate(false, 0)?, None)
             } else {
                 (requested, backend)
             };
@@ -739,8 +787,11 @@ impl Native {
                         Staging::new(&mut emu, CAPACITY)
                     }
                     #[cfg(feature = "npu-device")]
-                    "auto" | "device" => match oxn::device::Device::open(1) {
-                        Ok(d) => Staging::new(device.insert(d), CAPACITY),
+                    "auto" | "device" => match oxn::device::Device::open(sessions) {
+                        Ok(d) => {
+                            eprintln!("FITQ pipelined MoE sessions={sessions}");
+                            Staging::new_pipelined(device.insert(d), CAPACITY)
+                        }
                         Err(e) => Err(e),
                     },
                     _ => Err("FITQ device support unavailable".into()),
@@ -754,7 +805,7 @@ impl Native {
                             let banks = mtp
                                 && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()
                                     == Ok("1");
-                            if kind != "emu" && banks {
+                            if kind != "emu" && (banks || experimental.is_some()) {
                                 if let Some(ple) = [true, false].into_iter().find(|&ple| {
                                     plan.with_bf16(ple, mtp).is_ok_and(|p| p.total <= room)
                                 }) {
@@ -790,6 +841,7 @@ impl Native {
             );
             Ok(())
         })?;
+        native.experimental_graph = experimental.filter(|_| native.accelerated);
         native.multi = !external;
         native.sampled_mtp = mtp;
         native.max_depth = depth;
@@ -820,6 +872,8 @@ impl Native {
             tx: Some(tx),
             owner: Some(owner),
             accelerated,
+            experimental: false,
+            experimental_graph: None,
             emulated: false,
             experts,
             external: false,
@@ -846,6 +900,7 @@ impl Native {
             .as_ref()
             .ok_or_else(stopped)?
             .send(Batch {
+                experimental: self.experimental,
                 tokens: if matches!(op, Op::Save) {
                     self.tokens.clone()
                 } else {
@@ -935,6 +990,8 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
 ) {
     #[cfg(feature = "npu-prefill")]
     let active = npu.is_some();
+    #[cfg(feature = "npu-prefill")]
+    let profile = std::env::var("OXE_QWEN4_PROFILE").as_deref() == Ok("1");
     #[cfg(not(feature = "npu-prefill"))]
     let active = false;
     if replies
@@ -967,10 +1024,25 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
         }
         let tokens = &batch.tokens;
         let result = (|| {
+            debug_assert!(!batch.experimental || active);
+            // Shift whole experts to the CPU team without dropping routes.
+            // Strict uses a fixed budget, including after state restore. Its
+            // placement must not depend on the first chunk of a prior request.
+            if active && batch.reset {
+                if batch.experimental {
+                    session.configure_prompt_routing(true, tokens.len().clamp(1, 2048))?;
+                } else {
+                    session.set_routed_stripes(64)?;
+                }
+            }
             #[cfg(feature = "npu-prefill")]
-            let mut hybrid = npu
-                .as_mut()
-                .map(|(team, stage)| Executor::Hybrid(team, stage));
+            let mut hybrid = npu.as_mut().map(|(team, stage)| {
+                if batch.experimental {
+                    Executor::HybridQFloat(team, stage, 2048)
+                } else {
+                    Executor::Hybrid(team, stage)
+                }
+            });
             if !retained.is_empty() {
                 for chunk in retained.chunks(32) {
                     #[cfg(feature = "npu-prefill")]
@@ -1054,6 +1126,16 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
             }
             #[cfg(feature = "npu-prefill")]
             if let Some(exec) = &mut hybrid {
+                if profile && prefill && tokens.len() >= 64 {
+                    qwen4exp::fitq_engine::take_profile();
+                    let result = execute(exec);
+                    let ms = qwen4exp::fitq_engine::take_profile().map(|ns| ns / 1_000_000);
+                    eprintln!(
+                        "FITQ rows={} experimental={} ms(gdn,qsa,bf16,packed,experts,ple,head)={ms:?}",
+                        tokens.len(), batch.experimental
+                    );
+                    return result;
+                }
                 return execute(exec);
             }
             if prefill {
@@ -1069,6 +1151,12 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
     #[cfg(feature = "npu-prefill")]
     if active {
         let [calls, experts, rows] = qwen4exp::fitq_experts::take_fused_counts();
+        let upload = qwen4exp::fitq_experts::take_upload_ledger();
+        eprintln!(
+            "FITQ exposed_stage_ms={} overlapped_stage_ms={}",
+            upload.storage_only_ns / 1_000_000,
+            upload.concurrent_overlap_ns / 1_000_000
+        );
         eprintln!("FITQ fused_commands={calls} fused_experts={experts} fused_rows={rows}");
     }
 }
@@ -1094,6 +1182,7 @@ impl Native {
             .as_ref()
             .ok_or_else(stopped)?
             .send(Batch {
+                experimental: false,
                 op,
                 reset: false,
                 tokens: tokens.to_vec(),
@@ -1261,8 +1350,26 @@ impl Engine for Native {
     }
 
     type Snapshot = Snapshot;
-    // Native prompts always run the exact graph, including for relaxed
-    // requests. The prefix cache separately fences fast-decoded positions.
+    fn approximate_prompt(&self, mode: crate::engine::FastMode) -> bool {
+        self.experimental_graph.is_some() && mode.is_fast()
+    }
+
+    fn prepare_request_mode(&mut self, mode: crate::engine::FastMode) -> Result<()> {
+        let experimental = self.approximate_prompt(mode);
+        if experimental != self.experimental {
+            self.reset();
+            self.experimental = experimental;
+        }
+        Ok(())
+    }
+
+    fn prepare_fast_experts(&mut self, mode: crate::engine::FastMode) -> Result<bool> {
+        if self.approximate_prompt(mode) != self.experimental {
+            return Err(EngineError("FITQ prompt graph was not prepared".into()));
+        }
+        Ok(self.experimental)
+    }
+
     fn release_accelerators(&mut self) -> Result<()> {
         // SIGTERM exits the process without running Drop. Disconnect first,
         // then wait for staging and the device to be destroyed by their owner.
@@ -1278,8 +1385,13 @@ impl Engine for Native {
         remaining.saturating_sub(1)
     }
     fn arith_id(&self) -> String {
-        let backend = if self.readout == "metal-resident-v1" {
+        let backend = if self.experimental {
+            self.experimental_graph.expect("active experimental graph")
+        } else if self.readout == "metal-resident-v1" {
             "metal"
+        } else if self.accelerated && self.kv_layout == "q4_0" {
+            // Keep the former uncapped Qwen placement out of prefix and disk keys.
+            "hybrid-r64"
         } else if self.accelerated {
             "hybrid"
         } else {
@@ -1500,6 +1612,9 @@ impl Engine for Native {
         0
     }
     fn state_id(&self) -> Option<String> {
+        if self.experimental {
+            return None;
+        }
         Some(format!(
             "fitq2-v2-{}-{:x}",
             self.arith_id(),
@@ -1507,11 +1622,18 @@ impl Engine for Native {
         ))
     }
     fn snapshot_size_hint(&self) -> usize {
+        // Decline live checkpoint and parked-state admission before allocation.
+        if self.experimental {
+            return usize::MAX;
+        }
         self.layout
             .bytes(self.tokens.len())
             .saturating_add(4 * self.tokens.len())
     }
     fn state_size_hint(&self) -> usize {
+        if self.experimental {
+            return 0;
+        }
         self.snapshot_size_hint().saturating_add(88)
     }
     fn save_state(&mut self, w: &mut dyn io::Write) -> Result<()> {
@@ -1534,7 +1656,7 @@ impl Engine for Native {
     }
     fn load_state(&mut self, r: &mut dyn io::Read, n: usize) -> Result<()> {
         let bad = || EngineError("invalid FITQ materialized state".into());
-        if n > self.ctx {
+        if self.experimental || n > self.ctx {
             return Err(bad());
         }
         let mut header = [0; 56];
@@ -1583,6 +1705,11 @@ impl Engine for Native {
         })
     }
     fn snapshot(&mut self) -> Result<Snapshot> {
+        if self.experimental {
+            return Err(EngineError(
+                "FITQ experimental state cannot be saved".into(),
+            ));
+        }
         let expected = self.layout.bytes(self.tokens.len());
         self.check_state_memory(expected)?;
         let Output::State(state) = self.request(Op::Save, &[])? else {
@@ -1602,7 +1729,8 @@ impl Engine for Native {
         s.tokens.capacity() * 4 + s.state.capacity()
     }
     fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if s.key != self.model_key
+        if self.experimental
+            || s.key != self.model_key
             || s.tokens.len() > self.ctx
             || s.state.len() != self.layout.bytes(s.tokens.len())
         {
@@ -1747,6 +1875,62 @@ fn strict_hybrid_reuse_matches_cold_expert_submissions() {
     native.prefill(&[1; 96]).unwrap();
     assert!(native.can_extend_prefix(2048 + 97));
     assert!(!native.can_extend_prefix(2048 + 128));
+}
+
+#[test]
+fn experimental_hybrid_never_reuses_or_persists_strict_state() {
+    use crate::engine::{FastConfig, FastMode};
+    let mut native = Native::launch(8192, 8, |requests, replies| {
+        replies
+            .send(Ok(Output::Ready(
+                true,
+                Layout::default(),
+                "cpu",
+                ExpertMonitor::default(),
+            )))
+            .unwrap();
+        for b in requests {
+            let out = match b.op {
+                Op::Prompt => Output::Row(vec![f32::from(b.experimental), f32::from(b.reset)]),
+                Op::Save if !b.experimental => Output::State(vec![]),
+                Op::Load(_) if !b.experimental => Output::Tokens(vec![]),
+                _ => panic!("unexpected state transfer"),
+            };
+            replies.send(Ok(out)).unwrap();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let fast = FastMode::NearLossless(FastConfig::default_near_lossless());
+    let turbo = FastMode::Turbo(FastConfig::default_turbo());
+    let mut cache = crate::cache::PrefixCache::new(2);
+    assert!(!native.approximate_prompt(fast));
+    assert!(!native.approximate_prompt(turbo));
+    native.experimental_graph = Some("hybrid-qfloat-wy-q8");
+    let strict = native.arith_id();
+    assert_eq!(strict, "fitq2-hybrid-r64-a8-q4_0-cpu");
+    assert_eq!(native.prefill(&[1; 64]).unwrap(), &[0., 1.]);
+    let snapshot = native.snapshot().unwrap();
+    let saved = native.save_state_vec().unwrap();
+    for mode in [fast, turbo] {
+        cache.prepare_mode(&mut native, mode).unwrap();
+        assert!(cache.approximate_prompt());
+        assert!(native.prepare_fast_experts(mode).unwrap());
+        assert_ne!(native.arith_id(), strict);
+        assert_eq!(native.n_past(), 0);
+        assert!(native.restore(&snapshot).is_err());
+        assert!(native.load_state(&mut &saved[..], 64).is_err());
+        // The tail of the prompt stays in the same isolated graph.
+        assert_eq!(native.prefill(&[1; 68]).unwrap(), &[1., 0.]);
+        assert!(native.state_id().is_none());
+        assert!(native.save_state_vec().is_err());
+        assert!(native.snapshot().is_err());
+        cache.prepare_mode(&mut native, FastMode::Strict).unwrap();
+        assert_eq!(native.n_past(), 0);
+        assert_eq!(native.arith_id(), strict);
+        assert_eq!(native.prefill(&[1; 64]).unwrap(), &[0., 1.]);
+        native.restore(&snapshot).unwrap();
+    }
 }
 
 #[test]
