@@ -2,13 +2,16 @@
 #import <Metal/Metal.h>
 #include <unistd.h>
 #include <memory>
+#include <mutex>
+#include <chrono>
 #include "../../metal/src/archive.h"
 
 namespace {
 struct FitqQueue {
     id<MTLDevice> device;
     id<MTLCommandQueue> queue;
-    id<MTLComputePipelineState> head, top, dense, quad, panel, wide;
+    id<MTLComputePipelineState> top, reduce, prepare, quad, quad4;
+    id<MTLComputePipelineState> tiled[7][5]={};
     id<MTLComputePipelineState> narrow[8]={};
     bool dense8=false;
     explicit FitqQueue(const char *source) {
@@ -47,20 +50,26 @@ struct FitqQueue {
             }
             return state;
         };
-        head=pipeline(@"fitq_head",128);
-        dense=pipeline(@"fq35_dense1",32);
-        quad=pipeline(@"fq35_dense4",128);
-        panel=pipeline(@"fq35_matrix1",128);
-        wide=pipeline(@"fq35_matrix2",128);
+        prepare=pipeline(@"fitq_fwht128_a8",32);
+        reduce=pipeline(@"fitq_top",128);
+        quad=pipeline(@"fitq_quad1",128);
+        quad4=pipeline(@"fitq_quad6",128);
+        NSString *names[]={@"dense1",@"dense4",@"matrix1",@"matrix2",@"small"};
+        for(unsigned f=0;f<7;f++) {
+            for(unsigned i=0;i<5;i++) {
+                tiled[f][i]=pipeline([NSString stringWithFormat:@"fitq_%@_%u",names[i],f],i==4 ? 256 : i<2 ? 32 : 128);
+                if(!tiled[f][i]) return;
+            }
+        }
         if (dense8) {
             for(unsigned i=2;i<8;++i) {
                 if(i==4) continue;
-                narrow[i]=pipeline([NSString stringWithFormat:@"fq35_dense%u",i],32);
+                narrow[i]=pipeline([NSString stringWithFormat:@"fitq_dense%u_1",i],32);
                 if(!narrow[i]) return;
             }
         }
         top=pipeline(@"fitq_finish",256);
-        if (head && top && dense && quad && panel && wide) {
+        if (top && prepare && reduce && quad && quad4) {
             cache.finish();
             queue=[device newCommandQueue];
         }
@@ -75,8 +84,15 @@ FitqQueue &fitqQueue(const char *source) {
 constexpr unsigned stride[]={96,56,56,32,40,48,64};
 struct Head {
     FitqQueue *gpu;
-    id<MTLBuffer> w, a, scales, signs, y, partial, result;
-    size_t offset, scaleOffset, signOffset;
+    id<MTLBuffer> w, scales, signs;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    id<MTLResidencySet> pinned=nil;
+    ~Head() {
+        if (@available(macOS 15.0,*))
+            if(pinned) [gpu->queue removeResidencySet:pinned];
+    }
+#endif
+    size_t offset;
     bool rotate;
     uint32_t n, blocks, unit, format;
 };
@@ -108,10 +124,7 @@ extern "C" Head *oxe_fitq_create(const char *source, const uint32_t *dims, const
             return [gpu.device newBufferWithLength:len options:MTLResourceStorageModeShared];
         };
         h->scales=alloc(4*n); h->signs=alloc(n/8);
-        h->a=alloc(136*blocks*16); h->y=alloc(4*n*16);
-        h->partial=alloc(20*((n+511)/512)*16); h->result=alloc(48*16);
-        if (!h->w || !h->a || !h->scales || !h->signs || !h->y || !h->partial || !h->result)
-            return nullptr;
+        if (!h->w || !h->scales || !h->signs) return nullptr;
         memcpy(h->scales.contents,scales,4*n);
         if (signs) memcpy(h->signs.contents,signs,n/8);
         return h.release();
@@ -124,71 +137,19 @@ extern "C" void oxe_fitq_destroy(Head *h) { delete h; }
 // the 16-row scratch used by both the readout and resident shards.
 static void expandQuad(void *dest,const void *src,unsigned blocks) {
     constexpr size_t words=4*128;
-    static_assert((words+4)*sizeof(uint32_t)<=16*136);
+    static_assert((words+8)*sizeof(uint32_t)<=16*136);
     auto bytes=static_cast<const unsigned char *>(src);
     auto dst=static_cast<uint32_t *>(dest);
     for(unsigned row=0;row<4*blocks;row++) {
         auto q=reinterpret_cast<const int8_t *>(bytes+row*136);
         for(unsigned i=0;i<128;i++) dst[row*128+i]=uint32_t(q[i]);
         memcpy(dst+blocks*words+row,bytes+row*136+128,sizeof(float));
+        memcpy(dst+blocks*(words+4)+row,bytes+row*136+132,sizeof(int32_t));
     }
 }
 
-extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool greedy, void *dest, double *benchmark) {
-    @autoreleasepool {
-        if (!h || !acts || !dest || !rows || rows>16) return false;
-        auto &gpu=*h->gpu;
-        uint32_t dims[]={h->n,h->blocks,rows,h->unit,uint32_t(greedy),h->format,h->rotate};
-        const bool dense35=!greedy && h->n%128==0 && h->format==1;
-        if(dense35 && rows==4) expandQuad(h->a.contents,acts,h->blocks);
-        else memcpy(h->a.contents,acts,136*h->blocks*rows);
-        auto cmd=[gpu.queue commandBuffer];
-        auto enc=[cmd computeCommandEncoder];
-        if (!enc) return false;
-        auto fast=rows==1 ? gpu.dense : rows==4 ? gpu.quad : rows==8 ? gpu.panel : gpu.wide;
-        bool shared=dense35 && (rows==1 || rows==4 || rows>=8);
-        // Compile-time row widths retain a single decode of each packed
-        // weight. The greedy top-two reduction uses its own head path.
-        const bool narrow=gpu.dense8 && dense35 && rows>=2 && rows<8 && rows!=4;
-        if (narrow) {
-            shared=true;
-            fast=gpu.narrow[rows];
-        }
-        if (shared && !fast) { [enc endEncoding]; return false; }
-        [enc setComputePipelineState:(shared ? fast : gpu.head)];
-        [enc setBuffer:h->w offset:h->offset atIndex:0];
-        [enc setBuffer:h->a offset:0 atIndex:1];
-        [enc setBuffer:h->scales offset:h->scaleOffset atIndex:2];
-        [enc setBuffer:h->signs offset:h->signOffset atIndex:3];
-        [enc setBuffer:h->y offset:0 atIndex:4];
-        [enc setBytes:dims length:sizeof(dims) atIndex:5];
-        if (!shared) [enc setBuffer:h->partial offset:0 atIndex:6];
-        // Match the isolated Q4_K/Q6_K linear probe's 18 dispatches.
-        for (unsigned i=0;i<(benchmark ? 18u : 1u);++i)
-            if (shared)
-                [enc dispatchThreadgroups:MTLSizeMake(h->n/128,1,1)
-                     threadsPerThreadgroup:MTLSizeMake((narrow || rows==1) ? 32 : 128,1,1)];
-            else [enc dispatchThreadgroups:MTLSizeMake((h->n+511)/512,rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
-        if (greedy) {
-            [enc setComputePipelineState:gpu.top];
-            [enc setBuffer:h->partial offset:0 atIndex:0];
-            [enc setBuffer:h->result offset:0 atIndex:1];
-            [enc setBytes:dims length:4 atIndex:2];
-            [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
-        }
-        [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        if (cmd.error) NSLog(@"FITQ Metal: %@",cmd.error.localizedDescription);
-        if (cmd.status!=MTLCommandBufferStatusCompleted) return false;
-        if (benchmark) *benchmark=(cmd.GPUEndTime-cmd.GPUStartTime)/18.;
-        memcpy(dest,greedy ? h->result.contents : h->y.contents,rows*(greedy ? 48 : 4*h->n));
-        return true;
-    }
-}
-
-// A single immutable mapping and bounded scratch per shard. All three
-// planes are offsets into the retained mapping, checked again at submit.
+// Immutable page bindings. A command buffer retains the Metal resources,
+// and the Rust batch borrows their backing pages through completion.
 extern "C" Head *oxe_fitq_shard(const char *source,const void *base,size_t bytes) {
     @autoreleasepool {
         auto &gpu=fitqQueue(source);
@@ -201,30 +162,229 @@ extern "C" Head *oxe_fitq_shard(const char *source,const void *base,size_t bytes
         h->w=[dev newBufferWithBytesNoCopy:const_cast<void *>(base) length:bytes
                       options:MTLResourceStorageModeShared deallocator:nil];
         h->signs=h->scales=h->w;
-        h->a=[dev newBufferWithLength:136*64*16 options:MTLResourceStorageModeShared];
-        h->y=[dev newBufferWithLength:4*8192*16 options:MTLResourceStorageModeShared];
-        h->partial=[dev newBufferWithLength:20*16*16 options:MTLResourceStorageModeShared];
-        if(!h->w || !h->a || !h->y || !h->partial ||
-           dev.currentAllocatedSize>dev.recommendedMaxWorkingSetSize) return nullptr;
+        if(!h->w || dev.currentAllocatedSize>dev.recommendedMaxWorkingSetSize) return nullptr;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+        if (@available(macOS 15.0,*)) {
+            h->pinned=[dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:nil];
+            if(!h->pinned) return nullptr;
+            [h->pinned addAllocation:h->w];
+            [h->pinned commit];
+            [gpu.queue addResidencySet:h->pinned];
+        }
+#endif
         return h.release();
     }
 }
 extern "C" size_t oxe_fitq_allocated(const char *source) {
     @autoreleasepool { return fitqQueue(source).device.currentAllocatedSize; }
 }
-extern "C" bool oxe_fitq_project(Head *h,const uint32_t *dims,const size_t *offsets,
-                                  const void *acts,uint32_t rows,float *out) {
-    if(!h || !dims || !offsets) return false;
-    size_t n=dims[0], blocks=dims[1], fmt=dims[2], bytes=h->w.length;
-    auto fits=[&](size_t offset,size_t len) {
-        return offset%4==0 && offset<bytes && len<=bytes-offset;
-    };
-    if(!n || n>8192 || n%16 || !blocks || blocks>64 || fmt>6 ||
-       !fits(offsets[0],n*blocks*stride[fmt]) || offsets[1]%16 || !fits(offsets[1],4*n) ||
-       (offsets[2]!=SIZE_MAX && (n%128 || !fits(offsets[2],n/8)))) return false;
-    h->n=n; h->blocks=blocks; h->unit=dims[3]; h->format=fmt;
-    h->offset=offsets[0]; h->scaleOffset=offsets[1];
-    h->rotate=offsets[2]!=SIZE_MAX;
-    h->signOffset=h->rotate ? offsets[2] : 0;
-    return oxe_fitq_head(h,acts,rows,false,out,nullptr);
+
+namespace {
+// Exclusive leases extend through readback. Keep only small arenas warm.
+// Aggregate active and cached capacity is bounded by 384 MiB.
+constexpr size_t budget=384u<<20;
+std::mutex poolLock;
+// Per submitting thread, count commands, blocking waits and the old
+// one-wait-per-16-row-panel schedule for the same projections.
+thread_local uint64_t commands=0, waits=0, panels=0;
+struct Slot { id<MTLBuffer> buffer; bool busy; };
+Slot slots[8]={};
+struct FitqMetalBatch {
+    Slot *slot=nullptr;
+    size_t used=0, limit=0, panelCount=0;
+    // Cache only copied input bytes in this lease. Caller scratch may
+    // change at the same address between successive expert encodes.
+    size_t priorX=0, priorSigns=0, priorA=0;
+    uint32_t priorRows=0, priorBlocks=0;
+    bool priorQuad=false, priorRotate=false;
+    id<MTLCommandBuffer> cmd;
+    id<MTLComputeCommandEncoder> enc;
+    bool committed=false, waited=false;
+    ~FitqMetalBatch() {
+        if(enc) [enc endEncoding];
+        if(committed && !waited) [cmd waitUntilCompleted];
+        if(slot) {
+            std::lock_guard<std::mutex> guard(poolLock);
+            if(slot->buffer.length>(8u<<20)) slot->buffer=nil;
+            slot->busy=false;
+        }
+    }
+    bool take(size_t bytes,size_t &offset) {
+        offset=(used+15)&~size_t(15);
+        if(offset>limit || bytes>limit-offset) return false;
+        used=offset+bytes;
+        return true;
+    }
+};
+}
+extern "C" FitqMetalBatch *oxe_fitq_begin(const char *source,size_t bytes) {
+    @autoreleasepool {
+        auto &gpu=fitqQueue(source);
+        if(!gpu.queue || !bytes || bytes>(192u<<20)) return nullptr;
+        auto b=std::unique_ptr<FitqMetalBatch>(new(std::nothrow) FitqMetalBatch{});
+        if(!b) return nullptr;
+        {
+            std::lock_guard<std::mutex> guard(poolLock);
+            size_t total=0;
+            for(auto &s:slots) {
+                total+=s.buffer.length;
+                if(!s.busy && !b->slot) b->slot=&s;
+            }
+            if(!b->slot) return nullptr;
+            auto &slot=*b->slot;
+            slot.busy=true;
+            if(slot.buffer.length<bytes) {
+                total-=slot.buffer.length;
+                slot.buffer=nil;
+                size_t len=(bytes+16383)&~size_t(16383);
+                if(len>budget-total) return nullptr;
+                slot.buffer=[gpu.device newBufferWithLength:len options:MTLResourceStorageModeShared];
+                if(!slot.buffer || gpu.device.currentAllocatedSize>gpu.device.recommendedMaxWorkingSetSize) {
+                    slot.buffer=nil;
+                    return nullptr;
+                }
+            }
+        }
+        b->limit=bytes;
+        b->cmd=[gpu.queue commandBuffer];
+        b->enc=[b->cmd computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+        if(!b->enc) return nullptr;
+        return b.release();
+    }
+}
+
+// No Rust input or output pointer is retained. Return a byte offset into
+// this batch's shared arena, readable only after a successful wait.
+extern "C" size_t oxe_fitq_encode(FitqMetalBatch *b,const Head *h,const uint32_t *dims,
+        const size_t *offsets,const void *input,const uint8_t *signs,uint32_t rows,
+        bool raw,bool greedy,bool benchmark) {
+    @autoreleasepool {
+        if(!b || !b->enc || !h || !input || !rows || rows>2048) return SIZE_MAX;
+        uint32_t n=h->n,blocks=h->blocks,fmt=h->format,unit=h->unit;
+        size_t wo=h->offset,so=0,ro=0;
+        bool rotate=h->rotate;
+        if(offsets) {
+            if(!dims || h->n) return SIZE_MAX;
+            n=dims[0]; blocks=dims[1]; fmt=dims[2]; unit=dims[3];
+            wo=offsets[0]; so=offsets[1]; rotate=offsets[2]!=SIZE_MAX;
+            if(rotate) ro=offsets[2];
+            auto fits=[&](size_t off,size_t len) {
+                return off%4==0 && off<h->w.length && len<=h->w.length-off;
+            };
+            if(!n || n>8192 || n%16 || !blocks || blocks>64 || fmt>6 ||
+               !fits(wo,n*blocks*stride[fmt]) || so%16 || !fits(so,4*n) ||
+               (rotate && (n%128 || !fits(ro,n/8)))) return SIZE_MAX;
+        } else if(!n) return SIZE_MAX;
+        auto &gpu=*h->gpu;
+        auto enc=b->enc;
+        auto arena=b->slot->buffer;
+        auto base=static_cast<uint8_t *>(arena.contents);
+        size_t a,y,partial=0,result=0;
+        bool small=blocks==1;
+        bool quad=!small && n%128==0 && (fmt==1 || fmt==6) && rows==4;
+        size_t actBytes=quad ? 2080*blocks : 136*blocks*rows;
+        size_t groups=(n+511)/512;
+        size_t len=512*blocks*rows;
+        bool reuse=raw && rows==b->priorRows && blocks==b->priorBlocks &&
+            quad==b->priorQuad && bool(signs)==b->priorRotate &&
+            (!signs || !memcmp(base+b->priorSigns,signs,16*blocks)) &&
+            !memcmp(base+b->priorX,input,len);
+        if((!reuse && !b->take(actBytes,a)) || !b->take(size_t(4)*n*rows,y) ||
+           (greedy && !b->take(20*groups*rows,partial)) ||
+           (greedy && !b->take(48*rows,result))) return SIZE_MAX;
+        if(reuse) a=b->priorA;
+        else if(raw) {
+            size_t x,s=0;
+            if(!b->take(len,x) || (signs && !b->take(16*blocks,s))) return SIZE_MAX;
+            memcpy(base+x,input,len);
+            if(signs) memcpy(base+s,signs,16*blocks);
+            b->priorRows=rows; b->priorBlocks=blocks;
+            b->priorQuad=quad; b->priorRotate=signs!=nullptr;
+            b->priorX=x; b->priorSigns=s; b->priorA=a;
+            uint32_t prep[]={signs!=nullptr,blocks,rows,quad};
+            [enc setComputePipelineState:gpu.prepare];
+            [enc setBuffer:arena offset:x atIndex:0];
+            [enc setBuffer:arena offset:s atIndex:1];
+            [enc setBuffer:arena offset:a atIndex:2];
+            [enc setBytes:prep length:sizeof(prep) atIndex:3];
+            [enc dispatchThreadgroups:MTLSizeMake(blocks,rows,1) threadsPerThreadgroup:MTLSizeMake(32,1,1)];
+            [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        } else if(quad) expandQuad(base+a,input,blocks);
+        else memcpy(base+a,input,actBytes);
+        uint32_t args[]={n,blocks,rows,unit,0,fmt,rotate};
+        unsigned threads=128;
+        unsigned kind=rows==1 ? 0 : rows==4 ? 1 : rows<=8 ? 2 : 3;
+        auto pipeline=gpu.tiled[fmt][kind];
+        if(kind<2) threads=32;
+        if(quad) { pipeline=fmt==6 ? gpu.quad4 : gpu.quad; threads=128; }
+        if(gpu.dense8 && fmt==1 && rows>1 && rows<8 && rows!=4) {
+            pipeline=gpu.narrow[rows];
+            threads=32;
+        }
+        MTLSize grid=MTLSizeMake((n+127)/128,(rows+15)/16,1);
+        if(small) {
+            pipeline=gpu.tiled[fmt][4];
+            threads=256;
+            grid.height=rows;
+        }
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:h->w offset:wo atIndex:0];
+        [enc setBuffer:arena offset:a atIndex:1];
+        [enc setBuffer:h->scales offset:so atIndex:2];
+        [enc setBuffer:h->signs offset:ro atIndex:3];
+        [enc setBuffer:arena offset:y atIndex:4];
+        [enc setBytes:args length:sizeof(args) atIndex:5];
+        for(unsigned i=0;i<(benchmark ? 18u : 1u);i++) {
+            if(i) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+            [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(threads,1,1)];
+        }
+        b->panelCount+=(rows+15)/16;
+        if(!greedy) return y;
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:gpu.reduce];
+        [enc setBuffer:arena offset:y atIndex:0];
+        [enc setBuffer:arena offset:partial atIndex:1];
+        [enc setBytes:args length:4 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(groups,rows,1) threadsPerThreadgroup:MTLSizeMake(128,1,1)];
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+        [enc setComputePipelineState:gpu.top];
+        [enc setBuffer:arena offset:partial atIndex:0];
+        [enc setBuffer:arena offset:result atIndex:1];
+        [enc setBytes:args length:4 atIndex:2];
+        [enc dispatchThreadgroups:MTLSizeMake(rows,1,1) threadsPerThreadgroup:MTLSizeMake(256,1,1)];
+        return result;
+    }
+}
+extern "C" void oxe_fitq_commit(FitqMetalBatch *b) {
+    @autoreleasepool {
+        [b->enc endEncoding];
+        b->enc=nil;
+        [b->cmd commit];
+        b->committed=true;
+        commands++;
+        panels+=b->panelCount;
+    }
+}
+extern "C" const void *oxe_fitq_wait(FitqMetalBatch *b,double *seconds) {
+    @autoreleasepool {
+        // Tiny decode batches often complete within one scheduling
+        // interval. Bound active polling and sleep on larger projections.
+        if(b->used<=256*1024) {
+            auto until=std::chrono::steady_clock::now()+std::chrono::microseconds(165);
+            while(b->cmd.status<MTLCommandBufferStatusCompleted &&
+                  std::chrono::steady_clock::now()<until) {}
+        }
+        if(b->cmd.status<MTLCommandBufferStatusCompleted) {
+            waits++;
+            [b->cmd waitUntilCompleted];
+        }
+        b->waited=true;
+        if(b->cmd.status!=MTLCommandBufferStatusCompleted) return nullptr;
+        *seconds=b->cmd.GPUEndTime-b->cmd.GPUStartTime;
+        return b->slot->buffer.contents;
+    }
+}
+extern "C" void oxe_fitq_end(FitqMetalBatch *b) { @autoreleasepool { delete b; } }
+extern "C" void oxe_fitq_counts(uint64_t *out) {
+    out[0]=commands; out[1]=waits; out[2]=panels;
 }

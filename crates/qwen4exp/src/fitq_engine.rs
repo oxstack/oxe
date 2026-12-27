@@ -5,7 +5,7 @@ pub mod batch;
 mod context_copy;
 mod exact;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod metal;
+pub(crate) mod metal;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use metal::MetalProjection;
 mod qsa;
@@ -359,6 +359,13 @@ fn project_group(
     layers: [&Linear<'_>; 4],
     mut dst: [&mut Vec<f32>; 4],
 ) -> Result<()> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if layers
+        .iter()
+        .any(|l| matches!(&l.weight,Weight::Packed(m) if m.on_metal()))
+    {
+        return metal::group(exec, x, layers, dst);
+    }
     #[cfg(feature = "npu-prefill")]
     if let Some((team, qfloat)) = match exec {
         Executor::Hybrid(team, _) => Some((*team, None)),

@@ -1,6 +1,8 @@
 //! Strict FITQ projections. Errors propagate to the engine without CPU retry.
 use super::{invalid, Weight};
-use fitq::{activation::Activation128, cpu::Projection};
+#[cfg(test)]
+use fitq::activation::Activation128;
+use fitq::cpu::Projection;
 #[cfg(test)]
 use fitq::{code::CodeId, descriptor::TileOrder};
 use std::io::Result;
@@ -46,7 +48,7 @@ impl<'a> super::FitqQwen4Engine<'a> {
         // Admission is atomic. No CPU session sees a partially bound layer
         // if any mapping, scale plane or device allocation fails.
         let mut shards = std::collections::BTreeMap::new();
-        // At most 1 MiB of scratch per mapping, plus the independent
+        // At most 384 MiB of pooled scratch across all mappings, plus
         // readout and pipeline allocations within the 512 MiB allowance.
         const MAX_SHARDS: usize = 384;
         for m in &matrices {
@@ -73,23 +75,171 @@ impl<'a> super::FitqQwen4Engine<'a> {
     }
 }
 
-fn project_chunks(
-    head: &mut Head<'_>,
-    k: usize,
+use crate::fitq_model::Matrix;
+use fitq::metal::{projection_bytes, FitqMetalBatch};
+
+fn encode<'a>(batch: &mut FitqMetalBatch<'a>, m: &Matrix<'a>, x: &[f32]) -> Result<usize> {
+    let shard = m
+        .metal
+        .as_ref()
+        .ok_or_else(invalid)?
+        .lock()
+        .map_err(|_| invalid())?;
+    batch.encode(
+        &shard,
+        &m.projection(),
+        x,
+        (!m.signs.is_empty()).then_some(m.signs),
+    )
+}
+
+// QSA and GDN may mix resident matrices and exact BF16 gates. Overlap
+// the latter with the single GPU submission for the packed matrices.
+pub(super) fn group(
+    exec: &mut super::Executor<'_, '_>,
     x: &[f32],
-    greedy: bool,
-    mut prepare: impl FnMut(&[f32], &mut Vec<Activation128>) -> Result<()>,
-) -> Result<Vec<u32>> {
-    if k != head.blocks() * 128 || x.is_empty() || !x.len().is_multiple_of(k) {
+    layers: [&super::Linear<'_>; 4],
+    mut dst: [&mut Vec<f32>; 4],
+) -> Result<()> {
+    let k = layers[0].k;
+    let rows = x.len() / k;
+    if !(1..=super::LIMIT).contains(&rows) || x.len() != rows * k || layers.iter().any(|l| l.k != k)
+    {
         return Err(invalid());
     }
-    let rows = x.len() / k;
-    let row_words = if greedy { 12 } else { head.n() };
-    let mut acts = Vec::new();
-    let mut out = Vec::with_capacity(rows.checked_mul(row_words).ok_or_else(invalid)?);
-    for chunk in x.chunks(16 * k) {
-        prepare(chunk, &mut acts)?;
-        out.extend_from_slice(&head.submit(&acts, greedy)?);
+    for (l, y) in layers.iter().zip(&mut dst) {
+        y.resize(rows * l.n, 0.);
+    }
+    for (i, chunk) in x.chunks(512 * k).enumerate() {
+        let mut bytes = 0;
+        for l in layers {
+            if matches!(l.weight, Weight::Packed(_)) {
+                bytes += projection_bytes(k, l.n, chunk.len() / k)?;
+            }
+        }
+        let mut batch = FitqMetalBatch::begin(bytes)?;
+        let mut ids = [None; 4];
+        for (j, l) in layers.iter().enumerate() {
+            if let Weight::Packed(m) = &l.weight {
+                ids[j] = Some(encode(&mut batch, m, chunk)?);
+            }
+        }
+        let done = batch.commit(|| {
+            if i == 0 {
+                for (l, y) in layers.iter().zip(&mut dst) {
+                    if !matches!(l.weight, Weight::Packed(_)) {
+                        l.run_into(exec, x, y)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for ((id, l), y) in ids.into_iter().zip(layers).zip(&mut dst) {
+            if let Some(id) = id {
+                let v = done.output(id)?;
+                y[i * 512 * l.n..][..v.len()].copy_from_slice(v);
+            }
+        }
+    }
+    Ok(())
+}
+
+// Two dependency waves. Preserve the host exp implementation and router
+// accumulation order exactly. Bound temporary storage by routed row count.
+pub(crate) fn experts(
+    rows: &[[Matrix<'_>; 3]],
+    order: &[usize],
+    buckets: &[Vec<(usize, usize)>],
+    x: &[f32],
+    contributions: &mut [f32],
+    routes: &[&[crate::fitq_experts::Route]],
+    out: &mut [f32],
+) -> Result<()> {
+    let k = rows[0][0].plan.k;
+    let n = rows[0][0].plan.n;
+    let mut jobs = Vec::new();
+    for &e in order {
+        for ids in buckets[e].chunks(512) {
+            jobs.push((e, ids));
+        }
+    }
+    let mut todo = jobs.as_slice();
+    let mut input = Vec::new();
+    while !todo.is_empty() {
+        let mut count = 0;
+        let mut bytes = 0;
+        let mut down_bytes = 0;
+        let mut end = 0;
+        for &(_, ids) in todo {
+            if count + ids.len() > 512 {
+                break;
+            }
+            count += ids.len();
+            bytes += 2 * projection_bytes(k, n, ids.len())?;
+            down_bytes += projection_bytes(n, k, ids.len())?;
+            end += 1;
+        }
+        let (wave, rest) = todo.split_at(end);
+        todo = rest;
+        let mut batch = FitqMetalBatch::begin(bytes)?;
+        for &(e, ids) in wave {
+            input.clear();
+            for &(token, _) in ids {
+                input.extend_from_slice(&x[token * k..][..k]);
+            }
+            for m in &rows[e][..2] {
+                encode(&mut batch, m, &input)?;
+            }
+        }
+        let gates = batch.commit(|| Ok(()))?;
+        let mut down = FitqMetalBatch::begin(down_bytes)?;
+        for (i, &(e, _)) in wave.iter().enumerate() {
+            input.clear();
+            input.extend(
+                gates
+                    .output(2 * i)?
+                    .iter()
+                    .zip(gates.output(2 * i + 1)?)
+                    .map(|(&g, &u)| g / (1. + (-g).exp()) * u),
+            );
+            encode(&mut down, &rows[e][2], &input)?;
+        }
+        drop(gates);
+        let done = down.commit(|| Ok(()))?;
+        for (i, &(_, ids)) in wave.iter().enumerate() {
+            for (&(_, slot), v) in ids.iter().zip(done.output(i)?.chunks_exact(k)) {
+                contributions[slot * k..][..k].copy_from_slice(v);
+            }
+        }
+    }
+    out.fill(0.);
+    let mut values = contributions.chunks_exact(k);
+    for (dst, route) in out.chunks_exact_mut(k).zip(routes) {
+        for r in *route {
+            let v = values.next().ok_or_else(invalid)?;
+            if r.weight != 0. {
+                for (d, &z) in dst.iter_mut().zip(v) {
+                    *d += r.weight * z;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn raw_head(head: &Head<'_>, x: &[f32], signs: Option<&[u8]>, greedy: bool) -> Result<Vec<u32>> {
+    let k = head.blocks() * 128;
+    if x.is_empty() || !x.len().is_multiple_of(k) || x.len() / k > 2048 {
+        return Err(invalid());
+    }
+    let mut out = Vec::new();
+    // The largest vocabulary head fits at least 64 rows in one lease.
+    let width = (96usize << 20) / projection_bytes(k, head.n(), 1)?;
+    for chunk in x.chunks(width * k) {
+        let mut batch = FitqMetalBatch::begin(projection_bytes(k, head.n(), chunk.len() / k)?)?;
+        batch.encode_head(head, chunk, signs, greedy)?;
+        let done = batch.commit(|| Ok(()))?;
+        out.extend(done.output(0)?.iter().map(|x| x.to_bits()));
     }
     Ok(out)
 }
@@ -103,9 +253,7 @@ fn project(head: &mut Head<'_>, weight: &Weight<'_>, x: &[f32], greedy: bool) ->
     if p.plan.n != head.n() {
         return Err(invalid());
     }
-    project_chunks(head, p.plan.k, x, greedy, |chunk, acts| {
-        crate::fitq_experts::prepare_into(m, chunk, acts)
-    })
+    raw_head(head, x, (!m.signs.is_empty()).then_some(m.signs), greedy)
 }
 
 pub(super) fn proposal(
@@ -165,28 +313,39 @@ fn metal_fitq_vocab() {
 
 #[cfg(test)]
 fn check_head(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize) {
-    check_rotation(code, k, n, widths, reps, true)
+    check_rotation(code, k, n, widths, reps, true, true)
 }
 
 #[test]
 #[ignore = "requires Apple GPU"]
 fn metal_fitq_mixed_rotation_and_tail() {
-    for code in CodeId::RCO {
+    for code in CodeId::RCO.into_iter().chain([CodeId::T3p5]) {
         for (n, rotate) in [(384, true), (384, false), (400, false)] {
-            check_rotation(
-                code,
-                384,
-                n,
-                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25],
-                0,
-                rotate,
-            );
+            for input_rotate in [true, false] {
+                check_rotation(
+                    code,
+                    384,
+                    n,
+                    &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25],
+                    0,
+                    rotate,
+                    input_rotate,
+                );
+            }
         }
     }
 }
 
 #[cfg(test)]
-fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize, rotate: bool) {
+fn check_rotation(
+    code: CodeId,
+    k: usize,
+    n: usize,
+    widths: &[usize],
+    reps: usize,
+    rotate: bool,
+    input_rotate: bool,
+) {
     use fitq::{cpu::Backend, descriptor::MatrixPlan};
     let plan = MatrixPlan {
         code,
@@ -213,6 +372,7 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
         out_signs: rotate.then_some(&weights[..n / 8]),
     };
     let mut head = Head::new(&weights, &p).unwrap();
+    let signs = input_rotate.then_some(&weights[..k / 8]);
     for &rows in widths {
         let x: Vec<_> = (0..k * rows)
             .map(|i| ((i * 31 % 997) as f32 - 498.) / 511.)
@@ -228,21 +388,10 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
                     sum: 0,
                 },
             );
-            Activation128::prepare_rows(x_chunk, k, Some(&weights[..k / 8]), &mut acts).unwrap();
+            Activation128::prepare_rows(x_chunk, k, signs, &mut acts).unwrap();
             p.project(&acts, cpu_chunk, Backend::Auto).unwrap();
         }
-        let prep = |chunk: &[f32], dst: &mut Vec<Activation128>| {
-            dst.resize(
-                chunk.len() / 128,
-                Activation128 {
-                    q: [0; 128],
-                    scale: 0.,
-                    sum: 0,
-                },
-            );
-            Activation128::prepare_rows(chunk, k, Some(&weights[..k / 8]), dst)
-        };
-        let gpu = project_chunks(&mut head, k, &x, false, prep).unwrap();
+        let gpu = raw_head(&head, &x, signs, false).unwrap();
         for (i, (&a, &b)) in cpu.iter().zip(&gpu).enumerate() {
             assert!(a.is_finite());
             assert_eq!(
@@ -252,7 +401,7 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
                 f32::from_bits(b)
             );
         }
-        let top = project_chunks(&mut head, k, &x, true, prep).unwrap();
+        let top = raw_head(&head, &x, signs, true).unwrap();
         for (row, r) in cpu.chunks_exact(n).zip(top.as_chunks::<12>().0.iter()) {
             let mut ids: Vec<_> = (0..n).collect();
             ids.sort_by(|&i, &j| row[j].partial_cmp(&row[i]).unwrap());
@@ -270,7 +419,21 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
                 ]
             );
         }
-        if rows <= 16 && reps > 0 {
+        if reps > 0 {
+            if rows > 16 {
+                acts.clear();
+                for b in 0..k / 128 {
+                    for row in x.chunks_exact(k) {
+                        acts.push(
+                            Activation128::prepare(
+                                row[b * 128..][..128].try_into().unwrap(),
+                                Some(weights[b * 16..][..16].try_into().unwrap()),
+                            )
+                            .unwrap(),
+                        );
+                    }
+                }
+            }
             if n == 65536 {
                 for trial in 0..8 {
                     let mut seconds = 0.;
@@ -286,6 +449,9 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
                         );
                     }
                 }
+            }
+            if rows > 16 {
+                continue;
             }
             for mode in 0..3 {
                 let reps = if mode == 2 { reps.max(50) } else { reps };
@@ -307,53 +473,60 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
 
 #[test]
 #[ignore = "requires Apple GPU"]
+fn metal_fitq_wide_panels() {
+    check_head(CodeId::Fq4, 256, 128, &[33, 513, 2048], 0);
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
 fn metal_fitq_quad_extremes() {
     use fitq::{cpu::Backend, descriptor::MatrixPlan};
-    let code = CodeId::Fq3p5;
-    for blocks in [1, 3, 4, 5, 64] {
-        let plan = MatrixPlan {
-            code,
-            order: TileOrder::InputMajor,
-            k: 128 * blocks,
-            n: 256,
-            unit: code.spec().unit,
-        };
-        let mut weights = memmap2::MmapMut::map_anon(plan.bytes().unwrap()).unwrap();
-        for (i, w) in weights.iter_mut().enumerate() {
-            *w = (i * 59 + i / 13) as u8;
-        }
-        let p = Projection {
-            plan,
-            weights: &weights,
-            scales: &[0.75; 256],
-            out_signs: Some(&[0x36; 32]),
-        };
-        let mut head = Head::new(&weights, &p).unwrap();
-        // Alternate the expanded quad and ordinary A8 layouts on one binding.
-        for rows in [4, 1, 8, 4] {
-            let acts: Vec<_> = (0..blocks * rows)
-                .map(|r| {
-                    let q = std::array::from_fn(|i| match r % 4 {
-                        0 => i8::MIN,
-                        1 => i8::MAX,
-                        2 if i % 2 == 0 => i8::MIN,
-                        2 => i8::MAX,
-                        _ => 0,
-                    });
-                    Activation128 {
-                        q,
-                        scale: 1. / (r + 1) as f32,
-                        sum: q.iter().map(|&v| i32::from(v)).sum(),
-                    }
-                })
-                .collect();
-            let mut cpu = vec![0.; rows * plan.n];
-            p.project(&acts, &mut cpu, Backend::Auto).unwrap();
-            let bits = head.submit(&acts, false).unwrap();
-            assert!(cpu
-                .iter()
-                .zip(bits)
-                .all(|(a, b)| a.is_finite() && a.to_bits() == b));
+    for code in [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6] {
+        for blocks in [1, 3, 4, 5, 64] {
+            let plan = MatrixPlan {
+                code,
+                order: TileOrder::InputMajor,
+                k: 128 * blocks,
+                n: 256,
+                unit: code.spec().unit,
+            };
+            let mut weights = memmap2::MmapMut::map_anon(plan.bytes().unwrap()).unwrap();
+            for (i, w) in weights.iter_mut().enumerate() {
+                *w = (i * 59 + i / 13) as u8;
+            }
+            let p = Projection {
+                plan,
+                weights: &weights,
+                scales: &[0.75; 256],
+                out_signs: Some(&[0x36; 32]),
+            };
+            let mut head = Head::new(&weights, &p).unwrap();
+            // Alternate the expanded quad and ordinary A8 layouts on one binding.
+            for rows in [4, 1, 8, 4] {
+                let acts: Vec<_> = (0..blocks * rows)
+                    .map(|r| {
+                        let q = std::array::from_fn(|i| match r % 4 {
+                            0 => i8::MIN,
+                            1 => i8::MAX,
+                            2 if i % 2 == 0 => i8::MIN,
+                            2 => i8::MAX,
+                            _ => 0,
+                        });
+                        Activation128 {
+                            q,
+                            scale: 1. / (r + 1) as f32,
+                            sum: q.iter().map(|&v| i32::from(v)).sum(),
+                        }
+                    })
+                    .collect();
+                let mut cpu = vec![0.; rows * plan.n];
+                p.project(&acts, &mut cpu, Backend::Auto).unwrap();
+                let bits = head.submit(&acts, false).unwrap();
+                assert!(cpu
+                    .iter()
+                    .zip(bits)
+                    .all(|(a, b)| a.is_finite() && a.to_bits() == b));
+            }
         }
     }
 }
@@ -412,6 +585,7 @@ fn metal_fitq_end_to_end() {
         let mut trials = [Vec::new(), Vec::new(), Vec::new()];
         for i in 0..7 {
             engine.reset();
+            let before = fitq::metal::submission_counts();
             let start = Instant::now();
             let logits = engine.prefill(&mut Executor::Cpu, &prompt).unwrap();
             let prefill = start.elapsed();
@@ -424,9 +598,32 @@ fn metal_fitq_end_to_end() {
                 .speculative_step_with(&mut Executor::Cpu, 34, 3)
                 .unwrap();
             let verify = start.elapsed();
+            if metal && i >= 2 {
+                let after = fitq::metal::submission_counts();
+                eprintln!(
+                    "commands={} blocking_waits={} legacy_panels={}",
+                    after[0] - before[0],
+                    after[1] - before[1],
+                    after[2] - before[2]
+                );
+            }
             engine.rewind_to(&mut Executor::Cpu, pos, &[]).unwrap();
             let replay = engine.step(34).unwrap();
-            let result = (logits, rows, ids, replay);
+            let bits = |values: Vec<f32>| {
+                values
+                    .into_iter()
+                    .map(|v| {
+                        assert!(v.is_finite());
+                        v.to_bits()
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let result = (
+                bits(logits),
+                rows.into_iter().map(bits).collect::<Vec<_>>(),
+                ids,
+                bits(replay),
+            );
             assert_eq!(reference.get_or_insert_with(|| result.clone()), &result);
             peak = peak.max(fitq::metal::allocated_bytes());
             if i >= 2 {
@@ -513,7 +710,7 @@ fn metal_fitq_irregular_panels() {
 #[test]
 #[ignore = "requires Apple GPU"]
 fn metal_fitq_35() {
-    for code in [CodeId::Fq3p5, CodeId::T3p5] {
+    for code in [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6, CodeId::T3p5] {
         check_head(code, 2048, 65536, &[1, 4, 8, 9, 16, 25], 5);
     }
 }
@@ -540,24 +737,9 @@ impl<'a> MetalProjection<'a> {
         })
     }
 
-    /// One through sixteen token-major rows. Quantize after the input FWHT.
+    /// Quantize token-major rows on device after the input FWHT.
     pub fn dense(&mut self, x: &[f32]) -> Result<Vec<f32>> {
-        let k = self.head.blocks() * 128;
-        if x.is_empty() || !x.len().is_multiple_of(k) || x.len() / k > 16 {
-            return Err(invalid());
-        }
-        let mut a = vec![
-            Activation128 {
-                q: [0; 128],
-                scale: 0.,
-                sum: 0
-            };
-            x.len() / 128
-        ];
-        Activation128::prepare_rows(x, k, self.signs, &mut a)?;
-        let y: Vec<_> = self
-            .head
-            .submit(&a, false)?
+        let y: Vec<_> = raw_head(&self.head, x, self.signs, false)?
             .into_iter()
             .map(f32::from_bits)
             .collect();
@@ -592,12 +774,25 @@ impl<'a> MetalProjection<'a> {
         let mut order = Vec::new();
         let count = crate::fitq_experts::scatter_routes(routes, &mut buckets, &mut order)?;
         let mut scratch = vec![0.; count * n];
-        for id in order {
-            let mut input = Vec::with_capacity(rows * k);
+        let mut bytes = 0;
+        for &id in &order {
+            bytes += projection_bytes(k, n, buckets[id].len())?;
+        }
+        let mut batch = FitqMetalBatch::begin(bytes)?;
+        let mut input = Vec::with_capacity(rows * k);
+        for &id in &order {
+            input.clear();
             for &(row, _) in &buckets[id] {
                 input.extend_from_slice(&x[row * k..][..k]);
             }
-            let result = experts[id].dense(&input)?;
+            batch.encode_head(&experts[id].head, &input, experts[id].signs, false)?;
+        }
+        let done = batch.commit(|| Ok(()))?;
+        for (index, id) in order.into_iter().enumerate() {
+            let result = done.output(index)?;
+            if !result.iter().all(|v| v.is_finite()) {
+                return Err(invalid());
+            }
             for (&(_, slot), y) in buckets[id].iter().zip(result.chunks_exact(n)) {
                 scratch[slot * n..][..n].copy_from_slice(y);
             }
@@ -675,4 +870,82 @@ fn metal_fitq_routed() {
         assert_eq!(v, reference[i] * if i / 512 == 2 { 2. } else { 1. });
     }
     assert!(MetalProjection::routed(&mut experts, &[&[a, a]], &x[..512]).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
+fn metal_fitq_batch_isolation() {
+    use fitq::{cpu::Backend, descriptor::MatrixPlan};
+    let code = CodeId::Fq6;
+    let plan = MatrixPlan {
+        code,
+        order: TileOrder::InputMajor,
+        k: 128,
+        n: 128,
+        unit: code.spec().unit,
+    };
+    let mut weights = memmap2::MmapMut::map_anon(plan.bytes().unwrap()).unwrap();
+    for (i, b) in weights.iter_mut().enumerate() {
+        *b = (i * 13 + i / 31) as u8;
+    }
+    let p = Projection {
+        plan,
+        weights: &weights,
+        scales: &[1.; 128],
+        out_signs: None,
+    };
+    let head = Head::new(&weights, &p).unwrap();
+    let bytes = projection_bytes(128, 128, 1).unwrap();
+    assert!(FitqMetalBatch::begin(0).is_err());
+    assert!(FitqMetalBatch::begin(usize::MAX).is_err());
+    let mut tiny = FitqMetalBatch::begin(16).unwrap();
+    assert!(tiny.encode_head(&head, &[0.; 128], None, false).is_err());
+    drop(tiny);
+    let mut first = FitqMetalBatch::begin(32 * bytes).unwrap();
+    let mut second = FitqMetalBatch::begin(bytes).unwrap();
+    assert!(first
+        .encode_head(&head, &[f32::NAN; 128], None, false)
+        .is_err());
+    assert!(first
+        .encode_head(&head, &[0.; 128], Some(&[]), false)
+        .is_err());
+    let mut expected = Vec::new();
+    for i in 0..32 {
+        let x = std::array::from_fn(|j| {
+            ((i * 128 + j) as f32).sin() * if i == 0 { 1.0e-12 } else { 1. }
+        });
+        let sign = [i as u8; 16];
+        let signs = (i % 2 == 1).then_some(&sign);
+        let a = Activation128::prepare(&x, signs).unwrap();
+        let mut y = [0.; 128];
+        p.project(&[a], &mut y, Backend::Auto).unwrap();
+        expected.push(y.map(f32::to_bits));
+        first
+            .encode_head(&head, &x, signs.map(|s| s.as_slice()), false)
+            .unwrap();
+    }
+    second.encode_head(&head, &[0.; 128], None, false).unwrap();
+    let before = fitq::metal::submission_counts();
+    let done = first
+        .commit(|| {
+            let other = second.commit(|| Ok(()))?;
+            assert!(other.output(0)?.iter().all(|&v| v == 0.));
+            Ok(())
+        })
+        .unwrap();
+    let after = fitq::metal::submission_counts();
+    assert_eq!(after[0] - before[0], 2);
+    assert_eq!(after[2] - before[2], 33);
+    for (i, want) in expected.iter().enumerate() {
+        assert!(done
+            .output(i)
+            .unwrap()
+            .iter()
+            .zip(want)
+            .all(|(a, &b)| a.to_bits() == b));
+    }
+    assert!(done.output(32).is_err());
+    let mut failed = FitqMetalBatch::begin(bytes).unwrap();
+    failed.encode_head(&head, &[1.; 128], None, false).unwrap();
+    assert!(failed.commit(|| Err(invalid())).is_err());
 }
