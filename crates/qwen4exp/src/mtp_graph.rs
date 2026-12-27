@@ -361,7 +361,7 @@ impl GraphModel {
             .iter()
             .find(|(_, t)| t.name == "output.weight")
         {
-            const DRAFT_VOCAB: usize = 16_384;
+            use crate::mtp_vocab::DRAFT_ROWS as DRAFT_VOCAB;
             let n_vocab = out_t.shape[1] as usize;
             #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
             let k = out_t.shape[0] as usize;
@@ -369,8 +369,10 @@ impl GraphModel {
             let mut ids = Vec::<i32>::with_capacity(DRAFT_VOCAB);
             let mut seen = std::collections::HashSet::<i32>::with_capacity(DRAFT_VOCAB);
             for &id in std::iter::once(&weights.eos).chain(extra_vocab_ids.iter()) {
-                if id >= 0 && (id as usize) < n_vocab && seen.insert(id) && ids.len() < DRAFT_VOCAB
-                {
+                if ids.len() == DRAFT_VOCAB {
+                    break;
+                }
+                if id >= 0 && (id as usize) < n_vocab && seen.insert(id) {
                     ids.push(id);
                 }
             }

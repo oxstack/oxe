@@ -941,6 +941,26 @@ impl<'a> Experts<'a> {
     pub fn descriptors(&self) -> &[[ExpertProjDesc; 3]] {
         &self.descriptors
     }
+    /// Count guaranteed resident triples. The last lane in each layer is
+    /// shared. Evictable per-worker projection slabs aren't reserved experts.
+    pub(crate) fn expert_monitor(&self) -> fitq::counters::ExpertMonitor {
+        let total = self.stride - 1;
+        let layers = self.matrices.len() / self.stride;
+        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+        if let Some(pager) = &self.pager {
+            let counts = pager.hot.chunks_exact(self.stride * 3).map(|layer| {
+                layer
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .take(total)
+                    .filter(|row| row.iter().all(Option::is_some))
+                    .count()
+            });
+            return fitq::counters::ExpertMonitor::new(total, counts);
+        }
+        fitq::counters::ExpertMonitor::new(total, std::iter::repeat_n(total, layers))
+    }
     #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
     pub(crate) fn elastic_slabs(&mut self, allowance: Option<usize>) -> usize {
         let Some(pager) = &mut self.pager else {

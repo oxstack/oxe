@@ -1,7 +1,9 @@
 //! One owner thread keeps the model, borrowed views, pinned pool and causal
 //! state together. A bounded rendezvous never queues unbounded logits or KV.
-use crate::engine::{Engine, EngineError, Result};
+use crate::engine::{CascadeCheckpoint, Engine, EngineError, Result};
+use fitq::counters::ExpertMonitor;
 use fitq::state::{Layout, Transfer};
+use oxe_control::status::ExpertResidency;
 use qwen4exp::{
     fitq_admission::{FitqAdmissionEstimate, FitqExpertResidency},
     fitq_experts::{CpuTeam, Executor},
@@ -57,10 +59,11 @@ fn target_loop(
     replies: &Replies,
     active: bool,
     layout: Layout,
+    experts: ExpertMonitor,
     mut run: impl FnMut(Batch) -> io::Result<Output>,
 ) -> io::Result<()> {
     if replies
-        .send(Ok(Output::Ready(active, layout, "cpu")))
+        .send(Ok(Output::Ready(active, layout, "cpu", experts)))
         .is_err()
     {
         return Ok(());
@@ -92,7 +95,13 @@ enum Op {
 enum Output {
     Slabs(usize),
     Chats(Vec<FitqChain>),
-    Ready(bool, Layout, &'static str),
+    Ready(bool, Layout, &'static str, ExpertMonitor),
+    Verified {
+        ids: Vec<u32>,
+        proposed: usize,
+        copy: bool,
+    },
+    Sampled(u32, bool),
     State(Vec<u8>),
     Row(Vec<f32>),
     Tokens(Vec<u32>),
@@ -116,6 +125,10 @@ pub struct Native {
     tx: Option<SyncSender<Batch>>,
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
+    emulated: bool,
+    experts: ExpertMonitor,
+    external: bool,
+    cascade: CascadeCheckpoint,
     readout: &'static str,
     layout: Layout,
     model_key: [u8; 32],
@@ -127,17 +140,69 @@ pub struct Native {
     max_depth: usize,
     depth: usize,
     spec_start: usize,
-    counters: (u64, u64),
     rx: Receiver<io::Result<Output>>,
     ctx: usize,
     vocab: usize,
     tokens: Vec<u32>,
     logits: Vec<f32>,
 }
+fn residency(monitor: &ExpertMonitor) -> ExpertResidency {
+    let total = monitor.total;
+    let mut resident = total;
+    let mut all_warm = 0;
+    for layer in monitor.ready.iter() {
+        let ready = layer.load(std::sync::atomic::Ordering::Relaxed);
+        resident = resident.min(ready);
+        all_warm += usize::from(ready == total);
+    }
+    ExpertResidency {
+        resident,
+        total,
+        all_warm,
+        layers: monitor.ready.len(),
+    }
+}
+
 fn stopped() -> EngineError {
     EngineError("FITQ inference thread stopped".into())
 }
 impl Native {
+    fn active_backend(&self) -> &'static str {
+        match (self.accelerated, self.emulated, self.readout) {
+            (false, _, "metal-resident-v1") => "CPU + Metal FITQ projections",
+            (false, _, "metal") => "CPU + Metal FITQ head",
+            (false, _, "adreno") => "CPU + Adreno",
+            (false, _, _) => "CPU",
+            (true, true, "adreno") => "Hexagon emulator + Adreno",
+            (true, true, "metal-resident-v1") => "Hexagon emulator + Metal FITQ projections",
+            (true, true, "metal") => "Hexagon emulator + Metal FITQ head",
+            (true, true, _) => "Hexagon emulator",
+            (true, false, "adreno") => "Hexagon NPU prefill + Adreno",
+            (true, false, _) => "Hexagon NPU prefill",
+        }
+    }
+
+    pub fn engine_status(&self, streamed: bool) -> serde_json::Value {
+        let experts = residency(&self.experts);
+        serde_json::json!({
+            "format": "fitq2", "precision": "a8_verified", "streamed_experts": streamed,
+            "kv": self.kv_layout, "active_backend": self.active_backend(),
+            "expert_slots_per_layer": experts.resident, "experts_per_layer": experts.total,
+        })
+    }
+
+    fn record_drafts(&mut self, proposed: usize, accepted: usize, copy: bool) {
+        let stage = if copy {
+            &mut self.cascade.sam
+        } else if self.external {
+            &mut self.cascade.dflash2
+        } else {
+            &mut self.cascade.mtp
+        };
+        stage.0 += proposed as u64;
+        stage.1 += accepted as u64;
+    }
+
     pub fn open(
         path: &Path,
         ctx: usize,
@@ -200,6 +265,7 @@ impl Native {
         } else {
             None
         };
+        let external = companion.is_some();
         let mut native = Self::open_target(
             path,
             ctx,
@@ -213,6 +279,9 @@ impl Native {
             },
             backend,
         )?;
+        native.emulated = native.accelerated && backend == Some("emu");
+        native.external = external;
+        crate::routing::opened(native.active_backend());
         native.kv_layout = match arch {
             Architecture::Mini => "f32",
             Architecture::Nano => "tq4",
@@ -311,13 +380,6 @@ impl Native {
                     } else {
                         132 << 20
                     };
-                    if reserved > 0 {
-                        crate::routing::opened(if backend == Some("emu") {
-                            "Hexagon emulator"
-                        } else {
-                            "Hexagon NPU prefill"
-                        });
-                    }
                     let hidden = if !external && depth > 0 {
                         ctx as u64 * 2048 * 4
                     } else {
@@ -339,6 +401,7 @@ impl Native {
                         replies,
                         reserved > 0,
                         session.state_layout(),
+                        session.expert_monitor(),
                         |batch| {
                             if batch.reset {
                                 session.rewind(0, None)?;
@@ -446,59 +509,58 @@ impl Native {
                         Default::default(),
                     );
                     #[cfg(feature = "npu-prefill")]
-                    if stage.is_some() {
-                        crate::routing::opened(if backend == Some("emu") {
-                            "Hexagon emulator"
-                        } else {
-                            "Hexagon NPU prefill"
-                        });
-                    }
-                    #[cfg(feature = "npu-prefill")]
                     let active = stage.is_some();
                     #[cfg(not(feature = "npu-prefill"))]
                     let active = false;
-                    target_loop(requests, replies, active, session.state_layout(), |batch| {
-                        if batch.reset {
-                            session.reset();
-                        }
-                        let ids = &batch.tokens;
-                        Ok(match batch.op {
-                            Op::Save => {
-                                let mut state = Vec::new();
-                                session.transfer_state(
-                                    Transfer::Save(&mut state),
-                                    session.position(),
-                                )?;
-                                Output::State(state)
+                    target_loop(
+                        requests,
+                        replies,
+                        active,
+                        session.state_layout(),
+                        session.expert_monitor(),
+                        |batch| {
+                            if batch.reset {
+                                session.reset();
                             }
-                            Op::Load(state) => {
-                                session.transfer_state(Transfer::Load(&state), ids.len())?;
-                                Output::Tokens(vec![])
-                            }
-                            Op::Prompt | Op::Decode => {
-                                #[cfg(feature = "npu-prefill")]
-                                if let Some(stage) = &mut stage {
-                                    if ids.len() >= 64 {
-                                        return session
-                                            .prefill_hexagon_last(ids, stage)
-                                            .map(Output::Row);
-                                    }
+                            let ids = &batch.tokens;
+                            Ok(match batch.op {
+                                Op::Save => {
+                                    let mut state = Vec::new();
+                                    session.transfer_state(
+                                        Transfer::Save(&mut state),
+                                        session.position(),
+                                    )?;
+                                    Output::State(state)
                                 }
-                                Output::Row(session.prefill_last(ids)?)
-                            }
-                            Op::Greedy(k, _) => Output::Tokens(session.speculative(ids[0], k)?),
-                            Op::Score(k) => Output::Points(session.score_points(ids[0], k)?),
-                            Op::Trim(start, keep) => {
-                                session.trim_verified(start, &keep)?;
-                                Output::Tokens(vec![])
-                            }
-                            Op::Rewind(start, keep) => {
-                                session.rewind_verified(start, &keep)?;
-                                Output::Tokens(vec![])
-                            }
-                            _ => return Err(io::Error::other("unsupported Nano operation")),
-                        })
-                    })
+                                Op::Load(state) => {
+                                    session.transfer_state(Transfer::Load(&state), ids.len())?;
+                                    Output::Tokens(vec![])
+                                }
+                                Op::Prompt | Op::Decode => {
+                                    #[cfg(feature = "npu-prefill")]
+                                    if let Some(stage) = &mut stage {
+                                        if ids.len() >= 64 {
+                                            return session
+                                                .prefill_hexagon_last(ids, stage)
+                                                .map(Output::Row);
+                                        }
+                                    }
+                                    Output::Row(session.prefill_last(ids)?)
+                                }
+                                Op::Greedy(k, _) => Output::Tokens(session.speculative(ids[0], k)?),
+                                Op::Score(k) => Output::Points(session.score_points(ids[0], k)?),
+                                Op::Trim(start, keep) => {
+                                    session.trim_verified(start, &keep)?;
+                                    Output::Tokens(vec![])
+                                }
+                                Op::Rewind(start, keep) => {
+                                    session.rewind_verified(start, &keep)?;
+                                    Output::Tokens(vec![])
+                                }
+                                _ => return Err(io::Error::other("unsupported Nano operation")),
+                            })
+                        },
+                    )
                 })?;
                 native.depth = depth;
                 native.max_depth = depth;
@@ -702,12 +764,6 @@ impl Native {
                             }
                             stage
                         };
-                        crate::routing::opened(match (kind, gpu) {
-                            ("emu", true) => "Hexagon emulator + Adreno",
-                            ("emu", false) => "Hexagon emulator",
-                            (_, true) => "Hexagon NPU prefill + Adreno",
-                            (_, false) => "Hexagon NPU prefill",
-                        });
                         eprintln!("FITQ active prefill backend {kind}");
                         run(
                             requests,
@@ -722,11 +778,6 @@ impl Native {
                     Err(e) if kind == "auto" => eprintln!("FITQ CPU fallback: {e}"),
                     Err(e) => return Err(io::Error::other(e)),
                 }
-            }
-            if metal {
-                crate::routing::opened("CPU + Metal FITQ projections");
-            } else if gpu {
-                crate::routing::opened("CPU + Adreno");
             }
             run(
                 requests,
@@ -759,7 +810,8 @@ impl Native {
                     let _ = replies.send(Err(e));
                 }
             })?;
-        let Output::Ready(accelerated, layout, readout) = rx.recv().map_err(io::Error::other)??
+        let Output::Ready(accelerated, layout, readout, experts) =
+            rx.recv().map_err(io::Error::other)??
         else {
             return Err(io::Error::other("FITQ startup failed"));
         };
@@ -768,6 +820,10 @@ impl Native {
             tx: Some(tx),
             owner: Some(owner),
             accelerated,
+            emulated: false,
+            experts,
+            external: false,
+            cascade: CascadeCheckpoint::default(),
             kv_layout: "q4_0",
             readout,
             layout,
@@ -778,7 +834,6 @@ impl Native {
             max_depth: 0,
             depth: 0,
             spec_start: 0,
-            counters: (0, 0),
             rx,
             ctx,
             vocab,
@@ -887,6 +942,7 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
             active,
             session.state_layout(),
             session.readout_id(),
+            session.expert_monitor(),
         )))
         .is_err()
     {
@@ -961,7 +1017,8 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                         Output::Tokens(vec![])
                     }
                     Op::Greedy(k, limit) => {
-                        let ids = if session.context_copy_stats().is_some()
+                        let before = session.context_copy_stats().map(|(bursts, _)| bursts);
+                        let ids = if before.is_some()
                             && matches!(
                                 session.identity(),
                                 Some(
@@ -973,11 +1030,18 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                         } else {
                             session.speculative_step_with(exec, tokens[0], k)?
                         };
-                        Output::Tokens(ids)
+                        let copy = before != session.context_copy_stats().map(|(bursts, _)| bursts);
+                        Output::Verified {
+                            ids,
+                            proposed: session.last_proposals(),
+                            copy,
+                        }
                     }
-                    Op::Sample(t, draws) => Output::Tokens(vec![session
-                        .sampled_step_with(exec, tokens[0], t, draws)?
-                        as u32]),
+                    Op::Sample(t, draws) => {
+                        let (token, accepted) =
+                            session.sampled_step_outcome(exec, tokens[0], t, draws)?;
+                        Output::Sampled(token as u32, accepted)
+                    }
                     Op::Rewind(start, ref kept) => {
                         session.rewind_to(exec, start, &[])?;
                         retained.clone_from(kept);
@@ -1185,6 +1249,17 @@ fn device_rows(n: usize) -> usize {
 }
 
 impl Engine for Native {
+    fn hardware_probe(&self) -> Option<crate::engine::HardwareProbe> {
+        let monitor = self.experts.clone();
+        Some(Box::new(move |runtime| {
+            runtime.experts = Some(residency(&monitor));
+        }))
+    }
+
+    fn cascade_checkpoint(&self) -> CascadeCheckpoint {
+        self.cascade
+    }
+
     type Snapshot = Snapshot;
     // Native prompts always run the exact graph, including for relaxed
     // requests. The prefix cache separately fences fast-decoded positions.
@@ -1278,7 +1353,8 @@ impl Engine for Native {
         self.depth = n.min(self.max_depth)
     }
     fn spec_counters(&self) -> (u64, u64) {
-        self.counters
+        let CascadeCheckpoint { sam, dflash2, mtp } = self.cascade;
+        (sam.0 + dflash2.0 + mtp.0, sam.1 + dflash2.1 + mtp.1)
     }
     fn decode_spec_argmax(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         let k = self
@@ -1293,13 +1369,18 @@ impl Engine for Native {
             .replace(0)
             .max(k + 1)
             .min(self.ctx - self.tokens.len());
-        let Output::Tokens(ids) = self.request(Op::Greedy(k, limit), &[token])? else {
-            return Err(stopped());
+        let (ids, proposed, copy) = match self.request(Op::Greedy(k, limit), &[token])? {
+            Output::Verified {
+                ids,
+                proposed,
+                copy,
+            } => (ids, proposed, copy),
+            Output::Tokens(ids) => (ids, k, false),
+            _ => return Err(stopped()),
         };
         let extra = &ids[..ids.len() - 1];
         self.tokens.extend_from_slice(extra);
-        self.counters.0 += k.max(extra.len()) as u64;
-        self.counters.1 += extra.len() as u64;
+        self.record_drafts(proposed, extra.len(), copy);
         Ok(Some((extra.to_vec(), ids)))
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
@@ -1357,8 +1438,7 @@ impl Engine for Native {
                 self.request(Op::Trim(self.spec_start, ids[..n].to_vec()), &[])?;
             }
             self.tokens.extend_from_slice(&ids[1..n]);
-            self.counters.0 += (ids.len() - 1) as u64;
-            self.counters.1 += (n - 1) as u64;
+            self.record_drafts(ids.len() - 1, n - 1, false);
             rows.truncate(n);
             if !retain {
                 rows = vec![vec![]; n];
@@ -1381,11 +1461,13 @@ impl Engine for Native {
         }
         let t = f64::from(p.temperature);
         self.spec_start = self.tokens.len();
-        let Output::Tokens(ids) = self.request(Op::Sample(t, sampler.fitq_draws()), &[token])?
+        let Output::Sampled(id, accepted) =
+            self.request(Op::Sample(t, sampler.fitq_draws()), &[token])?
         else {
             return Err(stopped());
         };
-        Ok(Some((ids, vec![vec![]])))
+        self.record_drafts(1, usize::from(accepted), false);
+        Ok(Some((vec![id], vec![vec![]])))
     }
     fn elastic_growth(&self, rows: usize) -> usize {
         if self.multi {
@@ -1551,7 +1633,12 @@ impl Native {
 fn fitq_verified_bonus_and_rewind() {
     let mut engine = Native::launch(16, 8, |requests, replies| {
         replies
-            .send(Ok(Output::Ready(false, Layout::default(), "cpu")))
+            .send(Ok(Output::Ready(
+                false,
+                Layout::default(),
+                "cpu",
+                ExpertMonitor::default(),
+            )))
             .unwrap();
         for batch in requests {
             let reply = match batch.op {
@@ -1569,7 +1656,7 @@ fn fitq_verified_bonus_and_rewind() {
                     Output::Tokens(vec![3, 4, 5])
                 }
                 Op::Decode => Output::Row(vec![0.; 8]),
-                Op::Sample(_, _) => Output::Tokens(vec![6]),
+                Op::Sample(_, _) => Output::Sampled(6, false),
                 _ => panic!("unexpected operation"),
             };
             replies.send(Ok(reply)).unwrap();
@@ -1612,6 +1699,8 @@ fn fitq_verified_bonus_and_rewind() {
         [6]
     );
     assert_eq!(engine.tokens, [0, 1, 2, 3, 4]);
+    assert_eq!(engine.cascade_checkpoint().mtp, (4, 2));
+    assert_eq!(engine.cascade_checkpoint().dflash2, (0, 0));
     engine.release_accelerators().unwrap();
     assert!(engine.owner.is_none());
 }
@@ -1620,7 +1709,12 @@ fn fitq_verified_bonus_and_rewind() {
 fn strict_hybrid_reuse_matches_cold_expert_submissions() {
     let mut native = Native::launch(8192, 8, |requests, replies| {
         replies
-            .send(Ok(Output::Ready(true, Layout::default(), "cpu")))
+            .send(Ok(Output::Ready(
+                true,
+                Layout::default(),
+                "cpu",
+                ExpertMonitor::default(),
+            )))
             .unwrap();
         for batch in requests {
             let out = match batch.op {
@@ -1634,6 +1728,9 @@ fn strict_hybrid_reuse_matches_cold_expert_submissions() {
         Ok(())
     })
     .unwrap();
+    assert_eq!(native.active_backend(), "Hexagon NPU prefill");
+    native.emulated = true;
+    assert_eq!(native.active_backend(), "Hexagon emulator");
     native.prefill(&[1; 64]).unwrap();
     assert!(native.can_extend_prefix(68));
     assert!(!native.can_extend_prefix(96));
@@ -1663,6 +1760,7 @@ fn parked_state_never_replays_prompt_or_decode() {
                     ..Default::default()
                 },
                 "cpu",
+                ExpertMonitor::default(),
             )))
             .unwrap();
         for (i, b) in requests.into_iter().enumerate() {
@@ -1701,7 +1799,12 @@ fn fitq_modes_keep_exact_prefill_and_recursive_mtp() {
     use crate::engine::{FastConfig, FastMode};
     let mut engine = Native::launch(16, 8, |requests, replies| {
         replies
-            .send(Ok(Output::Ready(false, Layout::default(), "cpu")))
+            .send(Ok(Output::Ready(
+                false,
+                Layout::default(),
+                "cpu",
+                ExpertMonitor::default(),
+            )))
             .unwrap();
         for batch in requests {
             let output = match batch.op {
@@ -1810,6 +1913,7 @@ mod tests {
             );
             Ok(())
         })?;
+        native.external = true;
         native.depth = 3;
         native.max_depth = 3;
         let model = FitqModel::open(dir.path(), false)?;
@@ -1843,13 +1947,20 @@ mod tests {
             }
             assert_eq!(native.n_past(), plain.position());
         }
+        assert_eq!(native.cascade_checkpoint().dflash2.0, 12);
+        assert_eq!(native.cascade_checkpoint().mtp, (0, 0));
         Ok(())
     }
     #[test]
     fn failed_prefill_resets_next_batch() {
         let mut engine = Native::launch(16, 1, |requests, replies| {
             replies
-                .send(Ok(Output::Ready(false, Layout::default(), "cpu")))
+                .send(Ok(Output::Ready(
+                    false,
+                    Layout::default(),
+                    "cpu",
+                    ExpertMonitor::default(),
+                )))
                 .unwrap();
             for (i, reset) in [true, false, true].into_iter().enumerate() {
                 assert_eq!(requests.recv().unwrap().reset, reset);
@@ -2121,10 +2232,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         testkit::write(dir.path());
         let path = dir.path().to_owned();
-        let eng = Native::launch(256, 128, move |requests, replies| {
+        let mut eng = Native::launch(256, 128, move |requests, replies| {
             let model = FitqModel::open(&path, false)?;
             let views = model.load()?;
-            let mut session = testkit::session(&views)?;
+            let mut session = testkit::mtp_session(&views)?;
             run(
                 requests,
                 replies,
@@ -2137,6 +2248,9 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        eng.depth = 3;
+        eng.max_depth = 3;
+        eng.sampled_mtp = true;
         let chars = tokenizer::unicode::byte_to_cpt_table();
         let tok = tokenizer::Tokenizer::from_metadata(&HashMap::from([
             ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
@@ -2166,7 +2280,7 @@ mod tests {
             fingerprint: "fitq-test".into(),
             slots: true,
             idle_reprefill: false,
-            engine_status: None,
+            engine_status: Some(eng.engine_status(false)),
         };
         let st = Arc::new(State::new(cfg, tok, Worker::new(eng, 0)).unwrap());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2176,23 +2290,54 @@ mod tests {
             let mut sock = std::net::TcpStream::connect(addr).unwrap();
             sock.set_read_timeout(Some(Duration::from_secs(30)))
                 .unwrap();
-            let method = if body.is_empty() { "GET" } else { "POST" };
-            write!(sock,"{method} {route} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            // Keep the JSON response unchunked for the small GET client.
+            let (method, version) = if body.is_empty() {
+                ("GET", "HTTP/1.0")
+            } else {
+                ("POST", "HTTP/1.1")
+            };
+            write!(sock,"{method} {route} {version}\r\nHost: {addr}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
             let mut reply = String::new();
             sock.read_to_string(&mut reply).unwrap();
-            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            assert!(reply.starts_with(&format!("{version} 200")), "{reply}");
             reply
         };
-        call("/health", "");
+        let get = |path| {
+            let text = call(path, "");
+            serde_json::from_str::<serde_json::Value>(text.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        let props = get("/props");
+        assert_eq!(props["engine_status"]["active_backend"], "CPU");
+        for path in ["/health", "/v1/status"] {
+            let reply = get(path);
+            assert_eq!(reply["active_backend"], "CPU");
+            assert_eq!(reply["throughput"]["silicon"]["active_backend"], "CPU");
+            assert_eq!(reply["expert_slots_per_layer"], 2);
+            assert_eq!(reply["experts_per_layer"], 2);
+            assert_eq!(
+                reply["throughput"]["runtime"]["experts"],
+                serde_json::json!({
+                    "resident":2, "total":2, "all_warm":4, "layers":4
+                })
+            );
+        }
         assert!(call("/v1/models", "").contains("fitq-mini"));
         for stream in [false, true] {
-            let body = serde_json::json!({"model":"fitq-mini","messages":[{"role":"user","content":"Hello"}],"temperature":0,"max_tokens":2,"stream":stream});
+            let body = serde_json::json!({"model":"fitq-mini","messages":[{"role":"user","content":"Hello"}],"temperature":0,"max_tokens":5,"stream":stream});
             let reply = call("/v1/chat/completions", &body.to_string());
             assert!(
                 reply.contains(if stream { "[DONE]" } else { "\"choices\"" }),
                 "{reply}"
             );
         }
+        let status = get("/health");
+        assert!(
+            status["throughput"]["runtime"]["cascade"]["mtp"]["proposed"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         task.abort();
     }
 }

@@ -53,6 +53,10 @@ struct MtpTail {
     bool enabled = false;
     size_t seen = 0;
     int count = 0, next = 0;
+    // One second chance per group. A frequently reused identifier survives
+    // a stream of one-off symbols without widening the projection.
+    uint32_t recent = 0;
+    static_assert(capacity / 8 == 32);
     std::vector<uint8_t> rows;
     std::vector<int32_t> ids;
     std::vector<uint8_t> duplicate;
@@ -67,7 +71,7 @@ struct MtpTail {
     }
 
     void reset() {
-        seen = count = next = 0;
+        seen = count = next = recent = 0;
         ids.clear();
     }
 
@@ -78,29 +82,53 @@ struct MtpTail {
         // Never observe provisional linear rows or tree siblings.
         const size_t end = c.pend.active ? c.pend.p0 : c.toks.size();
         if (seen > end) reset();
+        // Rebuilding from a long checkpoint must not page in every output
+        // group ever mentioned. Only copy final survivors, even on cold prefill.
+        constexpr size_t history = 4096;
+        if (end - seen > history) {
+            reset();
+            seen = end - history;
+        }
+        uint32_t dirty = 0;
         for (; seen < end; ++seen) {
             const int32_t id = c.toks[seen];
-            if (id < base || id >= w->ne[1] ||
+            // A corpus shortlist can omit low IDs and include high IDs.
+            if (id < 0 || id >= w->ne[1] ||
                 std::binary_search(h.sub_ids.begin(), h.sub_ids.end(), id)) continue;
             const int32_t first = id & ~7;
             if (first > w->ne[1] - 8) continue;
             int i = 0;
             for (; i < count; i += 8) if (ids[i] == first) break;
-            if (i < count) continue;
-            const size_t stride = w->nb[1];
+            if (i < count) {
+                recent |= 1u << (i / 8);
+                continue;
+            }
             if (ids.empty()) {
-                rows.resize(capacity * stride);
+                rows.resize(capacity * w->nb[1]);
                 ids.resize(capacity);
                 duplicate.resize(capacity);
             }
-            std::memcpy(rows.data() + next * stride,
-                        (const uint8_t *) w->data + first * stride, 8 * stride);
-            for (int j = 0; j < 8; ++j) {
-                ids[next + j] = first + j;
-                duplicate[next + j] = std::binary_search(h.sub_ids.begin(), h.sub_ids.end(), first + j);
+            while (recent & (1u << (next / 8))) {
+                recent &= ~(1u << (next / 8));
+                next = (next + 8) % capacity;
             }
+            ids[next] = first;
+            dirty |= 1u << (next / 8);
             count = std::min(capacity, count + 8);
             next = (next + 8) % capacity;
+        }
+        const size_t stride = w->nb[1];
+        for (int i = 0; dirty && i < count; i += 8) {
+            const uint32_t bit = 1u << (i / 8);
+            if (!(dirty & bit)) continue;
+            dirty &= ~bit;
+            const int32_t first = ids[i];
+            std::memcpy(rows.data() + i * stride,
+                        (const uint8_t *) w->data + first * stride, 8 * stride);
+            for (int j = 0; j < 8; ++j) {
+                ids[i + j] = first + j;
+                duplicate[i + j] = std::binary_search(h.sub_ids.begin(), h.sub_ids.end(), first + j);
+            }
         }
         // Bucket the graph shape to avoid rebuilding on every new group.
         return count == 0 ? 0 : count <= 32 ? 32 : count <= 128 ? 128 : capacity;
@@ -2435,6 +2463,21 @@ static bool selftest_mtp_tail(fg_model * m, int nth) {
         fg_ctx_set_tokens(a, many.data(), many.size());
         if (ta.sync(*a) != MtpTail::capacity || ta.ids[0] != many.back() ||
             tb.ids[0] != other || tb.count != 8) return false;
+        // Only exercise the token history here, not a 16K graph allocation.
+        // A repeated low ID missing from the static list must survive churn.
+        ta.reset();
+        a->toks.assign(17000, 1);
+        a->toks.front() = base + 512;
+        a->toks.push_back(base - 1);
+        a->toks.push_back(base - 1);
+        a->toks.insert(a->toks.end(), many.begin(), many.end());
+        const auto * stable = ta.rows.data();
+        if (ta.sync(*a) != MtpTail::capacity || ta.ids[0] != base - 8 ||
+            !ta.duplicate[0] || ta.duplicate[7] || ta.rows.data() != stable ||
+            std::memcmp(stable, (const uint8_t *)m->output->data + (base - 8) * m->output->nb[1],
+                        8 * m->output->nb[1]) || tb.count != 8) return false;
+        a->toks.resize(1);
+        if (ta.sync(*a) != 32 || ta.ids[0] != base + 512) return false;
         fg_ctx_clear(a);
         fg_ctx_clear(b);
         if (ta.sync(*a) || tb.sync(*b)) return false;

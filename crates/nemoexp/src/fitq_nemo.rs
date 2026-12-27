@@ -199,6 +199,16 @@ impl NemoFitq {
                 Ok((g, 0))
             })
             .collect::<Result<Vec<_>>>()?;
+        let mut arena = Arena::new(budget.hot as usize);
+        arena.track_experts(
+            s.experts,
+            layers
+                .iter()
+                .filter(|(b, _)| b.ffn == Ffn::Moe)
+                .map(|(_, l)| l.first)
+                .collect(),
+            store.resident(),
+        );
         Ok(Self {
             shadow,
             journal: None,
@@ -208,7 +218,7 @@ impl NemoFitq {
             root,
             layers,
             mtp,
-            arena: Arena::new(budget.hot as usize),
+            arena,
             shape: s,
             context,
             position: 0,
@@ -234,6 +244,9 @@ impl NemoFitq {
     }
     pub fn cold_reads(&self) -> u64 {
         self.arena.reads
+    }
+    pub fn expert_monitor(&self) -> fitq::counters::ExpertMonitor {
+        self.arena.monitor.clone()
     }
     pub fn reset(&mut self) {
         self.position = 0;

@@ -2402,6 +2402,67 @@ namespace {
 static const uint8_t oxe_q8_tbl[32] = {255, 255, 255, 0, 255, 255, 255, 1, 255, 255, 255, 2, 255, 255, 255, 3,
                                        255, 255, 255, 4, 255, 255, 255, 5, 255, 255, 255, 6, 255, 255, 255, 7};
 
+#if defined(KERNELS_SYS_APPLE_LINUX) && defined(OXE_W4_KV)
+extern "C" bool oxe_m2_linux();
+
+// Pack eight query columns and eight V channels into consecutive FP32
+// rows. Each accumulator visits positions from first to last, as in PV8.
+static inline void m2_pv8(int np, const float * v, const float * prob, float * out, int stride) {
+    float32x4_t lo[8] = {}, hi[8] = {};
+    for (int p = 0; p < np; ++p) {
+        const auto x = vld1q_f32(v + p * 8);
+        const auto y = vld1q_f32(v + p * 8 + 4);
+        for (int c = 0; c < 8; c += 4) {
+            const auto w = vld1q_f32(prob + p * 8 + c);
+            lo[c] = vfmaq_laneq_f32(lo[c], x, w, 0);
+            hi[c] = vfmaq_laneq_f32(hi[c], y, w, 0);
+            lo[c + 1] = vfmaq_laneq_f32(lo[c + 1], x, w, 1);
+            hi[c + 1] = vfmaq_laneq_f32(hi[c + 1], y, w, 1);
+            lo[c + 2] = vfmaq_laneq_f32(lo[c + 2], x, w, 2);
+            hi[c + 2] = vfmaq_laneq_f32(hi[c + 2], y, w, 2);
+            lo[c + 3] = vfmaq_laneq_f32(lo[c + 3], x, w, 3);
+            hi[c + 3] = vfmaq_laneq_f32(hi[c + 3], y, w, 3);
+        }
+    }
+    for (int c = 0; c < 8; ++c) {
+        vst1q_f32(out + c * stride, lo[c]);
+        vst1q_f32(out + c * stride + 4, hi[c]);
+    }
+}
+
+// Nanbeige uses 8 queries x 6 heads. Unpack each group of 32 V channels
+// once for all six tiles. As in oxe_pv_q8, int8 times a half scale fits
+// exactly in FP32. Keep the same ordered FMA chain per output.
+// Reuse both halves of the existing scratch. Each holds np * 48 floats,
+// enough for the probabilities and np * 32 dequantized values respectively.
+static void m2_pv48(const uint8_t * v, int64_t vs, int np, const uint16_t * prob,
+                    int64_t ps, float * out, float * pf, float * packed) {
+    constexpr int ncol = 48, hd = 128;
+    for (int c = 0; c < ncol; c += 8) {
+        oxe_w4_probs(prob + c * ps, ps, pf + c * np, 8, np);
+        oxe_w4_probs(prob + (c + 4) * ps, ps, pf + c * np + 4, 8, np);
+    }
+    for (int blk = 0; blk < hd / 32; ++blk) {
+        for (int p = 0; p < np; ++p) {
+            const auto * b = v + p * vs + blk * 34;
+            const auto scale = oxe_q8_d(b);
+            for (int sub = 0; sub < 32; sub += 8) {
+                const auto q = vmovl_s8(vld1_s8(reinterpret_cast<const int8_t *>(b + 2 + sub)));
+                const auto lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q)));
+                const auto hi = vcvtq_f32_s32(vmovl_high_s16(q));
+                vst1q_f32(packed + sub * np + p * 8, vmulq_n_f32(lo, scale));
+                vst1q_f32(packed + sub * np + p * 8 + 4, vmulq_n_f32(hi, scale));
+            }
+        }
+        for (int sub = 0; sub < 32; sub += 8) {
+            for (int c = 0; c < ncol; c += 8) {
+                m2_pv8(np, packed + sub * np, pf + c * np, out + c * hd + blk * 32 + sub, hd);
+            }
+        }
+    }
+}
+#endif
+
 // One tile of the fp32 V . p: 8 dims x 8 columns, 16 accumulators (named: an accumulator array
 // is stored back to the stack every position by GCC) over the chunk's positions; w = the block's
 // weights [p][wst] (d * prob, exact in f32). Stores the first nst columns.
@@ -2751,6 +2812,13 @@ void oxe_pv_q8_fast(int hd, const uint8_t * v, int64_t vs, int p0, int p1, const
         }
         const uint8_t * v0 = v + (int64_t) p0 * vs;
         if (n_active == np) {
+#if defined(KERNELS_SYS_APPLE_LINUX) && defined(OXE_W4_KV)
+            // Only complete four-position transposes. Sparse chunks retain
+            // the indexed path below, including its zero-position elision.
+            if (hd == 128 && ncol == 48 && np <= 256 && np % 4 == 0 && oxe_m2_linux()) {
+                return m2_pv48(v0, vs, np, prob + p0, ps, out, pf, w);
+            }
+#endif
             int first = 0;
 #ifdef OXE_W4_KV
             if (np % 4 == 0) {

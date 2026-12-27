@@ -1052,6 +1052,32 @@ fn minicpm5_pfg_kq_f32_matches_tiled_f32_and_avoids_overflow() {
     let mut fa2_scr = Scratch::new(ncol, hd);
     unsafe { tile.run_kq_f32(&mut fa2_scr, true) };
 
+    // Both packings must keep the exact FP32 reduction order, including
+    // across a chunk boundary. Only Ld1r selects the M2 widening kernel.
+    for ch in [32, 128] {
+        let run = |mk| {
+            let gp = GParams::new(16, 32, ch, 16, mk).unwrap();
+            let mut scr = Scratch::new_pfg(hd, group);
+            // SAFETY: tile inputs cover all positions and columns. Scratch
+            // holds one complete packed unit for this head and group.
+            unsafe { tile.run_g_kq_f32(&mut scr, gp, None, true) };
+            scr
+        };
+        let reference = run(PgMk::Elem);
+        let actual = run(PgMk::Ld1r);
+        for c in 0..ncol {
+            for d in 0..hd {
+                let v = actual.out(c)[d];
+                assert!(v.is_finite());
+                assert_eq!(
+                    v.to_bits(),
+                    reference.out(c)[d].to_bits(),
+                    "ch={ch} col={c} d={d}"
+                );
+            }
+        }
+    }
+
     for mk in [PgMk::Ld1r, PgMk::Elem] {
         let gp = GParams::new(16, 32, 128, 16, mk).unwrap();
         let mut scr = Scratch::new_pfg(hd, group);

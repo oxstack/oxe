@@ -1508,13 +1508,10 @@ fn main() {
             target_arch = "aarch64"
         ))]
         {
-            let (tok, kv) = server::fitq_engine::tokenizer(model.as_ref()).unwrap_or_else(|e| {
+            let (tok, _) = server::fitq_engine::tokenizer(model.as_ref()).unwrap_or_else(|e| {
                 eprintln!("FITQ inference backend tokenizer: {e}");
                 std::process::exit(1)
             });
-            engine_status = Some(
-                serde_json::json!({"format":"fitq2","precision":"a8_verified","streamed_experts":fitq_streamed,"kv":kv}),
-            );
             tok
         }
         #[cfg(not(all(
@@ -1740,6 +1737,8 @@ fn main() {
                 eprintln!("FITQ inference backend: {e}");
                 std::process::exit(1)
             });
+            let mut cfg = cfg;
+            cfg.engine_status = Some(eng.engine_status(fitq_streamed));
             serve(
                 cfg,
                 tok,

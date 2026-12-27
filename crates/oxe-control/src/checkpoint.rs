@@ -158,7 +158,7 @@ impl Checkpoint {
         let counter = match group {
             "expert" | "experts" | "routed_experts" => &mut self.experts_bytes,
             "vision" | "vision_tower" => &mut self.vision_bytes,
-            "tables" | "ple" | "ngram" => &mut self.ple_bytes,
+            "table" | "tables" | "ple" | "ngram" => &mut self.ple_bytes,
             "mtp" => &mut self.mtp_bytes,
             _ => return Ok(()), // Unknown groups are always resident.
         };
@@ -243,15 +243,35 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
         // Converted heads may share the core shard. Count tensor data only,
         // and keep the full shard resident in MiniCPM5 and Nano admission.
         let family = model.native_family();
-        if model.mtp_bytes == 0 && matches!(family, Some(NativeFamily::Mini | NativeFamily::Nano)) {
+        if model.mtp_bytes == 0 && family.is_some() {
             for name in f.manifest()["tensors"].as_object().unwrap().keys() {
                 let head = match family {
+                    Some(NativeFamily::Qwen) => {
+                        name.starts_with("mtp.") || name.starts_with("L40.in.mtp.")
+                    }
                     Some(NativeFamily::Mini) => name == "mtp.proj.weight",
                     Some(NativeFamily::Nano) => name.starts_with("mtp_") || name.contains(".mtp_"),
                     _ => false,
                 };
                 if head {
-                    model.classify("mtp", f.tensor_bytes(name)? as u64)?;
+                    let bytes = f.tensor_bytes(name)? as u64;
+                    // Older Qwen packs put the head's experts in the streamed
+                    // group. Never credit the same bytes twice with MTP off.
+                    if family == Some(NativeFamily::Qwen) {
+                        let shard = f
+                            .shard_for(name)
+                            .ok_or_else(|| io::Error::other("missing FITQ shard"))?;
+                        if matches!(
+                            meta["shards"][shard]["group"].as_str(),
+                            Some("expert" | "experts" | "routed_experts")
+                        ) {
+                            model.experts_bytes = model
+                                .experts_bytes
+                                .checked_sub(bytes)
+                                .ok_or_else(|| io::Error::other("invalid FITQ expert size"))?;
+                        }
+                    }
+                    model.classify("mtp", bytes)?;
                 }
             }
         }
@@ -276,7 +296,9 @@ pub fn inspect(path: &Path) -> io::Result<Option<Checkpoint>> {
 fn table_accounting_and_shard_names() {
     let mut target =
         Checkpoint::new(&serde_json::json!({"architecture":"qwen4_moe"}), "fitq2").unwrap();
-    target.classify("tables", 20 << 30).unwrap();
+    for group in ["table", "tables", "ple", "ngram"] {
+        target.classify(group, 5 << 30).unwrap();
+    }
     assert_eq!(target.ple_bytes, 20 << 30);
     for file in [
         ".safetensors",

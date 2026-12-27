@@ -2,11 +2,13 @@
 """Run one arm per server process by default. Emit one JSON record per response."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import re
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -18,6 +20,55 @@ import urllib.request
 
 def temperature():
     return max(int(p.read_text()) for p in Path("/sys/class/thermal").glob("thermal_zone*/temp"))
+
+
+def admit_process(capped):
+    group = Path("/proc/self/cgroup").read_text().strip().removeprefix("0::/")
+    scope = Path("/sys/fs/cgroup") / group
+
+    def limit(name):
+        try:
+            return (scope / name).read_text().split()
+        except OSError:
+            return []
+
+    if limit("memory.swap.max") != ["0"]:
+        raise RuntimeError("expected MemorySwapMax=0")
+    if capped and limit("cpu.max") != ["640000", "100000"]:
+        raise RuntimeError("expected CPUQuota=640% with a 100 ms period")
+    deadline = time.monotonic() + 180
+    while temperature() > 58500:
+        if time.monotonic() > deadline:
+            raise TimeoutError("process cooldown")
+        time.sleep(0.5)
+
+
+def guard_temperature(server, shutdown):
+    # Independent of request timing. Discard the whole arm if the server
+    # needed help cooling, even if it eventually returned a valid response.
+    peak = 0
+    paused = False
+    try:
+        while server.poll() is None:
+            current = temperature()
+            peak = max(peak, current)
+            if not paused and current >= 88500:
+                server.send_signal(signal.SIGSTOP)
+                paused = True
+            elif paused and current <= 67500:
+                server.send_signal(signal.SIGCONT)
+                paused = False
+            if shutdown.wait(0.1):
+                break
+    except (OSError, ValueError):
+        server.terminate()
+        raise
+    finally:
+        if paused:
+            server.send_signal(signal.SIGCONT)
+    print("PROCESS PEAK", peak, file=sys.stderr, flush=True)
+    if peak >= 88500:
+        raise RuntimeError("external cooling required, discard this arm")
 
 
 def sensor_paths():
@@ -186,6 +237,7 @@ def run(args, arm, resident_arms=None):
             elapsed = time.monotonic() - start
             done.set()
             monitor.join()
+        peak = max(peak, temperature())
         faults = major_faults() - initial_faults
         if args.residency:
             cache_after = cache_snapshot(server.pid, caches)
@@ -245,10 +297,43 @@ def run(args, arm, resident_arms=None):
         print(json.dumps(record), flush=True)
         if args.shadow and not shadow["rows"]:
             raise RuntimeError("empty shadow probe")
+        return record
 
+    def conversation():
+        # Keep generated IDs verbatim. Retokenizing decoded text can silently
+        # change the prefix at a turn boundary. Prepare all suffixes up front.
+        suffixes = []
+        for question in (
+            "How does a seed start growing?",
+            "What role does water play?",
+            "How do the first leaves help?",
+            "How can I tell when to transplant the seedling?",
+        ):
+            content = ("\n\n" if suffixes else "") + f"Question: {question}\nAnswer:"
+            body = json.dumps(dict(content=content, add_special=not suffixes)).encode()
+            req = urllib.request.Request(url + "/tokenize", body, {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=10) as response:
+                suffixes.append(json.load(response)["tokens"])
+        history = []
+        for turn, suffix in enumerate(suffixes, 1):
+            history.extend(suffix)
+            body = dict(prompt=history, temperature=0, n_predict=32, ignore_eos=True,
+                        cache_prompt=turn > 1, return_tokens=True)
+            row = request(f"turn-{turn}", body, cool=turn == 1, completion=True)
+            if (row["cache_n"] > 0) != (turn > 1):
+                raise RuntimeError("unexpected multi-turn prefix reuse")
+            history.extend(row["tokens"])
+
+    if args.thermal_guard:
+        admit_process(args.model == "nano" and not args.short)
     log = tempfile.TemporaryFile()
     server = subprocess.Popen(cmd, env=env, stderr=log)
+    guard = None
     try:
+        if args.thermal_guard:
+            shutdown = threading.Event()
+            pool = ThreadPoolExecutor(max_workers=1)
+            guard = pool.submit(guard_temperature, server, shutdown)
         deadline = time.monotonic() + 180
         while server.poll() is None and time.monotonic() < deadline:
             try:
@@ -324,6 +409,8 @@ def run(args, arm, resident_arms=None):
                 if not args.long:
                     for case in ("prose", "code", "cold", "warm"):
                         request(case, inputs[case], completion=True)
+                    if args.turns:
+                        conversation()
                 continue
             if not (args.long or args.sweep or args.sustained):
                 request("prose", "Explain in one short sentence why ice is slippery.")
@@ -373,11 +460,17 @@ def run(args, arm, resident_arms=None):
     finally:
         if server.poll() is None:
             server.terminate()
+        if guard is not None:
+            # Release a suspended child before waiting for clean shutdown.
+            shutdown.set()
+            pool.shutdown()
         status = server.wait()
         log.seek(0)
         while chunk := log.read(65536):
             sys.stderr.buffer.write(chunk)
         log.close()
+        if guard is not None:
+            guard.result()
         if status not in (0, -15):
             raise RuntimeError(f"server exited with status {status}")
 
@@ -394,6 +487,8 @@ if __name__ == "__main__":
                         help="exercise automatic server CPU selection and check peak width")
     parser.add_argument("--launch-mc", type=int, default=55000)
     parser.add_argument("--decode-mc", type=int, default=68500)
+    parser.add_argument("--thermal-guard", action="store_true",
+                        help="verify W4.3 scope limits, gate startup and reject externally cooled runs")
     draft = parser.add_mutually_exclusive_group()
     draft.add_argument("--sam", action="store_true",
                        help="require memory-pressure SAM-15 with a discoverable companion")
@@ -407,6 +502,8 @@ if __name__ == "__main__":
     parser.add_argument("--sensors", action="store_true",
                         help="sample system and cluster power and frequencies across each HTTP request")
     parser.add_argument("--archive", action="store_true", help="replay v0.9.9 completion bodies")
+    parser.add_argument("--turns", action="store_true",
+                        help="append four back-to-back 32-token turns to --short --archive")
     parser.add_argument("--rows", type=int, choices=(512, 1024, 2048, 4096), default=4096,
                         help="truncate the archived prefill for screening")
     parser.add_argument("--prefill-e", type=int, choices=(0, 2, 4), default=4,
@@ -435,6 +532,8 @@ if __name__ == "__main__":
         parser.error("--sam and --dspark require mini")
     if options.archive and (options.shadow or options.summary or options.sustained or options.sweep):
         parser.error("--archive requires standard, short or long requests")
+    if options.turns and not (options.short and options.archive):
+        parser.error("--turns requires --short --archive")
     if options.rows != 4096 and not (options.archive and options.long):
         parser.error("--rows requires --archive --long")
     if options.context == 512 and not options.short:

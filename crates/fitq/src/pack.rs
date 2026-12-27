@@ -464,6 +464,7 @@ pub struct Writer<'a> {
     gate: Option<f64>,
     plan: crate::rco::Plan,
     output_rotation: bool,
+    qwen4_35b: bool,
 }
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
@@ -516,21 +517,25 @@ impl Writer<'_> {
                 && !name.starts_with("__fitq_")
                 && self.root["tensors"].get(name).is_none(),
         )?;
-        let group = if r["role"] == "table" {
-            "table"
-        } else if r["kind"] != "signs"
+        // Tensor roles describe the schema. Shard groups describe residency:
+        // even the routed projections of the optional head leave with MTP.
+        let expert = r["kind"] != "signs"
             && (name.starts_with("experts.")
                 || name.contains(".experts.")
                 || name.contains(".expert.")
-                || name.contains("_exps."))
-        {
-            "expert"
+                || name.contains("_exps."));
+        if expert {
+            r["role"] = json!("expert");
+        }
+        let group = if name.starts_with("mtp.") || name.starts_with("L40.in.mtp.") {
+            "mtp"
+        } else if r["role"] == "table" {
+            "tables"
+        } else if expert {
+            "experts"
         } else {
             "core"
         };
-        if group == "expert" {
-            r["role"] = json!(group);
-        }
         let estimate = parts.len() * (canon(&json!(name)).len() + 400 + parts[0].2.len() * 22);
         if self.pending.as_ref().is_some_and(|p| {
             p.len >= 512 << 20 || p.group != group || p.header_budget + estimate >= BASE - 1024
@@ -683,6 +688,13 @@ impl Writer<'_> {
             .and_then(|s| s.parse::<i32>().ok())
             .unwrap_or(-1);
         let resident = self.plan.budget.is_some_and(rco::Budget::routed_only);
+        if !resident
+            && (self.qwen4_35b || name.contains(".ple.ple_embedding.ngram_embedding.shard_"))
+        {
+            return Err(std::io::Error::other(
+                "Qwen4-35B requires --profile resident-32g-3 or resident-32g-3.5 for per-layer signs and output rotation",
+            ));
+        }
         let mixed = self.plan.budget.is_some_and(rco::Budget::mixed);
         let fixed = resident && !rco::routed(name);
         if fixed && self.plan.measuring {
@@ -860,7 +872,7 @@ impl Writer<'_> {
         };
         self.add(
             name,
-            json!({"kind":"exact","dtype":dt,"shape":dims,"layer":layer,"role":if !mixed {"core"} else if name.contains("ngram_embedding.shard_") {"table"}else{"native"}}),
+            json!({"kind":"exact","dtype":dt,"shape":dims,"layer":layer,"role":if name.contains("ngram_embedding.shard_") {"table"} else if mixed {"native"} else {"core"}}),
             &[("data", dt, dims, data)],
         )?;
         if raw.is_none() {
@@ -991,6 +1003,7 @@ impl<'a> Writer<'a> {
             gate: None,
             plan: Default::default(),
             output_rotation: false,
+            qwen4_35b: false,
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
     }
@@ -1033,6 +1046,11 @@ impl<'a> Writer<'a> {
                     check(arch.is_none_or(|a| a == kind))?;
                     architecture = Some(kind.to_owned());
                 }
+                let text = cfg.get("text_config").unwrap_or(&cfg);
+                self.qwen4_35b = matches!(
+                    architecture.as_deref(),
+                    Some("qwen4_moe" | "Qwen4MoeForCausalLM")
+                ) && text["hidden_size"] == 2048;
             }
         }
         self.root["meta"]["architecture"] = json!(architecture.as_deref().unwrap_or("unknown"));
@@ -1364,7 +1382,15 @@ mod tests {
         assert!(encode(&fixture(), 128, CodeId::Fq3p5, Some(&[f32::NAN; 128])).is_err());
         writer.finish().unwrap();
         let f = crate::container_v2::Folder::open(&out).unwrap();
-        assert_eq!(f.shard_for("model.experts.12.router"), Some(1));
+        for (name, group) in [
+            ("router", "core"),
+            ("mtp.proj", "mtp"),
+            ("model.embed_tokens", "core"),
+            ("model.experts.12.router", "experts"),
+        ] {
+            let shard = f.shard_for(name).unwrap();
+            assert_eq!(f.manifest()["meta"]["shards"][shard]["group"], group);
+        }
         for name in [
             "norm",
             "selector_predecessor",
