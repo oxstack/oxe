@@ -11,8 +11,10 @@ use crate::{
 pub use beam::fq35;
 use serde_json::{json, Value};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -24,50 +26,76 @@ struct PathState {
     symbols: [u16; 64],
 }
 
-fn step(c: CodeSpec, t: usize, x: u32, target: &[f64], h: &[f64]) -> (f64, [u8; 4]) {
+#[inline]
+fn coarse(c: CodeSpec, t: usize, x: u32) -> [u8; 4] {
     let a = x.wrapping_mul(K0[t % 4]).to_le_bytes();
     let b = x.wrapping_mul(K1[t % 4]).to_le_bytes();
-    let mut cost = 0.;
-    let mut fine = [0; 4];
-    for i in 0..4 {
-        let q = (a[i] & 15)
+    std::array::from_fn(|i| {
+        (a[i] & 15)
             + (a[i] >> 4)
             + if c.nibbles >= 3 { b[i] & 15 } else { 0 }
-            + if c.nibbles == 4 { b[i] >> 4 } else { 0 };
-        let diff = target[i] + c.centre as f64 - (q * c.coarse_scale) as f64;
-        if c.fine != 0 {
-            fine[i] = (diff / c.delta as f64)
-                .round()
-                .clamp(0., ((1 << c.fine) - 1) as f64) as u8;
-        }
-        let e = diff - (fine[i] * c.delta) as f64;
-        cost += e * e * h[i];
-    }
-    (cost, fine)
+            + if c.nibbles == 4 { b[i] >> 4 } else { 0 }
+    })
 }
 
-fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
-    const WIDTH: usize = 4;
+#[inline]
+fn residual(c: CodeSpec, target: f64, q: u8) -> (f64, u8) {
+    let diff = target + c.centre as f64 - (q * c.coarse_scale) as f64;
+    let fine = if c.fine == 0 {
+        0
+    } else {
+        (diff / c.delta as f64)
+            .round()
+            .clamp(0., ((1 << c.fine) - 1) as f64) as u8
+    };
+    (diff - (fine * c.delta) as f64, fine)
+}
+
+// Thousands of transitions per step share at most 61 coarse levels per
+// lane. Fit fine bits once per level, preserving f64 comparison and tie order.
+struct StepCost([[f64; 64]; 4]);
+impl StepCost {
+    fn new(c: CodeSpec, target: &[f64], h: &[f64]) -> Self {
+        let mut table = [[0.; 64]; 4];
+        for i in 0..4 {
+            for (q, cost) in table[i][..=15 * c.nibbles].iter_mut().enumerate() {
+                let (e, _) = residual(c, target[i], q as u8);
+                *cost = e * e * h[i];
+            }
+        }
+        Self(table)
+    }
+    #[inline]
+    fn loss(&self, c: CodeSpec, t: usize, x: u32) -> f64 {
+        let q = coarse(c, t, x).map(usize::from);
+        self.0[0][q[0]] + self.0[1][q[1]] + self.0[2][q[2]] + self.0[3][q[3]]
+    }
+}
+
+fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256], width: usize) -> Vec<u8> {
+    const MAX_WIDTH: usize = 16;
     let mut beam = [PathState {
         history: 0,
         cost: 0.,
         symbols: [0; 64],
-    }; WIDTH];
+    }; MAX_WIDTH];
     let mask = u32::MAX >> (32 - c.l);
+    let costs = |t: usize| StepCost::new(c, &target[t * 4..], &h[t * 4..]);
     for t in 0..64 {
+        let table = costs(t);
         let mut next = [PathState {
             cost: f64::INFINITY,
             ..beam[0]
-        }; WIDTH];
-        for prev in beam.iter().take(if t == 0 { 1 } else { WIDTH }) {
+        }; MAX_WIDTH];
+        for prev in beam.iter().take(if t == 0 { 1 } else { width }) {
             for s in 0..1u32 << c.b {
                 let x = ((prev.history << c.b) | s) & mask;
-                let cost = prev.cost + step(c, t, x, &target[t * 4..], &h[t * 4..]).0;
-                if cost >= next[WIDTH - 1].cost {
+                let cost = prev.cost + table.loss(c, t, x);
+                if cost >= next[width - 1].cost {
                     continue;
                 }
-                let i = next.partition_point(|p| p.cost <= cost);
-                next[i..].rotate_right(1);
+                let i = next[..width].partition_point(|p| p.cost <= cost);
+                next[i..width].rotate_right(1);
                 next[i] = *prev;
                 next[i].history = x;
                 next[i].symbols[t] = s as u16;
@@ -81,10 +109,11 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
     let mut best = (f64::INFINITY, Vec::new());
     // Refine the seam. A single symbol can only affect four consecutive
     // steps, including the wrap from the final step back to step zero.
-    for mut p in beam {
-        for j in [61, 62, 63, 0, 1, 2] {
+    let seam: Vec<_> = (61..70).map(|i| costs(i % 64)).collect();
+    for mut p in beam.into_iter().take(width) {
+        for j in 61..67 {
             let mut best_loss = f64::INFINITY;
-            let mut symbol = p.symbols[j];
+            let mut symbol = p.symbols[j % 64];
             let mut history = 0u32;
             for i in j + 61..j + 64 {
                 history = (history << c.b) | p.symbols[i % 64] as u32;
@@ -94,7 +123,7 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
                 let mut loss = 0.;
                 for i in j..j + 4 {
                     let t = i % 64;
-                    loss += step(c, t, x, &target[t * 4..], &h[t * 4..]).0;
+                    loss += seam[i - 61].loss(c, t, x);
                     x = ((x << c.b) | p.symbols[(t + 1) % 64] as u32) & mask;
                 }
                 if loss < best_loss {
@@ -102,7 +131,7 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
                     symbol = s as u16;
                 }
             }
-            p.symbols[j] = symbol;
+            p.symbols[j % 64] = symbol;
         }
         p.history = p.symbols[61..]
             .iter()
@@ -112,7 +141,13 @@ fn tile(c: CodeSpec, target: &[f64; 256], h: &[f64; 256]) -> Vec<u8> {
         let mut cost = 0.;
         for (t, s) in p.symbols.into_iter().enumerate() {
             x = ((x << c.b) | s as u32) & mask;
-            let (loss, f) = step(c, t, x, &target[t * 4..], &h[t * 4..]);
+            let mut loss = 0.;
+            let mut f = [0; 4];
+            for (i, q) in coarse(c, t, x).into_iter().enumerate() {
+                let (e, fine) = residual(c, target[t * 4 + i], q);
+                loss += e * e * h[t * 4 + i];
+                f[i] = fine;
+            }
             cost += loss;
             for i in 0..c.b {
                 let j = t * c.b + i;
@@ -139,7 +174,7 @@ pub struct Packed {
 /// Diagonal is expressed in the rotated input basis.
 pub fn encode(w: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Packed> {
     let mut score = Score::default();
-    let (scales, streams) = encode_block(w, k, id, h, &mut score)?;
+    let (scales, streams) = encode_block(w, k, id, h, 4, &mut score)?;
     let (sqnr, kl) = score.quality(w.len());
     Ok(Packed {
         code: id,
@@ -171,6 +206,7 @@ fn encode_block(
     k: usize,
     id: CodeId,
     h: Option<&[f32]>,
+    width: usize,
     score: &mut Score,
 ) -> Result<(Vec<f32>, Vec<u8>)> {
     check(
@@ -215,7 +251,7 @@ fn encode_block(
     };
     for (batch, rows) in w.chunks(k * 16 * jobs).enumerate() {
         if jobs == 1 {
-            store(batch, encode_stripe(rows, k, id, h)?);
+            store(batch, encode_stripe(rows, k, id, h, width)?);
             continue;
         }
         std::thread::scope(|scope| -> Result<()> {
@@ -223,7 +259,7 @@ fn encode_block(
             for row in rows.chunks_exact(k * 16) {
                 handles.push(
                     std::thread::Builder::new()
-                        .spawn_scoped(scope, move || encode_stripe(row, k, id, h))?,
+                        .spawn_scoped(scope, move || encode_stripe(row, k, id, h, width))?,
                 );
             }
             for (i, handle) in handles.into_iter().enumerate() {
@@ -268,6 +304,7 @@ struct MatrixSource<'a> {
     read: &'a mut ReadRow<'a>,
     h: Option<&'a [f32]>,
     rotate: bool,
+    beam_width: usize,
 }
 impl MatrixSource<'_> {
     // 16 MiB decoded, or a single rotation block at the widest legal K.
@@ -307,7 +344,8 @@ impl MatrixSource<'_> {
                 rotate_rows(block, k, &signs)?;
                 put(first / 8, &signs)?;
             }
-            let (scales, streams) = encode_block(block, k, id, self.h, &mut score)?;
+            let (scales, streams) =
+                encode_block(block, k, id, self.h, self.beam_width, &mut score)?;
             let bytes: Vec<_> = scales.into_iter().flat_map(f32::to_le_bytes).collect();
             put(sign_bytes + first * 4, &bytes)?;
             // Scatter consecutive N tiles into the final input-major K planes.
@@ -337,7 +375,13 @@ struct Stripe {
     kl: f64,
     loss: f64,
 }
-fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Result<Stripe> {
+fn encode_stripe(
+    block: &[f32],
+    k: usize,
+    id: CodeId,
+    h: Option<&[f32]>,
+    width: usize,
+) -> Result<Stripe> {
     let c = id.spec();
     let mut scales = Vec::with_capacity(16);
     let mut streams = Vec::with_capacity(k / 16 * c.tile_bytes);
@@ -364,24 +408,38 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
     let mut best = None;
     let mut best_loss = f64::INFINITY;
     let mut best_kl = f64::INFINITY;
-    for pass in 0..3 {
+    // Score the fitted scales against the same codes before changing the
+    // trellis. Re-encoding can lose a good path, especially at the seam.
+    let passes = if h.is_some() {
+        6
+    } else if width > 4 {
+        2
+    } else {
+        1
+    };
+    for pass in 0..passes {
+        let refit = pass % 2 == 1;
         let mut xy = [0.; 16];
         let mut yy = [0.; 16];
         let mut loss = 0.;
         let mut weighted_kl = 0.;
-        streams.clear();
+        if !refit {
+            streams.clear();
+        }
         power = 0.;
         error = 0.;
         kl = 0.;
         for j in (0..k).step_by(16) {
             let target = std::array::from_fn(|i| rotated[i / 16 * k + j + i % 16]);
-            // Restore physical row units before scoring against the diagonal.
-            let weights = std::array::from_fn(|i| {
-                (scales[i / 16] as f64).powi(2) * h.map_or(1., |d| d[j + i % 16] as f64)
-            });
-            let bytes = tile(c, &target, &weights);
-            streams.extend_from_slice(&bytes);
-            let decoded = reference::decode(id, &bytes, 256)?;
+            if !refit {
+                // Restore physical row units before scoring against the diagonal.
+                let weights = std::array::from_fn(|i| {
+                    (scales[i / 16] as f64).powi(2) * h.map_or(1., |d| d[j + i % 16] as f64)
+                });
+                streams.extend_from_slice(&tile(c, &target, &weights, width));
+            }
+            let offset = j / 16 * c.tile_bytes;
+            let decoded = reference::decode(id, &streams[offset..][..c.tile_bytes], 256)?;
             // Mean KL across rotated one-hot inputs within each 16-row stripe.
             for col in 0..16 {
                 let logits = |reconstructed: bool| {
@@ -425,8 +483,8 @@ fn encode_stripe(block: &[f32], k: usize, id: CodeId, h: Option<&[f32]>) -> Resu
                 loss: rco::distortion(weighted_kl, loss, 16),
             });
         }
-        if pass == 2 || h.is_none() {
-            break;
+        if refit || pass + 1 == passes {
+            continue;
         }
         for r in 0..16 {
             let scale = (xy[r] / yy[r]) as f32;
@@ -465,6 +523,9 @@ pub struct Writer<'a> {
     plan: crate::rco::Plan,
     output_rotation: bool,
     qwen4_35b: bool,
+    fp8_tables: bool,
+    beam_width: usize,
+    hessian: Option<Hessian>,
 }
 impl Drop for Writer<'_> {
     fn drop(&mut self) {
@@ -650,6 +711,17 @@ impl Writer<'_> {
             Ok(())
         })
     }
+    pub fn beam_width(&mut self, width: usize) -> Result<()> {
+        if !(1..=16).contains(&width) {
+            return Err(std::io::Error::other("beam width must be 1..16"));
+        }
+        self.beam_width = width;
+        Ok(())
+    }
+    pub fn hessian(&mut self, path: &Path) -> Result<()> {
+        self.hessian = Some(Hessian::open(path)?);
+        Ok(())
+    }
     pub fn output_rotation(&mut self, enabled: bool) {
         self.output_rotation = enabled;
         if enabled {
@@ -681,18 +753,21 @@ impl Writer<'_> {
         if self.gate.is_some() {
             self.original(name)?;
         }
-        let layer = name
-            .split('.')
-            .skip_while(|s| !matches!(*s, "layers" | "blk"))
-            .nth(1)
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(-1);
+        let layer = if name.starts_with("mtp.") || name.starts_with("L40.in.mtp.") {
+            40
+        } else {
+            name.split('.')
+                .skip_while(|s| !matches!(*s, "layers" | "blk"))
+                .nth(1)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(-1)
+        };
         let resident = self.plan.budget.is_some_and(rco::Budget::routed_only);
         if !resident
             && (self.qwen4_35b || name.contains(".ple.ple_embedding.ngram_embedding.shard_"))
         {
             return Err(std::io::Error::other(
-                "Qwen4-35B requires --profile resident-32g-3 or resident-32g-3.5 for per-layer signs and output rotation",
+                "Qwen4-35B requires --profile resident-32g-3, resident-32g-3.5 or resident-32g-3.75 for per-layer signs and output rotation",
             ));
         }
         let mixed = self.plan.budget.is_some_and(rco::Budget::mixed);
@@ -701,13 +776,22 @@ impl Writer<'_> {
             return Ok(());
         }
         let lower = name.to_ascii_lowercase();
+        // FP8 PLE activates the published schema, whose non-expert MTP
+        // weights are exact BF16. The BF16 checkpoint accepts packed linears.
+        let mtp_linear = resident
+            && !self.fp8_tables
+            && name.starts_with("mtp.")
+            // Turbo staging reads the MTP key projection directly as BF16.
+            && name != "mtp.layers.0.self_attn.k_proj.weight"
+            && (name == "mtp.fc_embedding.weight"
+                || name == "mtp.fc_hidden.weight"
+                || name.ends_with("_proj.weight"));
         let keep = [
             "norm",
             "selector_predecessor",
             "selector_successor",
             "conv_base",
             "router",
-            "embed",
             "gate_inp",
             "wte",
             "tok_embeddings",
@@ -717,7 +801,10 @@ impl Writer<'_> {
         ]
         .iter()
         .any(|s| lower.contains(s))
-            || (lower.contains("mtp") && !(resident && name.contains(".mlp.experts.")))
+            || (lower.contains("embed") && !(mtp_linear && name == "mtp.fc_embedding.weight"))
+            || (lower.contains("mtp")
+                && !mtp_linear
+                && !(resident && name.contains(".mlp.experts.")))
             || (lower.contains("gate.weight") && !(mixed && rco::routed(name)))
             || (mixed
                 && [
@@ -747,12 +834,20 @@ impl Writer<'_> {
                 && k <= 131072
                 && matches!(dt, "F16" | "BF16" | "F32")
             {
+                let named = self
+                    .hessian
+                    .as_mut()
+                    .map(|d| d.diagonal(name, k))
+                    .transpose()?
+                    .flatten();
+                let h = named.as_deref().or(h);
                 let mut src = MatrixSource {
                     n,
                     k,
                     read,
                     h,
                     rotate,
+                    beam_width: self.beam_width,
                 };
                 if mixed {
                     // Never turn a packable expert into a raw promotion. The
@@ -762,7 +857,10 @@ impl Writer<'_> {
                 let codes: &[CodeId] = if fixed || (head && rotate && self.gate.is_none()) {
                     &[CodeId::Fq6]
                 } else if self.plan.measuring || selected.is_some() {
-                    crate::rco::codes(name)
+                    self.plan
+                        .budget
+                        .and_then(rco::Budget::resident_codes)
+                        .unwrap_or_else(|| rco::codes(name))
                 } else {
                     &CodeId::PACK
                 };
@@ -796,6 +894,7 @@ impl Writer<'_> {
                     }
                     if self.plan.budget.is_some() {
                         self.root["meta"]["rco"]["tensors"][name] = json!({
+                            "calibrated":h.is_some(),
                             "kl_sum":score.kl, "sqnr_db":sqnr, "signal":score.power,
                             "squared_error":score.error, "distortion":score.loss
                         });
@@ -835,7 +934,16 @@ impl Writer<'_> {
                         vec![k / 16, n / 16, id.spec().tile_bytes / 4],
                         streams,
                     ));
-                    self.add(name,json!({"kind":"packed","code":id.name(),"shape":dims,"layer":layer,"role":if mixed && head {"head"}else{"core"},"effort":"4","tile_order":"input_major","rot_in":128,"rot_out":if rotate{128}else{1},"sign_in":signs}),&parts)?;
+                    self.add(
+                        name,
+                        json!({
+                            "kind":"packed", "code":id.name(), "shape":dims, "layer":layer,
+                            "role":if mixed && head {"head"} else {"core"},
+                            "effort":self.beam_width.to_string(), "tile_order":"input_major",
+                            "rot_in":128, "rot_out":if rotate {128} else {1}, "sign_in":signs
+                        }),
+                        &parts,
+                    )?;
                     drop(payload);
                     return fs::remove_file(&temp);
                 }
@@ -843,6 +951,18 @@ impl Writer<'_> {
         }
         if self.gate.is_some() {
             return Ok(());
+        }
+        if !fixed
+            && self
+                .plan
+                .budget
+                .and_then(rco::Budget::resident_codes)
+                .is_some()
+            && ladder.iter().any(|v| v.2.is_none())
+        {
+            return Err(std::io::Error::other(format!(
+                "unpackable routed projection {name}"
+            )));
         }
         if self.plan.measuring {
             let count = dims
@@ -881,7 +1001,272 @@ impl Writer<'_> {
         Ok(())
     }
 }
-/// Convert an immutable safetensors file. Publish the manifest last.
+const INDEX: &str = "model.safetensors.index.json";
+const MAX_TENSORS: usize = 262144;
+
+struct Tensor {
+    name: String,
+    dtype: String,
+    dims: Vec<usize>,
+    range: Range<usize>,
+}
+
+/// Validate the complete safetensors directory, including any skipped tensors.
+/// File offsets are absolute so the payload never needs to be copied.
+fn tensors(data: &[u8]) -> Result<Vec<Tensor>> {
+    let len = u64::from_le_bytes(*data.first_chunk().ok_or_else(invalid)?);
+    check(len <= (16 << 20))?;
+    let base = 8 + len as usize;
+    let metadata = parse(data.get(8..base).ok_or_else(invalid)?)?;
+    let mut records = Vec::new();
+    for (name, t) in obj(&metadata)? {
+        if name == "__metadata__" {
+            continue;
+        }
+        check(!name.is_empty() && name.len() <= 4096 && records.len() < MAX_TENSORS)?;
+        let dtype = string(&t["dtype"])?;
+        let dims = shape(&t["shape"])?;
+        let offsets = t["data_offsets"].as_array().ok_or_else(invalid)?;
+        check(offsets.len() == 2)?;
+        let start = base.checked_add(num(&offsets[0])?).ok_or_else(invalid)?;
+        let end = base.checked_add(num(&offsets[1])?).ok_or_else(invalid)?;
+        check(end <= data.len() && end.checked_sub(start) == Some(bytes(dtype, &dims)?))?;
+        records.push(Tensor {
+            name: name.clone(),
+            dtype: dtype.into(),
+            dims,
+            range: start..end,
+        });
+    }
+    records.sort_unstable_by_key(|r| r.range.start);
+    let mut pos = base;
+    for r in &records {
+        check(r.range.start == pos)?;
+        pos = r.range.end;
+    }
+    check(pos == data.len() && !records.is_empty())?;
+    Ok(records)
+}
+
+/// OXH2 is the ASCII magic followed by a safetensors dictionary of F32[K]
+/// diagonals in the rotated input basis. Bare safetensors works too. Keep
+/// only the offsets resident and materialize one input vector at a time.
+struct Hessian {
+    data: memmap2::Mmap,
+    named: BTreeMap<String, Range<usize>>,
+    matched: bool,
+}
+impl Hessian {
+    fn open(path: &Path) -> Result<Self> {
+        let data = map(path)?;
+        let mut named = BTreeMap::new();
+        let prefix = if data.starts_with(b"OXH2") { 4 } else { 0 };
+        if prefix != 0
+            || path.extension().is_some_and(|x| x == "safetensors")
+            || (data.get(8) == Some(&b'{')
+                && data
+                    .first_chunk()
+                    .is_some_and(|&b| u64::from_le_bytes(b) <= (16 << 20)))
+        {
+            for t in tensors(&data[prefix..])? {
+                check(t.dtype == "F32" && t.dims.len() == 1 && t.dims[0] <= 131072)?;
+                let range = prefix + t.range.start..prefix + t.range.end;
+                let mut positive = false;
+                for &bytes in data[range.clone()].as_chunks::<4>().0 {
+                    let x = f32::from_le_bytes(bytes);
+                    check(x.is_finite() && x >= 0.)?;
+                    positive |= x > 0.;
+                }
+                check(positive)?;
+                named.insert(t.name, range);
+            }
+        } else {
+            // Legacy single diagonal for homogeneous widths only.
+            check(
+                !data.starts_with(b"OXH1")
+                    && data.len().is_multiple_of(4)
+                    && (4..=131072 * 4).contains(&data.len()),
+            )?;
+        }
+        Ok(Self {
+            data,
+            named,
+            matched: false,
+        })
+    }
+
+    fn diagonal(&mut self, name: &str, k: usize) -> Result<Option<Vec<f32>>> {
+        let range = if self.named.is_empty() {
+            0..self.data.len()
+        } else if let Some(r) = self.named.get(name) {
+            r.clone()
+        } else {
+            // A fused calibration record can cover all its experts. A more
+            // specific post-split record always takes precedence.
+            let fused = if let Some((base, tail)) = name.rsplit_once(".mlp.experts.") {
+                let proj = match tail.split_once('.').map(|(_, proj)| proj) {
+                    Some("gate_proj.weight" | "up_proj.weight") => "gate_up_proj",
+                    Some("down_proj.weight") => "down_proj",
+                    _ => return Ok(None),
+                };
+                format!("{base}.mlp.experts.{proj}")
+            } else if let Some((base, _)) = name.rsplit_once(".expert.") {
+                base.to_owned()
+            } else {
+                return Ok(None);
+            };
+            let Some(r) = self
+                .named
+                .get(&fused)
+                .or_else(|| self.named.get(&format!("{fused}.weight")))
+            else {
+                return Ok(None);
+            };
+            r.clone()
+        };
+        if range.len() != mul(k, 4)? {
+            return Err(std::io::Error::other(format!(
+                "Hessian width mismatch for {name}, expected {k}"
+            )));
+        }
+        self.matched = true;
+        Ok(Some(
+            self.data[range]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes)
+                .collect(),
+        ))
+    }
+}
+
+struct Source {
+    path: PathBuf,
+    len: usize,
+    records: Vec<Tensor>,
+}
+
+/// Preflight headers before spending time on the global search. Shards are
+/// ordered by basename, tensors by file offset. Only one shard is mapped.
+fn sources(model: &Path) -> Result<Vec<Source>> {
+    let index = model.file_name().is_some_and(|n| n == INDEX);
+    let mut files = BTreeMap::new();
+    let mut total_size = None;
+    if index {
+        let root = parse(&map(model)?)?;
+        let weights = obj(&root["weight_map"])?;
+        check(!weights.is_empty() && weights.len() <= MAX_TENSORS)?;
+        for (name, file) in weights {
+            let file = string(file)?;
+            filename(file)?;
+            check(file.ends_with(".safetensors"))?;
+            let path = model.parent().ok_or_else(invalid)?.join(file);
+            files
+                .entry(path)
+                .or_insert_with(BTreeSet::new)
+                .insert(name.clone());
+            check(files.len() <= 1024)?;
+        }
+        // HF also writes total_size as an integral JSON float.
+        if let Some(v) = root["metadata"].get("total_size") {
+            total_size = Some(v.as_f64().ok_or_else(invalid)?);
+        }
+    } else {
+        files.insert(model.to_owned(), Default::default());
+    }
+    let mut shards = Vec::new();
+    let mut total = 0usize;
+    let mut names = BTreeSet::new();
+    let mut name_bytes = 0usize;
+    for (path, expected) in files {
+        let data = map(&path)?;
+        let records = tensors(&data)?;
+        if index {
+            check(
+                records.len() == expected.len()
+                    && records.iter().all(|t| expected.contains(&t.name)),
+            )?;
+        }
+        total = total
+            .checked_add(data.len() - records[0].range.start)
+            .ok_or_else(invalid)?;
+        let mut shard = Source {
+            path,
+            len: data.len(),
+            records: Vec::new(),
+        };
+        for t in records {
+            expand(t, |tensor| {
+                // Catch collisions with already split records before either pass.
+                name_bytes = name_bytes
+                    .checked_add(tensor.name.len())
+                    .ok_or_else(invalid)?;
+                check(
+                    name_bytes <= MAX_HEADER
+                        && names.len() < MAX_TENSORS
+                        && names.insert(tensor.name.clone()),
+                )?;
+                shard.records.push(tensor);
+                Ok(())
+            })?;
+        }
+        if !shard.records.is_empty() {
+            shards.push(shard);
+        }
+    }
+    check(
+        !shards.is_empty()
+            && total_size.is_none_or(|n| (total as u128) <= 1 << 53 && n == total as f64),
+    )?;
+    Ok(shards)
+}
+
+/// Normalize HF expert ranges once, without touching the matrix data.
+fn expand(t: Tensor, mut emit: impl FnMut(Tensor) -> Result<()>) -> Result<()> {
+    let name = &t.name;
+    if name.starts_with("model.visual.") {
+        return Ok(());
+    }
+    if let Some((base, suffix)) = name.rsplit_once(".mlp.experts.") {
+        let projections: &[&str] = match suffix.strip_suffix(".weight").unwrap_or(suffix) {
+            "gate_up_proj" => &["gate_proj", "up_proj"],
+            "down_proj" => &["down_proj"],
+            _ => return emit(t),
+        };
+        let &[experts, rows, k] = t.dims.as_slice() else {
+            return Err(invalid());
+        };
+        check(
+            experts <= 4096
+                && rows.is_multiple_of(projections.len())
+                && matches!(t.dtype.as_str(), "BF16" | "F16" | "F32"),
+        )?;
+        let n = rows / projections.len();
+        let stride = bytes(&t.dtype, &[n, k])?;
+        // HF stores [expert, gate then up, input]. Keep slices borrowed
+        // from the current mapping, including for the optional MTP layer.
+        let mut start = t.range.start;
+        for expert in 0..experts {
+            for proj in projections {
+                let end = start.checked_add(stride).ok_or_else(invalid)?;
+                check(end <= t.range.end)?;
+                emit(Tensor {
+                    name: format!("{base}.mlp.experts.{expert}.{proj}.weight"),
+                    dtype: t.dtype.clone(),
+                    dims: vec![n, k],
+                    range: start..end,
+                })?;
+                start = end;
+            }
+        }
+        return check(start == t.range.end);
+    }
+    emit(t)
+}
+
+/// Convert an immutable safetensors file, HF index or folder. Publish the manifest last.
 pub fn pack_file(model: &Path, hessian: Option<&Path>, out: &Path) -> Result<()> {
     pack_budget(model, hessian, out, None)
 }
@@ -900,58 +1285,65 @@ pub fn pack_options(
     budget: Option<crate::rco::Budget>,
     output_rotation: bool,
 ) -> Result<()> {
-    let data = map(model)?;
-    let base = usize::try_from(u64::from_le_bytes(
-        data.get(..8).ok_or_else(invalid)?.try_into().unwrap(),
-    ))
-    .map_err(|_| invalid())?;
-    check(base <= 16 << 20 && base <= data.len() - 8)?;
-    let metadata = parse(&data[8..8 + base])?;
-    let body = &data[8 + base..];
-    let diag = hessian
-        .map(|path| -> Result<Vec<f32>> {
-            let d = map(path)?;
-            check(
-                !d.is_empty() && d.len() <= 1 << 20 && d.len() % 4 == 0 && !d.starts_with(b"OXH1"),
-            )?;
-            Ok(d.as_chunks::<4>()
-                .0
-                .iter()
-                .copied()
-                .map(f32::from_le_bytes)
-                .collect())
-        })
-        .transpose()?;
-    let mut writer = Writer::new(out)?;
-    writer.output_rotation(output_rotation);
-    writer.checkpoint(model, None)?;
-    let mut tensors = Vec::new();
-    for (name, t) in obj(&metadata)? {
-        if name == "__metadata__" {
-            continue;
+    pack_with_beam(model, hessian, out, budget, output_rotation, 4)
+}
+pub fn pack_with_beam(
+    model: &Path,
+    hessian: Option<&Path>,
+    out: &Path,
+    budget: Option<rco::Budget>,
+    output_rotation: bool,
+    beam_width: usize,
+) -> Result<()> {
+    let model = if model.is_dir() {
+        let index = model.join(INDEX);
+        if index.try_exists()? {
+            index
+        } else {
+            model.join("model.safetensors")
         }
-        let offsets = t["data_offsets"].as_array().ok_or_else(invalid)?;
-        check(offsets.len() == 2)?;
-        tensors.push((num(&offsets[0])?, num(&offsets[1])?, name, t));
+    } else {
+        model.to_owned()
+    };
+    let mut writer = Writer::new(out)?;
+    writer.beam_width(beam_width)?;
+    writer.output_rotation(output_rotation);
+    writer.checkpoint(&model, None)?;
+    if let Some(path) = hessian {
+        writer.hessian(path)?;
     }
-    tensors.sort_by_key(|v| v.0);
+    let shards = sources(&model)?;
+    if shards
+        .iter()
+        .flat_map(|s| &s.records)
+        .any(|t| t.name.starts_with("model.language_model.layers."))
+    {
+        writer.root["meta"]["names"]["experts"] = json!("mlp.experts");
+        writer.root["meta"]["names"]["head"] = json!("lm_head.weight");
+        writer.root["meta"]["names"]["layers"] = json!("model.language_model.layers");
+        writer.root["meta"]["names"]["embedding"] = json!("model.language_model.embed_tokens");
+    }
+    writer.fp8_tables = shards
+        .iter()
+        .flat_map(|s| &s.records)
+        .any(|t| t.dtype == "F8_E4M3" && t.name.contains("ngram_embedding.shard_"));
     if let Some(b) = budget {
         writer.start_budget(b)?;
     }
     for pass in 0..=usize::from(budget.is_some()) {
-        let mut pos = 0;
-        for &(start, end, name, t) in &tensors {
-            let dt = string(&t["dtype"])?;
-            let dims = shape(&t["shape"])?;
-            check(
-                start == pos
-                    && end <= body.len()
-                    && end.checked_sub(start) == Some(bytes(dt, &dims)?),
-            )?;
-            writer.tensor(name, dt, dims, &body[start..end], diag.as_deref())?;
-            pos = end;
+        for shard in &shards {
+            let data = map(&shard.path)?;
+            check(data.len() == shard.len)?;
+            for t in &shard.records {
+                writer.tensor(
+                    &t.name,
+                    &t.dtype,
+                    t.dims.clone(),
+                    &data[t.range.clone()],
+                    None,
+                )?;
+            }
         }
-        check(pos == body.len())?;
         if let Some(b) = budget.filter(|_| pass == 0) {
             writer.solve_rco(b)?;
         }
@@ -1004,6 +1396,9 @@ impl<'a> Writer<'a> {
             plan: Default::default(),
             output_rotation: false,
             qwen4_35b: false,
+            fp8_tables: false,
+            beam_width: 4,
+            hessian: None,
             root: json!({"format":"FITQ","version":2,"tile_order":"input_major","meta":{"names":{"layers":"model.layers","head":"lm_head","embedding":"model.embed_tokens","experts":"experts"},"snapshot":"2.0","a8_block_size":128,"shards":[],"tensor_sha256":{}},"tensors":{}}),
         })
     }
@@ -1014,6 +1409,7 @@ impl<'a> Writer<'a> {
         let mut architecture = arch.map(str::to_owned);
         for (name, limit) in [
             ("config.json", 4 << 20),
+            ("generation_config.json", 1 << 20),
             ("tokenizer.json", 64 << 20),
             ("tokenizer_config.json", 1 << 20),
             ("chat_template.jinja", 1 << 20),
@@ -1041,11 +1437,16 @@ impl<'a> Writer<'a> {
             if name == "config.json" {
                 let data = fs::read(self.stage.join(name))?;
                 let cfg = parse(&data)?;
-                self.root["meta"]["config_sha256"] = json!(sha(&data));
+                let digest = sha(&data);
                 if let Some(kind) = cfg["model_type"].as_str() {
                     check(arch.is_none_or(|a| a == kind))?;
                     architecture = Some(kind.to_owned());
                 }
+                self.root["meta"]["config_sha256"] = json!(digest);
+                self.root["meta"]["model"] = json!({
+                    "model_type": architecture.as_deref().unwrap_or("unknown"),
+                    "config_sha256": digest,
+                });
                 let text = cfg.get("text_config").unwrap_or(&cfg);
                 self.qwen4_35b = matches!(
                     architecture.as_deref(),
@@ -1070,6 +1471,12 @@ impl<'a> Writer<'a> {
     }
     pub fn finish(mut self) -> Result<()> {
         check(!self.plan.measuring)?;
+        if self.hessian.as_ref().is_some_and(|h| !h.matched) {
+            return Err(std::io::Error::other(
+                "Hessian matched no packed projection",
+            ));
+        }
+        self.hessian = None;
         self.flush()?;
         self.plan.summarize(&mut self.root)?;
         let mut root = self.root.take();
@@ -1077,14 +1484,19 @@ impl<'a> Writer<'a> {
         root["meta"]["signature"] = json!("0".repeat(64));
         root["meta"]["signature"] = json!(sha(canon(&root).as_bytes()));
         let manifest = canon(&root);
-        header(manifest.as_bytes(), true)?;
+        check(manifest.len() <= MAX_HEADER)?;
+        let count = root["meta"]["shards"].as_array().unwrap().len();
+        drop(root);
         use std::io::Write;
         let mut mf = fs::File::create_new(self.stage.join("fitq_manifest.json"))?;
         mf.write_all(manifest.as_bytes())?;
         mf.sync_all()?;
         drop(mf);
+        drop(manifest);
+        // Folder::open validates the signed manifest. Release the writer's
+        // copies before reloading it and checking one output shard at a time.
         let folder = crate::container_v2::Folder::open(&self.stage)?;
-        for i in 0..root["meta"]["shards"].as_array().unwrap().len() {
+        for i in 0..count {
             folder.load(i)?;
         }
         drop(folder);
@@ -1221,6 +1633,7 @@ mod tests {
             read: &mut reader,
             h: None,
             rotate: true,
+            beam_width: 4,
         };
         let score = source.stream(p.plan.code, Some(&mut tmp), 128 * k)?;
         assert_eq!(score, source.stream(p.plan.code, None, n * k)?);
@@ -1321,6 +1734,23 @@ mod tests {
         }
         y
     }
+    #[test]
+    fn offline_beam_improves_the_default_at_fixed_payload() -> Result<()> {
+        let w = fixture();
+        for code in CodeId::PACK {
+            let mut first = Score::default();
+            let mut wide = Score::default();
+            let (a, b) = encode_block(&w, 128, code, None, 4, &mut first)?;
+            let (c, d) = encode_block(&w, 128, code, None, 16, &mut wide)?;
+            assert_eq!((a.len(), b.len()), (c.len(), d.len()));
+            assert!(
+                wide.error < first.error && wide.kl < first.kl,
+                "{code:?} {first:?} {wide:?}"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn calibrated() {
         let w = fixture();
@@ -1583,8 +2013,15 @@ mod tests {
                 .code,
             CodeId::Fq4
         );
-        pack_file(&src, None, &out).unwrap();
+        let config = br#"{"model_type":"qwen4_moe"}"#;
+        fs::write(dir.path().join("config.json"), config).unwrap();
+        pack_file(dir.path(), None, &out).unwrap();
         let f = crate::container_v2::Folder::open(&out).unwrap();
+        let meta = &f.manifest()["meta"];
+        assert_eq!(meta["model"]["config_sha256"], sha(config));
+        assert_eq!(meta["model"]["model_type"], "qwen4_moe");
+        assert_eq!(meta["config_sha256"], meta["model"]["config_sha256"]);
+        assert_eq!(meta["architecture"], meta["model"]["model_type"]);
         assert_eq!(f.a8_block_size(), Some(128));
         assert_eq!(
             f.load(0).unwrap().part("norm", "data").unwrap(),
@@ -1619,4 +2056,78 @@ mod tests {
             }
         }
     }
+}
+
+#[test]
+fn named_diagonals_cover_real_widths_and_override_fused_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("curvature.safetensors");
+    let mut header = json!({});
+    let mut data = Vec::new();
+    let base = "model.language_model.layers.0.mlp.experts";
+    let mut put = |name: String, k: usize, value: f32| {
+        let start = data.len();
+        data.extend(value.to_le_bytes().repeat(k));
+        header[name] = json!({"dtype":"F32","shape":[k],"data_offsets":[start,data.len()]});
+    };
+    put(format!("{base}.gate_up_proj"), 2048, 2.);
+    put(format!("{base}.12.gate_proj.weight"), 2048, 3.);
+    put(format!("{base}.down_proj.weight"), 512, 4.);
+    for i in 0..65 {
+        put(format!("attn.{i}.o_proj.weight"), 4096, 5.);
+    }
+    assert!(data.len() > 1 << 20);
+    let hdr = serde_json::to_vec(&header)?;
+    fs::write(
+        &file,
+        [&(hdr.len() as u64).to_le_bytes()[..], &hdr, &data].concat(),
+    )?;
+    let mut h = Hessian::open(&file)?;
+    for (name, k, v) in [
+        (format!("{base}.12.gate_proj.weight"), 2048, 3.),
+        (format!("{base}.12.up_proj.weight"), 2048, 2.),
+        (format!("{base}.11.down_proj.weight"), 512, 4.),
+        ("attn.64.o_proj.weight".to_string(), 4096, 5.),
+    ] {
+        assert_eq!(h.diagonal(&name, k)?, Some(vec![v; k]));
+    }
+    assert!(h.diagonal("attn.0.o_proj.weight", 2048).is_err());
+    assert_eq!(h.diagonal("other", 4096)?, None);
+    Ok(())
+}
+
+#[test]
+fn full_size_fused_ranges_match_the_native_schema() -> Result<()> {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../qwen4exp/src/fitq_engine/schema_35b.json"
+    ))?;
+    for root in ["model.language_model.layers.@", "mtp.layers.0"] {
+        for (proj, rows, k, parts) in [
+            ("gate_up_proj", 1024, 2048, &["gate_proj", "up_proj"][..]),
+            ("down_proj", 2048, 512, &["down_proj"][..]),
+        ] {
+            let base = format!("{root}.mlp.experts");
+            let offset = 3usize << 30;
+            let t = Tensor {
+                name: format!("{base}.{proj}"),
+                dtype: "BF16".into(),
+                dims: vec![256, rows, k],
+                range: offset..offset + 256 * rows * k * 2,
+            };
+            let mut count = 0;
+            expand(t, |tensor| {
+                let part = parts[count % parts.len()];
+                let expert = count / parts.len();
+                let key = format!("{base}.#.{part}.weight");
+                assert_eq!(tensor.name, key.replace('#', &expert.to_string()));
+                assert_eq!(schema[&key][2], json!(tensor.dims));
+                assert_eq!(tensor.range.start, offset + count * (2 << 20));
+                assert_eq!(tensor.range.len(), 2 << 20);
+                count += 1;
+                Ok(())
+            })?;
+            assert_eq!(count, 256 * parts.len());
+        }
+    }
+    Ok(())
 }
