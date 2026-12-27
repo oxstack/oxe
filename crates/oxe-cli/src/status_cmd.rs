@@ -176,13 +176,24 @@ fn accelerator_line(names: &[String]) -> String {
 
 fn runtime_lines(snapshot: &ControlStatus) -> Vec<String> {
     let hw = &snapshot.hardware;
-    let mut lines = hw
-        .engine
-        .throughput
-        .as_ref()
-        .and_then(|t| t.runtime.as_ref())
-        .map(|runtime| runtime.lines())
+    let throughput = hw.engine.throughput.as_ref();
+    let mut runtime = throughput
+        .and_then(|t| t.runtime.clone())
         .unwrap_or_default();
+    // The silicon snapshot counts admitted mirrors. The runtime counter
+    // counts successful dispatches and can still be zero after strict work.
+    let admission = throughput.and_then(|t| t.silicon.as_ref()).and_then(|s| {
+        let layers = s["w4a8_layers"].as_u64()?;
+        let total = s["total_layers"].as_u64()?;
+        let tail = s["cpu_tail_layers"].as_u64()?;
+        let mut line = format!("MoE layers  {layers}/{total} W4A8 prepared · CPU tail {tail}");
+        if let Some(moe) = runtime.moe.take() {
+            line.push_str(&format!(" · {} used since load", moe.w4a8_layers));
+        }
+        Some(line)
+    });
+    let mut lines = runtime.lines();
+    lines.extend(admission);
     if let Some(event) = hw.desktop_reclaim {
         lines.push(event.to_string());
     }
@@ -490,6 +501,28 @@ mod tests {
         let cascade = &json["hardware"]["throughput"]["runtime"]["cascade"];
         assert_eq!(cascade["tool_sam"]["rate"], 0.75);
         assert!(cascade.get("mtp").is_none());
+    }
+
+    #[test]
+    fn status_distinguishes_w4a8_admission_from_observed_dispatch() {
+        for layers in [0, 24, 40] {
+            let snapshot: ControlStatus = serde_json::from_value(serde_json::json!({
+                "state":"Ready","active_requests":0,"queued_requests":0,
+                "hardware":{"silicon":"test","os":"linux","available_accelerators":[],
+                    "throughput":{"phase":"idle","active_requests":0,"prompt_tokens":0,
+                    "prompt_total":0,"cached_tokens":0,"generated_tokens":0,
+                    "silicon":{"w4a8_layers":layers,"total_layers":40,"cpu_tail_layers":40-layers},
+                    "runtime":{"moe":{"w4a8_layers":0,"native_cpu_layers":40}}}}
+            }))
+            .unwrap();
+            assert_eq!(
+                runtime_lines(&snapshot),
+                vec![format!(
+                    "MoE layers  {layers}/40 W4A8 prepared · CPU tail {} · 0 used since load",
+                    40 - layers
+                )]
+            );
+        }
     }
 
     #[test]

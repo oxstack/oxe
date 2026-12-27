@@ -8,6 +8,17 @@ use std::sync::{
 };
 
 static BACKEND: OnceLock<&'static str> = OnceLock::new();
+#[cfg(feature = "flash-npu")]
+static W4A8_LAYERS: AtomicU8 = AtomicU8::new(u8::MAX);
+
+#[cfg(feature = "flash-npu")]
+pub(crate) fn w4a8_coverage(experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>) {
+    W4A8_LAYERS.store(
+        experts.map_or(u8::MAX, |e| e.w4a8_mask().count_ones() as u8),
+        Ordering::Relaxed,
+    );
+}
+
 static MODE: AtomicU8 = AtomicU8::new(Mode::Strict as u8);
 
 pub fn backend(engine: &str, arithmetic: &str) -> &'static str {
@@ -257,7 +268,7 @@ pub fn status(decoding: bool) -> serde_json::Value {
             "verified_speculation":p.verified_speculation
         })
     });
-    serde_json::json!({
+    let status = serde_json::json!({
         "achieved_gbps":step.as_ref().map(|s|s.achieved_gbps),
         "roof_gbps":roof,
         "roof_pct":step.and_then(|s|s.roof_pct),
@@ -266,7 +277,20 @@ pub fn status(decoding: bool) -> serde_json::Value {
         "oxf3_pack_state":crate::bg_pack::state(),
         "plan_defaults":plan,
         "mesh_peers":local_peers()
-    })
+    });
+    #[cfg(feature = "flash-npu")]
+    {
+        let layers = usize::from(W4A8_LAYERS.load(Ordering::Relaxed));
+        let total = qwen4exp::qwen4_experts::LAYERS;
+        if layers <= total {
+            let mut status = status;
+            status["w4a8_layers"] = layers.into();
+            status["total_layers"] = total.into();
+            status["cpu_tail_layers"] = (total - layers).into();
+            return status;
+        }
+    }
+    status
 }
 
 #[test]

@@ -598,6 +598,8 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
     if (op == OXN_OP_MOE_FFN) {
         if (na != OXN_MOE_NARGS) return fail(NULL, err, errlen, "moe ffn needs fourteen arguments");
         uint32_t detail = 0;
+        if (a[11] == OXN_MOE_W_W4A8_GROUPED && !(h->s[si].caps2 & OXN_CAP2_MOE_W4A8_GROUPED))
+            return fail(NULL, err, errlen, "missing grouped W4A8 capability");
         int lc = oxn_moe_ffn_check(a, h->s[si].sv, h->s[si].vtcm, &detail);
         if (lc) return fail(NULL, err, errlen, "moe ffn local bounds rc 0x%x detail %u", (unsigned) lc, detail);
         if (h->s[si].bufs[a[4]].borrowed_readonly) return fail(NULL, err, errlen, "moe output is read-only weight slot");
@@ -766,6 +768,8 @@ static int validate_cmd(struct oxn_host * h, int si, uint32_t op, const uint32_t
                     y_slot = sub->a[4];
                     break;
                 case OXN_OP_MOE_FFN:
+                    if (sub->a[11] == OXN_MOE_W_W4A8_GROUPED && !(h->s[si].caps2 & OXN_CAP2_MOE_W4A8_GROUPED))
+                        return fail(NULL, err, errlen, "BATCH: missing grouped W4A8 capability");
                     sc = oxn_moe_ffn_check(sub->a, h->s[si].sv, h->s[si].vtcm, &sd);
                     y_slot = sub->a[4];
                     break;

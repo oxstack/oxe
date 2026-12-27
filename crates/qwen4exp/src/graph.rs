@@ -368,7 +368,7 @@ kernel_decls! {
     fn fg_selftest_tok_embd(nth: c_int) -> c_int;
     fn fg_model_mark_npu(m: *mut FgModel, name: *const c_char) -> c_int;
     fn fg_ctx_set_npu_mm_fn(c: *mut FgCtx, f: Option<NpuMmFn>, ud: *mut c_void, min_tokens: c_int);
-    fn fg_ctx_set_npu_verify_min_tokens(c: *mut FgCtx, min_tokens: c_int, routed: c_int);
+    fn fg_ctx_set_npu_verify_layers(c: *mut FgCtx, min_tokens: c_int, routed: u64);
     fn fg_ctx_set_npu_limits(c: *mut FgCtx, max_act_bytes: usize, max_out_bytes: usize);
     fn fg_ctx_set_npu_hc_mix_fn(c: *mut FgCtx, f: Option<NpuHcMixFn>, ud: *mut c_void);
     fn fg_ctx_set_npu_hc_chain_fn(c: *mut FgCtx, f: Option<NpuHcChainFn>, ud: *mut c_void);
@@ -2736,10 +2736,12 @@ impl GraphCtx {
 
     /// Enable routed W4A8 overlap when the attached expert executor has W4A8 mirrors.
     pub fn set_npu_verify(&mut self, min_tokens: usize, routed: bool) {
-        // SAFETY: valid context; scalar threshold and mode update.
-        unsafe {
-            fg_ctx_set_npu_verify_min_tokens(self.c, min_tokens as c_int, c_int::from(routed))
-        }
+        self.set_npu_verify_layers(min_tokens, if routed { u64::MAX } else { 0 });
+    }
+
+    pub fn set_npu_verify_layers(&mut self, min_tokens: usize, routed: u64) {
+        // SAFETY: valid context, scalar threshold and layer mask only.
+        unsafe { fg_ctx_set_npu_verify_layers(self.c, min_tokens.try_into().unwrap_or(0), routed) }
     }
     /// Set the NPU activation and output staging buffer size limits (bytes) used to guard dispatch.
     pub fn set_npu_limits(&mut self, max_act_bytes: usize, max_out_bytes: usize) {
