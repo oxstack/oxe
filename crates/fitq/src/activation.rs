@@ -53,10 +53,10 @@ impl Activation128 {
         Ok(())
     }
     pub fn prepare(x: &[f32; 128], signs: Option<&[u8; 16]>) -> Result<Self> {
-        check(
-            x.iter()
-                .all(|v| v.is_finite() && v.abs() <= f32::MAX / 256.),
-        )?;
+        // Unsigned magnitude bits order finite f32 values, then infinity
+        // and every NaN. A single vectorizable maximum avoids 128 branches.
+        let peak = x.iter().map(|v| v.abs().to_bits()).max().unwrap();
+        check(peak <= (f32::MAX / 256.).to_bits())?;
         #[cfg(target_arch = "aarch64")]
         {
             unsafe extern "C" {

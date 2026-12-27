@@ -883,13 +883,33 @@ mod tests {
     }
 }
 
-/// Keep the caller on the same core in both pools. Leave CPU 0 for
-/// interrupts during decode, using it last when filling the prefill team.
+/// Limit measured FITQ dispatch choices to this Oryon device-tree ID.
+pub fn calibrated_x_elite() -> bool {
+    static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MATCH.get_or_init(|| {
+        cfg!(all(target_arch = "aarch64", target_os = "linux"))
+            && super::read_device_tree_compatible()
+                .is_some_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100"))
+    })
+}
+
+/// Keep the caller on the same core in both pools. CPU 0 is last.
+/// Only the full X Elite team measured faster including that core.
 pub fn fitq_pools(
     data: &[CpuData],
     allowed: &[usize],
     decode: Option<usize>,
     batch: Option<usize>,
+) -> Result<(Vec<usize>, Vec<usize>), PlacementError> {
+    fitq_pool_layout(data, allowed, decode, batch, calibrated_x_elite())
+}
+
+fn fitq_pool_layout(
+    data: &[CpuData],
+    allowed: &[usize],
+    decode: Option<usize>,
+    batch: Option<usize>,
+    elite: bool,
 ) -> Result<(Vec<usize>, Vec<usize>), PlacementError> {
     let available = data.iter().filter(|c| c.online && allowed.contains(&c.id));
     let peak = available.clone().filter_map(|c| c.capacity).max();
@@ -899,9 +919,13 @@ pub fn fitq_pools(
         .collect();
     let mut cores = select(data, None, Some(&eligible), 64)?.cpus;
     cores.sort_by_key(|&id| id == 0);
-    let quiet = cores.iter().filter(|&&id| id != 0).count().clamp(1, 11);
+    let default = if elite && cores.len() == 12 && cores.contains(&0) {
+        12
+    } else {
+        cores.iter().filter(|&&id| id != 0).count().clamp(1, 11)
+    };
     let mut dec = cores.clone();
-    dec.truncate(decode.unwrap_or(quiet).max(1));
+    dec.truncate(decode.unwrap_or(default).max(1));
     cores.truncate(batch.unwrap_or(64).max(1));
     Ok((dec, cores))
 }
@@ -919,7 +943,19 @@ fn fitq_capacity_pools() {
                 l2_cluster: Some(id / 4),
             })
             .collect();
-        let (d, p) = fitq_pools(&data, &ids, None, None).unwrap();
+        let (d, p) = fitq_pool_layout(&data, &ids, None, None, false).unwrap();
+        if n == 12 {
+            let (full, batch) = fitq_pool_layout(&data, &ids, None, None, true).unwrap();
+            assert_eq!(full, batch);
+            assert_eq!(full.len(), 12);
+            assert_eq!(full.last(), Some(&0));
+            let (short, batch) = fitq_pool_layout(&data, &ids, Some(8), Some(10), true).unwrap();
+            assert_eq!(short, full[..8]);
+            assert_eq!(batch, full[..10]);
+            let (masked, _) = fitq_pool_layout(&data, &ids[..11], None, None, true).unwrap();
+            assert_eq!(masked.len(), 10);
+            assert!(!masked.contains(&0));
+        }
         assert_eq!((d.len(), p.len()), (width, n - first));
         assert!(!d.contains(&0));
         assert_eq!(d, p[..width]);

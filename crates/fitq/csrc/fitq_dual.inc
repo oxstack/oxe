@@ -3,11 +3,31 @@
 // overwrite v0..7 and both banks, but preserves constants and v31.
 Lleft:  .long 8,16,24,32
 Lright: .long -24,-16,-8,0
-Lshort: .long -8,-16,-24,-32
-Lprev:  .long 24,16,8,0
-
-.macro dual_windows b,width,f
-.if \b == 12
+// Four little-endian 24-bit windows in three packed words. Each
+// fourth byte maps outside the table, zeroing the high byte.
+Lshort_bytes: .byte 1,2,3,255,6,7,0,255,11,4,5,255,8,9,10,255
+// Each 8-bit step splices the previous word's low bytes with
+// the current high bytes. Two-register TBL also handles lane zero.
+Ltbl0: .byte 19,12,13,14,23,16,17,18,27,20,21,22,31,24,25,26
+Ltbl1: .byte 18,19,12,13,22,23,16,17,26,27,20,21,30,31,24,25
+Ltbl2: .byte 17,18,19,12,21,22,23,16,25,26,27,20,29,30,31,24
+.macro dual_windows b,width,q,f
+.if \b == 8 && (\f == 2 || \q == 4)
+ ldp q1,q2,[x0],32
+ tbl v16.16b,{v0.16b,v1.16b},v29.16b
+ tbl v20.16b,{v1.16b,v2.16b},v29.16b
+.if \f == 2
+ tbl v17.16b,{v0.16b,v1.16b},v28.16b
+ tbl v21.16b,{v1.16b,v2.16b},v28.16b
+.else
+ tbl v17.16b,{v0.16b,v1.16b},v30.16b
+ tbl v21.16b,{v1.16b,v2.16b},v30.16b
+.endif
+ tbl v18.16b,{v0.16b,v1.16b},v31.16b
+ tbl v22.16b,{v1.16b,v2.16b},v31.16b
+ mov v19.16b,v1.16b
+ mov v23.16b,v2.16b
+.elseif \b == 12
  wide_windows 16,17,18,19
  wide_windows 20,21,22,23
  movi v7.4s,#17
@@ -48,16 +68,8 @@ Lprev:  .long 24,16,8,0
  ldur q1,[x0,#12]
 .endif
  add x0,x0,#24
- ext v2.16b,v0.16b,v0.16b,#12
- ext v3.16b,v1.16b,v1.16b,#12
- ushl v19.4s,v0.4s,v28.4s
- ushl v23.4s,v1.4s,v28.4s
- ushl v2.4s,v2.4s,v29.4s
- ushl v3.4s,v3.4s,v29.4s
- orr v19.16b,v19.16b,v2.16b
- orr v23.16b,v23.16b,v3.16b
- bic v19.4s,#255,lsl #24
- bic v23.4s,#255,lsl #24
+ tbl v19.16b,{v0.16b},v28.16b
+ tbl v23.16b,{v1.16b},v28.16b
 .else
  ldp q19,q23,[x0],32
 .endif
@@ -170,7 +182,7 @@ Lprev:  .long 24,16,8,0
  shl v1.16b,v\c\().16b,#1
  add v\a\().16b,v\a\().16b,v0.16b
  add v\c\().16b,v\c\().16b,v1.16b
-.else
+.elseif \q != 4
  mul v\a\().16b,v\a\().16b,v28.16b
  mul v\c\().16b,v\c\().16b,v28.16b
 .endif
@@ -181,10 +193,19 @@ Lprev:  .long 24,16,8,0
  ushr v0.16b,v\fa\().16b,#4
  ushr v1.16b,v\fc\().16b,#4
 .endif
+.if \q == 4
+ shl v0.16b,v0.16b,#2
+ shl v1.16b,v1.16b,#2
+ mla v0.16b,v\a\().16b,v28.16b
+ mla v1.16b,v\c\().16b,v28.16b
+ sub v\a\().16b,v0.16b,v27.16b
+ sub v\c\().16b,v1.16b,v27.16b
+.else
  mla v\a\().16b,v0.16b,v30.16b
  mla v\c\().16b,v1.16b,v30.16b
  sub v\a\().16b,v\a\().16b,v27.16b
  sub v\c\().16b,v\c\().16b,v27.16b
+.endif
 .elseif \f == 2
 .if \p == 3
  // Fold the last fine shift into the byte addition.
@@ -226,6 +247,25 @@ Lprev:  .long 24,16,8,0
 .endif
 .endm
 
+.macro dual_decode b,width,q,f
+ dual_windows \b,\width,\q,\f
+ dual_phase \b,\q,\f,16,20,0,4,6
+ dual_phase \b,\q,\f,17,21,1,4,6
+ dual_phase \b,\q,\f,18,22,2,5,7
+ dual_phase \b,\q,\f,19,23,3,5,7
+#ifdef PACKED_MM
+ // Use the previous pair's dead low register to avoid four moves.
+ zip1 v7.4s,v16.4s,v17.4s
+ zip2 v17.4s,v16.4s,v17.4s
+ zip1 v16.4s,v18.4s,v19.4s
+ zip2 v19.4s,v18.4s,v19.4s
+ zip1 v18.4s,v20.4s,v21.4s
+ zip2 v21.4s,v20.4s,v21.4s
+ zip1 v20.4s,v22.4s,v23.4s
+ zip2 v23.4s,v22.4s,v23.4s
+#endif
+.endm
+
 .macro dual_kernel label,b,width,q,f,copies=1
 \label\()_init:
 .if \q == 0
@@ -250,13 +290,18 @@ Lprev:  .long 24,16,8,0
  ldr q28,Lleft
  ldr q29,Lright
 .elseif \b == 6
- ldr q28,Lshort
- ldr q29,Lprev
+ ldr q28,Lshort_bytes
+.elseif \b == 8 && (\f == 2 || \q == 4)
+ ldr q29,Ltbl0
+ ldr q31,Ltbl2
+.if \f == 2
+ ldr q28,Ltbl1
+.endif
 .endif
 .if \f == 4
 .if \q == 4
  movi v28.16b,#3
- movi v30.16b,#4
+ ldr q30,Ltbl1
  movi v27.16b,#120
 .elseif \b == 6
  movi v30.16b,#4
@@ -281,6 +326,8 @@ Lprev:  .long 24,16,8,0
  add x6,x0,#(8*\b)
 .if \b == 12
  ldur d31,[x6,#-8]
+.elseif \b == 8 && (\f == 2 || \q == 4)
+ ldur q0,[x6,#-16]
 .else
  ldur q31,[x6,#-16]
 .endif
@@ -289,28 +336,16 @@ Lprev:  .long 24,16,8,0
 .endif
 1:
  .rept \copies
- dual_windows \b,\width,\f
- dual_phase \b,\q,\f,16,20,0,4,6
- dual_phase \b,\q,\f,17,21,1,4,6
- dual_phase \b,\q,\f,18,22,2,5,7
- dual_phase \b,\q,\f,19,23,3,5,7
+ dual_decode \b,\width,\q,\f
  adr x15,2f
  mov x8,x1
  mov x9,x2
-#ifdef PACKED_MM
- // Use the previous pair's dead low register to avoid four moves.
- zip1 v7.4s,v16.4s,v17.4s
- zip2 v17.4s,v16.4s,v17.4s
- zip1 v16.4s,v18.4s,v19.4s
- zip2 v19.4s,v18.4s,v19.4s
- zip1 v18.4s,v20.4s,v21.4s
- zip2 v21.4s,v20.4s,v21.4s
- zip1 v20.4s,v22.4s,v23.4s
- zip2 v23.4s,v22.4s,v23.4s
-#endif
  br x14
 2:
  add x2,x2,#32
+.if \b == 8 && (\f == 2 || \q == 4)
+ ldur q0,[x0,#-16]
+.endif
  .endr
 .if \copies == 1
  subs w4,w4,#1

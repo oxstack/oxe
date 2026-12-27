@@ -351,6 +351,44 @@ thread_local! {
     static GROUP: std::cell::RefCell<[Vec<fitq::activation::Activation128>; 2]> = Default::default();
 }
 
+// The lifetime of a group is the immutable input slice of this call.
+// Compare the table contents too, since separate mapped shards may hold
+// identical signs at different addresses. Never cache by a reused x pointer.
+fn same_rotation(a: &Matrix<'_>, b: &Matrix<'_>) -> bool {
+    a.plan.k == b.plan.k
+        && a.desc.rot_in == b.desc.rot_in
+        && (std::ptr::eq(a.signs, b.signs) || a.signs == b.signs)
+}
+
+fn project_pair(
+    exec: &mut Executor<'_, '_>,
+    x: &[f32],
+    [left, right]: [&Linear<'_>; 2],
+    [y, z]: [&mut Vec<f32>; 2],
+) -> Result<()> {
+    if let (Executor::Cpu | Executor::CpuTeam(_), Weight::Packed(a), Weight::Packed(b)) =
+        (&*exec, &left.weight, &right.weight)
+    {
+        if !a.on_metal() && !b.on_metal() && same_rotation(a, b) {
+            let _timer = Timer::start(3);
+            thread_local! {
+                static INPUT: std::cell::RefCell<Vec<fitq::activation::Activation128>> =
+                    const { std::cell::RefCell::new(Vec::new()) };
+            }
+            return INPUT.with_borrow_mut(|input| {
+                crate::fitq_experts::prepare_team(exec.team(), a, x, input)?;
+                let t = x.len() / a.plan.k;
+                y.resize(t * left.n, 0.);
+                z.resize(t * right.n, 0.);
+                exec.dense_prepared(a, input, t, y)?;
+                exec.dense_prepared(b, input, t, z)
+            });
+        }
+    }
+    left.run_into(exec, x, y)?;
+    right.run_into(exec, x, z)
+}
+
 /// One activation per input block, one pool join for all four projections.
 /// Charge the entire mixed GDN group (including both BF16 gates) to packed.
 fn project_group(
@@ -441,7 +479,7 @@ fn project_group(
             && layers.iter().all(|l| {
                 l.k == k
                     && match &l.weight {
-                        Weight::Packed(m) => m.signs == first.signs && m.plan.n.is_multiple_of(128),
+                        Weight::Packed(m) => !m.on_metal() && m.plan.n.is_multiple_of(128),
                         Weight::Panels(_) => l.n <= 128,
                         _ => false,
                     }
@@ -454,13 +492,23 @@ fn project_group(
             #[derive(Default)]
             struct GroupScratch {
                 jobs: Vec<(usize, usize)>,
-                a: Vec<fitq::activation::Activation128>,
+                a: [Vec<fitq::activation::Activation128>; 4],
                 tmp: Vec<f32>,
             }
             thread_local! {static GROUP_JOBS: std::cell::RefCell<GroupScratch> = Default::default();}
             return GROUP_JOBS.with_borrow_mut(|GroupScratch { jobs, a, tmp }| {
                 jobs.clear();
+                let mut group = [0; 4];
                 for (i, l) in layers.iter().enumerate() {
+                    if let Weight::Packed(m) = &l.weight {
+                        group[i] = layers[..i]
+                            .iter()
+                            .position(|prev| match &prev.weight {
+                                Weight::Packed(p) => same_rotation(m, p),
+                                _ => false,
+                            })
+                            .unwrap_or(i);
+                    }
                     dst[i].resize(l.n * t, 0.);
                     for start in (0..l.n).step_by(tile) {
                         jobs.push((i, start));
@@ -469,14 +517,21 @@ fn project_group(
 
                 for (batch, src) in x.chunks(16 * k).enumerate() {
                     let count = src.len() / k;
-                    crate::fitq_experts::prepare_into(first, src, a)?;
+                    for (i, l) in layers.iter().enumerate() {
+                        if let Weight::Packed(m) = &l.weight {
+                            if group[i] == i {
+                                crate::fitq_experts::prepare_into(m, src, &mut a[i])?;
+                            }
+                        }
+                    }
                     tmp.resize(jobs.len() * count * tile, 0.);
                     crate::fitq_experts::steal(team, tmp, count * tile, |idx, out| {
                         let (i, start) = jobs[idx];
                         let l = layers[i];
                         match &l.weight {
                             Weight::Packed(m) => {
-                                m.tile(start, a, count, &mut out[..count * tile.min(l.n - start)])
+                                let width = tile.min(l.n - start);
+                                m.tile(start, &a[group[i]], count, &mut out[..count * width])
                             }
                             Weight::Panels(p) => {
                                 p.columns(src, k, 0, l.n, &mut out[..count * l.n]);
@@ -623,7 +678,135 @@ impl<'a> Mix<'a> {
         };
         Ok((lo, inject))
     }
+    /// One dispatch for the CPU hyperconnection. The two dependencies are
+    /// internal team barriers. Each up job consumes all four streams in
+    /// order and immediately folds its sigmoid gates into a compact tile.
+    #[cfg(target_arch = "aarch64")]
+    fn mix_team(
+        &self,
+        team: &crate::fitq_experts::CpuTeam<'_>,
+        x: &[f32],
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        use crate::fitq_experts::Parts;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (Weight::Panels(down), Weight::Panels(up)) = (&self.down.weight, &self.up.weight)
+        else {
+            return None;
+        };
+        const D: usize = 2048;
+        const H: usize = 4 * D;
+        const R: usize = 256;
+        let t = x.len() / H;
+        if !(1..=8).contains(&t)
+            || x.len() != t * H
+            || self.norm.len() != H
+            || (self.down.k, self.down.n, self.up.k, self.up.n) != (H, R, R, H)
+        {
+            return None;
+        }
+        let inject = match &self.inject {
+            Some(Linear {
+                weight: Weight::Exact(w),
+                k: H,
+                n: 4,
+                ..
+            }) => Some(w),
+            None => None,
+            _ => return None,
+        };
+        let _timer = Timer::start(2);
+        thread_local! {
+            static TILE: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        Some(MIX.with_borrow_mut(|[xn, _, out, tmp, low]| {
+            xn.resize(H * t, 0.);
+            low.resize(R * t, 0.);
+            out.resize(D * t, 0.);
+            tmp.resize(if inject.is_some() { 4 * t } else { 0 }, 0.);
+            let norm = Parts(xn.as_mut_ptr());
+            let rank = Parts(low.as_mut_ptr());
+            let dst = Parts(out.as_mut_ptr());
+            let inj = Parts(tmp.as_mut_ptr());
+            let next = AtomicUsize::new(0);
+            team.pool.run(|ctx| {
+                for i in (ctx.tid..4 * t).step_by(ctx.nthreads) {
+                    // SAFETY: each stream belongs to one tid through barrier 1.
+                    let row = unsafe { std::slice::from_raw_parts_mut(norm.ptr().add(i * D), D) };
+                    row.copy_from_slice(&x[i * D..][..D]);
+                    rms(row, &self.norm[i % 4 * D..][..D]);
+                }
+                ctx.short_phase_barrier();
+                // SAFETY: all H*t values were published at barrier 1 and
+                // remain immutable until the pool joins.
+                let normalized = unsafe { std::slice::from_raw_parts(norm.ptr(), H * t) };
+                TILE.with_borrow_mut(|tile| {
+                    let width = if t == 1 { 32 } else { 8 };
+                    tile.resize(width * t, 0.);
+                    loop {
+                        let job = next.fetch_add(1, Ordering::Relaxed);
+                        if job == 0 {
+                            if let Some(w) = inject {
+                                // SAFETY: only job zero writes these 4*t values.
+                                let y = unsafe { std::slice::from_raw_parts_mut(inj.ptr(), 4 * t) };
+                                w.columns(normalized, H, 0, 4, y);
+                            }
+                            continue;
+                        }
+                        let start = (job - 1) * width;
+                        if start >= R {
+                            break;
+                        }
+                        down.columns(normalized, H, start, width, tile);
+                        for (r, src) in tile.chunks_exact(width).enumerate() {
+                            // SAFETY: unique jobs tile the rank dimension of
+                            // every row. All writes precede barrier 2.
+                            let y = unsafe {
+                                std::slice::from_raw_parts_mut(rank.ptr().add(r * R + start), width)
+                            };
+                            for (d, v) in y.iter_mut().zip(src) {
+                                *d = silu(*v * 0.25);
+                            }
+                        }
+                    }
+                    ctx.short_phase_barrier();
+                    // SAFETY: barrier 2 publishes the complete rank tensor.
+                    let z = unsafe { std::slice::from_raw_parts(rank.ptr(), R * t) };
+                    let boundary = |i| D / width * i / ctx.nthreads * width;
+                    let start = boundary(ctx.tid);
+                    let len = boundary(ctx.tid + 1) - start;
+                    if len == 0 {
+                        return;
+                    }
+                    tile.resize(len * t, 0.);
+                    for stream in 0..4 {
+                        up.columns(z, R, stream * D + start, len, tile);
+                        for (r, g) in tile.chunks_exact(len).enumerate() {
+                            // SAFETY: boundaries partition D at full panel
+                            // multiples. No other worker touches this span.
+                            let y = unsafe {
+                                std::slice::from_raw_parts_mut(dst.ptr().add(r * D + start), len)
+                            };
+                            if stream == 0 {
+                                y.fill(0.);
+                            }
+                            let a = &normalized[r * H + stream * D + start..][..len];
+                            for ((v, &a), &b) in y.iter_mut().zip(a).zip(g) {
+                                *v += a * sigmoid(b) * 0.25;
+                            }
+                        }
+                    }
+                });
+            });
+            (std::mem::take(out), std::mem::take(tmp))
+        }))
+    }
     fn mix(&self, exec: &mut Executor<'_, '_>, x: &[f32]) -> Result<(Vec<f32>, Vec<f32>)> {
+        #[cfg(target_arch = "aarch64")]
+        if let Executor::CpuTeam(team) = exec {
+            if let Some(result) = self.mix_team(team, x) {
+                return Ok(result);
+            }
+        }
         let d = self.norm.len() / 4;
         MIX.with_borrow_mut(|[xn, gate, out, tmp, low]| {
             xn.resize(x.len(), 0.);
@@ -1310,8 +1493,7 @@ impl<'a> Ple<'a> {
         let _timer = Timer::start(5);
         let d = self.cn.len() / 4;
         let [emb, key, val, query] = &mut self.scratch;
-        self.key.run_into(exec, emb, key)?;
-        self.value.run_into(exec, emb, val)?;
+        project_pair(exec, emb, [&self.key, &self.value], [key, val])?;
         query.clear();
         query.extend_from_slice(hidden);
         grouped(key, &self.kn, d);
@@ -1508,8 +1690,7 @@ impl<'a> Layer<'a> {
             )))]
             let overlapped = false;
             if !overlapped {
-                self.router.run_into(exec, &f, logits)?;
-                self.shared_gate.run_into(exec, &f, gates)?;
+                project_pair(exec, &f, [&self.router, &self.shared_gate], [logits, gates])?;
             }
             let routes = &mut self.routes;
             routes.clear();
@@ -1574,11 +1755,12 @@ impl<'a> Layer<'a> {
                     *a += scale * b;
                 }
             } else if let Some([gate, up, down]) = shared {
-                let mut z = gate.run(exec, &f)?;
-                for (a, b) in z.iter_mut().zip(up.run(exec, &f)?) {
+                project_pair(exec, &f, [gate, up], [shared_z, shared_out])?;
+                for (a, b) in shared_z.iter_mut().zip(shared_out.iter()) {
                     *a = silu(*a) * b
                 }
-                for (i, (a, b)) in y.iter_mut().zip(down.run(exec, &z)?).enumerate() {
+                down.run_into(exec, shared_z, shared_out)?;
+                for (i, (a, b)) in y.iter_mut().zip(shared_out.iter()).enumerate() {
                     *a += sigmoid(gates[i / self.s.d]) * b
                 }
             }
@@ -3013,3 +3195,206 @@ impl<'a> FitqQwen4Engine<'a> {
 pub mod testkit;
 #[cfg(all(test, target_arch = "aarch64"))]
 mod tests;
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+fn oryon_bf16() -> Vec<u8> {
+    (0..8192 * 256usize)
+        .flat_map(|i| {
+            half::bf16::from_f32(((i * 13 + i / 7) % 65) as f32 / 2048. - 0.015625).to_le_bytes()
+        })
+        .collect::<Vec<_>>()
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+fn oryon_mix(bf: &[u8]) -> Mix<'_> {
+    let linear = |k, n| Linear {
+        #[cfg(feature = "npu-prefill")]
+        panel: None,
+        #[cfg(feature = "npu-prefill")]
+        decode_panel: None,
+        k,
+        n,
+        weight: Weight::Panels(
+            exact::Panels::new(
+                &Exact {
+                    bytes: bf,
+                    dtype: "BF16",
+                    width: 2,
+                },
+                k,
+            )
+            .unwrap(),
+        ),
+    };
+    Mix {
+        norm: vec![1.; 8192],
+        down: linear(8192, 256),
+        up: linear(256, 8192),
+        inject: Some(Linear {
+            #[cfg(feature = "npu-prefill")]
+            panel: None,
+            #[cfg(feature = "npu-prefill")]
+            decode_panel: None,
+            k: 8192,
+            n: 4,
+            weight: Weight::Exact(Exact {
+                bytes: &bf[..4 * 8192 * 2],
+                dtype: "BF16",
+                width: 2,
+            }),
+        }),
+    }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn fitq_mix_matches_serial() -> Result<()> {
+    let ids = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(
+        &ids[..ids.len().min(5)],
+        std::time::Duration::from_micros(50),
+    )?;
+    let team = crate::fitq_experts::CpuTeam::for_test(&pool);
+    let bf = oryon_bf16();
+    let mix = oryon_mix(&bf);
+    for t in 1..=8 {
+        let x: Vec<_> = (0..8192 * t)
+            .map(|i| ((i * 27 % 103) as f32 - 51.) / 61.)
+            .collect();
+        let expected = mix.mix(&mut Executor::Cpu, &x)?;
+        let actual = mix.mix(&mut Executor::CpuTeam(&team), &x)?;
+        assert_eq!(
+            bytemuck::cast_slice::<_, u32>(&actual.0),
+            bytemuck::cast_slice::<_, u32>(&expected.0)
+        );
+        assert_eq!(
+            bytemuck::cast_slice::<_, u32>(&actual.1),
+            bytemuck::cast_slice::<_, u32>(&expected.1)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+#[ignore = "40-layer physical X Elite CPU microbench, release only, 2 GiB"]
+fn fitq_oryon_trunk() -> Result<()> {
+    use crate::fitq_experts::{oryon_fixture, CpuTeam};
+    use sched::placement::{fitq_pools, read_cpu_tree};
+    use std::time::{Duration, Instant};
+    let data = read_cpu_tree(std::path::Path::new("/sys/devices/system/cpu"))?;
+    let allowed = sched::online_allowed_cpus();
+    let weights: Vec<u8> = (0..1344usize << 20)
+        .map(|i| (73 * i + i / 111 + i / 8192) as u8)
+        .collect();
+    let (mut experts, trunk) = oryon_fixture(&weights);
+    let bf = oryon_bf16();
+    let mixes: Vec<_> = (0..40).map(|_| oryon_mix(&bf)).collect();
+    for cores in [8, 10, 11, 12, 12, 11, 10, 8] {
+        let (ids, _) = fitq_pools(&data, &allowed, Some(cores), None).unwrap();
+        assert_eq!(ids.len(), cores);
+        let pool = sched::Pool::new(&ids, Duration::from_millis(2))?;
+        let team = CpuTeam::new(&pool)?;
+        let mut exec = Executor::CpuTeam(&team);
+        println!("cores {ids:?}");
+        for t in [1, 4, 6, 8] {
+            let routes: Vec<[Route; 9]> = (0..t)
+                .map(|i| {
+                    std::array::from_fn(|j| Route {
+                        expert: if j == 8 { 16 } else { (i * 2 + j) % 16 },
+                        weight: (j + 1) as f32 / 45.,
+                    })
+                })
+                .collect();
+            let slices: Vec<_> = routes.iter().map(|r| r.as_slice()).collect();
+            let mut x = vec![0.; t * 8192];
+            let mut h = vec![0.; t * 4096];
+            let mut y = vec![0.; t * 2048];
+            for rep in 0..4 {
+                for (i, v) in x.iter_mut().enumerate() {
+                    *v = ((i * 71 % 137) as f32 - 68.) / 73.;
+                }
+                let start = Instant::now();
+                for (l, (mix, w)) in mixes.iter().zip(&trunk).enumerate() {
+                    let (mut f, inject) = mix.mix(&mut exec, &x)?;
+                    exec.dense(w, &f, &mut h)?;
+                    for (a, b) in f
+                        .as_chunks_mut::<2048>()
+                        .0
+                        .iter_mut()
+                        .zip(h.as_chunks::<4096>().0.iter())
+                    {
+                        for (v, r) in a.iter_mut().zip(b) {
+                            *v += r;
+                        }
+                    }
+                    experts.forward(&mut exec, l, &f, &slices, &mut y)?;
+                    combine(&exec, &mut x, &y, &inject)?;
+                }
+                let ns = start.elapsed().as_nanos();
+                assert!(x.iter().all(|v| v.is_finite()));
+                if rep != 0 {
+                    println!(
+                        "trunk {cores} {t} {ns} {:x}",
+                        crc32fast::hash(bytemuck::cast_slice(&x))
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn fitq_rotation_groups_match_independent_projections() -> Result<()> {
+    use crate::fitq_experts::{CpuTeam, MatrixFixture};
+    use fitq::code::CodeId;
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(
+        &cpus[..cpus.len().min(3)],
+        std::time::Duration::from_micros(50),
+    )?;
+    let team = CpuTeam::for_test(&pool);
+    let mut exec = Executor::CpuTeam(&team);
+    let fixture = MatrixFixture::new();
+    let layers = [CodeId::Fq3p5, CodeId::Fq4, CodeId::Fq6, CodeId::Fq2];
+    let layers: [_; 4] = std::array::from_fn(|i| {
+        let mut m = fixture.matrix(layers[i], 256, 768);
+        if i % 2 == 1 {
+            m.signs = &[0xa6; 32];
+        }
+        Linear {
+            #[cfg(feature = "npu-prefill")]
+            panel: None,
+            #[cfg(feature = "npu-prefill")]
+            decode_panel: None,
+            weight: Weight::Packed(Box::new(m)),
+            k: 256,
+            n: 768,
+        }
+    });
+    let mut y: [Vec<f32>; 4] = Default::default();
+    for t in [1, 8, 17] {
+        let x: Vec<_> = (0..t * 256)
+            .map(|i| ((i * 37 % 151) as f32 - 75.) / 59.)
+            .collect();
+        let expected = layers
+            .each_ref()
+            .map(|l| l.run(&mut Executor::Cpu, &x).unwrap());
+        project_group(&mut exec, &x, layers.each_ref(), y.each_mut())?;
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        for (out, want) in y.iter().zip(&expected) {
+            assert_eq!(bits(out), bits(want));
+        }
+        let [a, b, _, _] = &mut y;
+        for i in [2, 1] {
+            a.fill(f32::NAN);
+            b.fill(f32::NAN);
+            project_pair(&mut exec, &x, [&layers[0], &layers[i]], [a, b])?;
+            assert_eq!(bits(a), bits(&expected[0]));
+            assert_eq!(bits(b), bits(&expected[i]));
+        }
+    }
+    Ok(())
+}

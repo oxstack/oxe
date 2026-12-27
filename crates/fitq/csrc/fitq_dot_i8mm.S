@@ -165,6 +165,94 @@ Linit_offsets:
 #else
 #define STRIP fitq_strip_i8mm
 #endif
+// Keep four zipped activation pairs live, including a duplicated
+// final token for an odd width. Neither matrix reloads the A8 phase.
+.macro load_pair a,b,n
+ ldr q0,[x1],136
+ .if \n > 1
+ ldr q1,[x1],136
+ .else
+ mov v1.16b,v0.16b
+ .endif
+ zip1 v\a\().2d,v0.2d,v1.2d
+ zip2 v\b\().2d,v0.2d,v1.2d
+.endm
+.macro load_rows n
+ load_pair 8,9,\n
+ .if \n > 2
+ load_pair 10,11,(\n-2)
+ .endif
+ .if \n > 4
+ load_pair 12,13,(\n-4)
+ .endif
+ .if \n > 6
+ load_pair 14,15,(\n-6)
+ .endif
+.endm
+// v7 is live weight data. v22 is free after the decoder's ZIPs.
+.macro mm_start n,init,a,b,c,d,off
+ .if \init
+ movi v\a\().4s,#0
+ movi v\b\().4s,#0
+ movi v\c\().4s,#0
+ movi v\d\().4s,#0
+ .elseif \n == 1
+ ldp q\a,q\c,[x9,#\off]
+ zip2 v\b\().4s,v\a\().4s,v\a\().4s
+ zip1 v\a\().4s,v\a\().4s,v\a\().4s
+ zip2 v\d\().4s,v\c\().4s,v\c\().4s
+ zip1 v\c\().4s,v\c\().4s,v\c\().4s
+ .else
+ ldp q\a,q\c,[x9,#\off]
+ ldp q\b,q\d,[x9,#(64+\off)]
+ .endif
+.endm
+.macro mm_end n,a,b,c,d,off
+ .if \n == 1
+ uzp1 v\a\().4s,v\a\().4s,v\b\().4s
+ uzp1 v\c\().4s,v\c\().4s,v\d\().4s
+ .else
+ stp q\b,q\d,[x9,#(64+\off)]
+ .endif
+ stp q\a,q\c,[x9,#\off]
+.endm
+.macro mm_low a,b,c,d,x
+ smmla v\a\().4s,v7.16b,v\x\().16b
+ smmla v\b\().4s,v17.16b,v\x\().16b
+ smmla v\c\().4s,v18.16b,v\x\().16b
+ smmla v\d\().4s,v21.16b,v\x\().16b
+.endm
+.macro mm_high a,b,c,d,x
+ smmla v\a\().4s,v16.16b,v\x\().16b
+ smmla v\b\().4s,v19.16b,v\x\().16b
+ smmla v\c\().4s,v20.16b,v\x\().16b
+ smmla v\d\().4s,v23.16b,v\x\().16b
+.endm
+.macro hot_mm_group n,init,a,b,c,d
+ mm_start \n,\init,0,1,2,3,0
+ .if \n > 2
+ mm_start (\n-2),\init,4,5,6,22,128
+ .endif
+ mm_low 0,1,2,3,\a
+ .if \n > 2
+ mm_low 4,5,6,22,\c
+ .endif
+ mm_high 0,1,2,3,\b
+ .if \n > 2
+ mm_high 4,5,6,22,\d
+ .endif
+ mm_end \n,0,1,2,3,0
+ .if \n > 2
+ mm_end (\n-2),4,5,6,22,128
+ .endif
+.endm
+.macro hot_dot n,init
+ hot_mm_group \n,\init,8,9,10,11
+ .if \n > 4
+ add x9,x9,#256
+ hot_mm_group (\n-4),\init,12,13,14,15
+ .endif
+.endm
 #include "fitq_strip.inc"
 
 // Stage one decoded 16 x 128 tile. Each bank is consumed once by
@@ -182,7 +270,7 @@ Lregister_tiles:
  adr x14,Lstage_bank
  mov x16,x23
  mov x25,#0
- add x12,sp,#2112
+ add x12,sp,#2048
  mov x13,x19
 Lreg_phase:
  mov x0,x13
@@ -192,7 +280,7 @@ Lreg_phase:
  add x25,x25,#16
  cmp x25,#128
  b.ne Lreg_phase
- add x12,sp,#2112
+ add x12,sp,#2048
  mov x11,#2
 Lreg_bank:
  mov x8,sp

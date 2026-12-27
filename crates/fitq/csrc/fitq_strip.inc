@@ -1,30 +1,40 @@
 // SPDX-License-Identifier: MIT
 // x0 weights, x1 activations, x2 output, x3 T, w4 codec, x5 K,
-// x6 Strip, x7 scratch (count*T rows of 16 i32). Private tile routines
+// x6 Strip, x7 scratch [K/128, count, T, 16] i32, followed by one
+// (scale/denom, sum*correction) pair per activation. Private tile routines
 // preserve x3, x5 and x16-x17. Resolve the codec just once per strip.
 .globl STRIP
 STRIP:
- stp x29,x30,[sp,#-128]!
+ stp x29,x30,[sp,#-160]!
  mov x29,sp
  stp x19,x20,[sp,#16]
  stp x21,x22,[sp,#32]
  stp x23,x24,[sp,#48]
  stp x25,x26,[sp,#64]
  stp x27,x28,[sp,#80]
-#ifdef PACKED_MM
- sub sp,sp,#2048
- // A single tile has no adjacent columns to amortize the phase walk.
- // Reserve the extra decoded tile and callee saves only in this case.
- ldr x8,[x6]
- cmp x8,#1
- ccmp x3,#8,#2,eq
- cset x12,ls
- str x12,[x29,#104]
- b.hi 1f
  stp d8,d9,[sp,#-64]!
  stp d10,d11,[sp,#16]
  stp d12,d13,[sp,#32]
  stp d14,d15,[sp,#48]
+ // The six input-major FQ codes can broadcast a phase to the entire
+ // strip (and its optional up matrix) without staging activations.
+ cmp w4,#8
+ ccmp w4,#4,#4,ne
+ cset x8,ls
+ cmp x3,#8
+ csel x8,x8,xzr,ls
+ str x8,[x29,#144]
+ ldr x9,[x6,#40]
+ str x9,[x29,#136]
+#ifdef PACKED_MM
+ sub sp,sp,#2048
+ ldr x9,[x6]
+ cmp x9,#1
+ ccmp x3,#8,#2,eq
+ cset x12,ls
+ bic x12,x12,x8
+ str x12,[x29,#104]
+ cbz x12,1f
  sub sp,sp,#2048
 1:
 #endif
@@ -46,25 +56,29 @@ STRIP:
 #endif
  ldrsw x14,[x8,x9,lsl #2]
  add x14,x8,x14
+ ldr x8,[x29,#144]
+ cbz x8,7f
+ adr x8,Lhot_offsets
+ add x8,x8,x3,lsl #3
+ ldp w14,w12,[x8]
+ add x14,x8,w14,sxtw
+ add x12,x8,w12,sxtw
+ b 8f
+7:
 #ifndef PACKED_MM
- // Fq3p5 ABI index 3. Other codecs retain their original frame.
  cmp w4,#3
  b.ne 8f
  cmp x3,#4
  b.lo 8f
- stp d8,d9,[sp,#-64]!
- stp d10,d11,[sp,#16]
- stp d12,d13,[sp,#32]
- stp d14,d15,[sp,#48]
  adr x14,Lfq_init
  adr x12,Lfq_add
-8:
 #endif
+8:
  stp x14,x12,[x29,#112]
  adr x27,Ldispatch
  ldrsw x8,[x27,w4,uxtw #2]
  add x27,x27,x8
- // Initialize v24..v30 once. The decoder, dot and correction loops
+ // Initialize the decoder constants once. The dot and correction loops
  // preserve these registers across all phases and K blocks.
  blr x27
  mov x27,x7
@@ -73,9 +87,49 @@ STRIP:
  scvtf s7,w8
  fmov s0,#1.0
  fdiv s7,s0,s7
- str s7,[x29,#96]
+ // Form the correction exactly once per activation. The integer
+ // numerator must be complete before SCVTF, with FMUL then FADD.
+ ldr w7,[x22,#36]
+ mul x9,x24,x3
+ ldr x10,[x22]
+ mul x10,x10,x9
+ add x11,x23,x10,lsl #6
+ str x23,[x29,#96]
+ str x11,[x29,#128]
+ mov x8,x20
+1:
+ ldp w10,w12,[x8,#128]
+ fmov s0,w10
+ mul w12,w12,w7
+ fmul s0,s0,s7
+ fmov w10,s0
+ stp w10,w12,[x11],8
+ add x8,x8,#136
+ subs x9,x9,#1
+ b.ne 1b
+ adr x11,Lhot_tile
+ adr x8,Lfq35
+ cmp x27,x8
+ adr x8,Lfast35_table
+ b.eq 2f
+ adr x8,Lfq4
+ cmp x27,x8
+ adr x8,Lfast4_table
+ b.eq 2f
+ adr x8,Lfq6
+ cmp x27,x8
+ b.ne 3f
+ adr x8,Lfast6_table
+2:
+ cmp x3,#8
+ b.hi 3f
+ ldrsw x11,[x8,x3,lsl #2]
+ add x11,x8,x11
+3:
 Lblock:
  ldp x14,x12,[x29,#112]
+ ldr x8,[x29,#144]
+ cbnz x8,Lhot_block
 #ifdef PACKED_MM
  ldr x13,[x29,#104]
  // Phase-major scratch, 16 tokens maximum. Walk each pair once.
@@ -180,146 +234,184 @@ Lplain_phase:
  subs x26,x26,#1
  b.ne Lplain_tile
  add x19,x19,#128
-Lcorrect:
-
- // Apply the exact integer centre correction before FP32 conversion.
- ldr x17,[x22,#24]
- ldp w6,w7,[x22,#32]
- dup v1.4s,w6
- ldr s7,[x29,#96]
- mov x28,x21
- // Sweep adjacent columns before moving to the next token pair.
- // Each scale and integer correction is computed just once per K block.
- mov x8,x20
- mov x10,x3
- mov x15,x23
-#ifdef PACKED_MM
- cmp x10,#2
- b.lo Lsingle_row
-Ltwo:
- ldr s0,[x8,#128]
- ldr s16,[x8,#264]
- ldr w11,[x8,#132]
- ldr w12,[x8,#268]
- mov x9,x28
- add x13,x28,x17
- fmul s0,s0,s7
- fmul s16,s16,s7
- mul w11,w11,w7
- mul w12,w12,w7
- dup v2.4s,w11
- dup v17.4s,w12
- ldr x26,[x22]
- mov x16,x15
-Lpair_column:
- .irp off,0,32
- ldp q3,q20,[x16,#\off]
- ldp q4,q21,[x16,#(64+\off)]
- ldp q18,q22,[x9,#\off]
- ldp q19,q23,[x13,#\off]
- uzp1 v5.4s,v3.4s,v4.4s
- uzp2 v6.4s,v3.4s,v4.4s
- uzp1 v3.4s,v20.4s,v21.4s
- uzp2 v4.4s,v20.4s,v21.4s
- mul v5.4s,v5.4s,v1.4s
- mul v6.4s,v6.4s,v1.4s
- mul v3.4s,v3.4s,v1.4s
- mul v4.4s,v4.4s,v1.4s
- add v5.4s,v5.4s,v2.4s
- add v6.4s,v6.4s,v17.4s
- add v3.4s,v3.4s,v2.4s
- add v4.4s,v4.4s,v17.4s
- scvtf v5.4s,v5.4s
- scvtf v6.4s,v6.4s
- scvtf v3.4s,v3.4s
- scvtf v4.4s,v4.4s
- fmul v5.4s,v5.4s,v0.s[0]
- fmul v6.4s,v6.4s,v16.s[0]
- fmul v3.4s,v3.4s,v0.s[0]
- fmul v4.4s,v4.4s,v16.s[0]
- fadd v18.4s,v18.4s,v5.4s
- fadd v19.4s,v19.4s,v6.4s
- fadd v22.4s,v22.4s,v3.4s
- fadd v23.4s,v23.4s,v4.4s
- stp q18,q22,[x9,#\off]
- stp q19,q23,[x13,#\off]
- .endr
- add x16,x16,x3,lsl #6
- add x9,x9,#64
- add x13,x13,#64
- subs x26,x26,#1
- b.ne Lpair_column
- add x15,x15,#128
- add x8,x8,#272
- add x28,x28,x17,lsl #1
- sub x10,x10,#2
- cmp x10,#2
- b.hs Ltwo
- cbz x10,Lnext_block
+ b Lcorrect
+// x13 is the optional second matrix cursor. x16 walks a single
+// contiguous panel, so the reduction sees [gate | up] for each row.
+Lhot_block:
+ mov x25,#0
+Lhot_phase:
+ add x1,x20,x25
+ adr x8,Lload_offsets
+ ldrsw x9,[x8,x3,lsl #2]
+ add x8,x8,x9
+ br x8
+Lloaded:
+ mov x16,x23
+ mov x28,x19
+ ldr x13,[x29,#136]
+ ldp x26,x17,[x22]
+ cbz x13,Lhot_start
+ lsr x26,x26,#1
+Lhot_start:
+ cbz x25,Lhot_tile
+ br x11
+.p2align 5
+Lhot_tile:
+#ifdef __linux__
+ prfm pldl1strm,[x28,#512]
+ prfm pldl1strm,[x28,#576]
 #endif
-Lsingle_row:
- mov x9,x28
- ldr x26,[x22]
- mov x16,x15
- ldr s0,[x8,#128]
- ldr w11,[x8,#132]
- fmul s0,s0,s7
- mul w11,w11,w7
- dup v2.4s,w11
-Lcolumn:
- .irp off,0,32
- ldp q3,q5,[x16,#\off]
- ldp q4,q6,[x9,#\off]
- mul v3.4s,v3.4s,v1.4s
- mul v5.4s,v5.4s,v1.4s
- add v3.4s,v3.4s,v2.4s
- add v5.4s,v5.4s,v2.4s
- scvtf v3.4s,v3.4s
- scvtf v5.4s,v5.4s
- fmul v3.4s,v3.4s,v0.s[0]
- fmul v5.4s,v5.4s,v0.s[0]
- fadd v4.4s,v4.4s,v3.4s
- fadd v6.4s,v6.4s,v5.4s
- stp q4,q6,[x9,#\off]
- .endr
- add x16,x16,x3,lsl #6
- add x9,x9,#64
- subs x26,x26,#1
- b.ne Lcolumn
- add x8,x8,#136
- add x15,x15,#64
+ mov x0,x28
+ mov x2,x16
+ blr x27
  add x28,x28,x17
- subs x10,x10,#1
- b.ne Lsingle_row
-Lnext_block:
- mov x20,x8
+ add x16,x16,x3,lsl #6
+ subs x26,x26,#1
+ b.ne Lhot_tile
+Lhot_next:
+ cbz x13,1f
+ mov x28,x13
+ mov x13,#0
+ ldr x26,[x22]
+ lsr x26,x26,#1
+ ldr x8,[x22,#16]
+ add x8,x28,x8
+ str x8,[x29,#136]
+ b Lhot_start
+1:
+ mov x14,x12
+ ldr x8,[x22,#16]
+ add x19,x19,x8
+ add x25,x25,#16
+ cmp x25,#128
+ b.ne Lhot_phase
+Lcorrect:
+ ldr x17,[x22]
+ mul x17,x17,x3
+ lsl x17,x17,#6
+ add x23,x23,x17
+ mov x8,#136
+ madd x20,x8,x3,x20
  subs x24,x24,#1
  b.ne Lblock
+
+ // Change traversal at the integer/FP32 boundary. For one tile hold
+ // four (SDOT) or eight (paired SMMLA) vectors through every K block.
+ // No FP32 initialization pass or partial output traffic.
+ ldr x23,[x29,#96]
+ ldr x20,[x29,#128]
+ ldr w6,[x22,#32]
+ dup v1.4s,w6
+ ldr x12,[x22,#24]
+ lsl x13,x3,#3
+ mov x10,x3
+Lrows:
+ ldr x26,[x22]
+ mov x15,x23
+ mov x9,x21
 #ifdef PACKED_MM
- ldr x12,[x29,#104]
- cbz x12,1f
- add sp,sp,#2048
- ldp d10,d11,[sp,#16]
- ldp d12,d13,[sp,#32]
- ldp d14,d15,[sp,#48]
- ldp d8,d9,[sp],#64
+ cmp x10,#2
+ b.lo Lcolumn
+ add x11,x9,x12
+Lpair_column:
+ mov x8,x20
+ mov x16,x15
+ lsr x24,x5,#7
+ .irp r,8,9,10,11,12,13,14,15
+ movi v\r\().4s,#0
+ .endr
 1:
- add sp,sp,#2048
-#else
- cmp sp,x29
- b.eq 8f
+ ldp s0,s2,[x8]
+ ldp s3,s4,[x8,#8]
+ dup v2.4s,v2.s[0]
+ dup v4.4s,v4.s[0]
+.macro reduce_pair off,even,odd
+ ldr q5,[x16,#\off]
+ ldr q6,[x16,#(64+\off)]
+ uzp1 v7.4s,v5.4s,v6.4s
+ uzp2 v6.4s,v5.4s,v6.4s
+ mul v7.4s,v7.4s,v1.4s
+ mul v6.4s,v6.4s,v1.4s
+ add v7.4s,v7.4s,v2.4s
+ add v6.4s,v6.4s,v4.4s
+ scvtf v7.4s,v7.4s
+ scvtf v6.4s,v6.4s
+ fmul v7.4s,v7.4s,v0.s[0]
+ fmul v6.4s,v6.4s,v3.s[0]
+ fadd v\even\().4s,v\even\().4s,v7.4s
+ fadd v\odd\().4s,v\odd\().4s,v6.4s
+.endm
+ reduce_pair 0,8,12
+ reduce_pair 16,9,13
+ reduce_pair 32,10,14
+ reduce_pair 48,11,15
+ add x16,x16,x17
+ add x8,x8,x13
+ subs x24,x24,#1
+ b.ne 1b
+ stp q8,q9,[x9],32
+ stp q10,q11,[x9],32
+ stp q12,q13,[x11],32
+ stp q14,q15,[x11],32
+ add x15,x15,x3,lsl #6
+ subs x26,x26,#1
+ b.ne Lpair_column
+ add x20,x20,#16
+ add x23,x23,#128
+ add x21,x21,x12,lsl #1
+ subs x10,x10,#2
+ b.ne Lrows
+ b Lreturn_strip
+#endif
+Lcolumn:
+ mov x8,x20
+ mov x16,x15
+ lsr x24,x5,#7
+ .irp r,8,9,10,11
+ movi v\r\().4s,#0
+ .endr
+1:
+ ldp s0,s2,[x8]
+ ldp q16,q17,[x16]
+ ldp q18,q19,[x16,#32]
+ dup v2.4s,v2.s[0]
+.macro reduce_one r,acc
+ mul v\r\().4s,v\r\().4s,v1.4s
+ add v\r\().4s,v\r\().4s,v2.4s
+ scvtf v\r\().4s,v\r\().4s
+ fmul v\r\().4s,v\r\().4s,v0.s[0]
+ fadd v\acc\().4s,v\acc\().4s,v\r\().4s
+.endm
+ reduce_one 16,8
+ reduce_one 17,9
+ reduce_one 18,10
+ reduce_one 19,11
+ add x16,x16,x17
+ add x8,x8,x13
+ subs x24,x24,#1
+ b.ne 1b
+ stp q8,q9,[x9],32
+ stp q10,q11,[x9],32
+ add x15,x15,x3,lsl #6
+ subs x26,x26,#1
+ b.ne Lcolumn
+ add x20,x20,#8
+ add x23,x23,#64
+ add x21,x21,x12
+ subs x10,x10,#1
+ b.ne Lrows
+Lreturn_strip:
+ sub sp,x29,#64
  ldp d10,d11,[sp,#16]
  ldp d12,d13,[sp,#32]
  ldp d14,d15,[sp,#48]
  ldp d8,d9,[sp],#64
-8:
-#endif
  ldp x19,x20,[sp,#16]
  ldp x21,x22,[sp,#32]
  ldp x23,x24,[sp,#48]
  ldp x25,x26,[sp,#64]
  ldp x27,x28,[sp,#80]
- ldp x29,x30,[sp],128
+ ldp x29,x30,[sp],160
  ret
 
 // Short Plain8 strips can consume four consecutive rows directly,
@@ -466,3 +558,87 @@ Lshort_end:
  b.ne Lshort_tile
  add x19,x19,#128
  b Lcorrect
+
+// The selected load and dot routines agree on the live rows in v8..15.
+// Both matrices use the same routines and the same registers per phase.
+.p2align 3
+Lload_offsets:
+ .long 0
+ .irp n,1,2,3,4,5,6,7,8
+ .long Lload\n-Lload_offsets
+ .endr
+Lhot_offsets:
+ .long 0,0
+ .irp n,1,2,3,4,5,6,7,8
+Lhot_row\n:
+ .long Lhot_init\n-Lhot_row\n,Lhot_add\n-Lhot_row\n
+ .endr
+ .irp n,1,2,3,4,5,6,7,8
+Lload\n:
+ load_rows \n
+ b Lloaded
+.p2align 5
+Lhot_init\n:
+ hot_dot \n,1
+ br x15
+.p2align 5
+Lhot_add\n:
+ hot_dot \n,0
+ br x15
+ .endr
+
+// After initialization the three wide FQ decoders have no per-bank
+// calls. Keep the activation registers and both weight banks live.
+.macro inline_loop label,n,b,width,q,f
+.p2align 5
+\label\()_\n:
+#ifdef __linux__
+ prfm pldl1strm,[x28,#512]
+ prfm pldl1strm,[x28,#576]
+#endif
+ mov x0,x28
+ add x6,x0,#(8*\b)
+ .if \b == 8
+ ldur q0,[x6,#-16]
+ .else
+ ldur q31,[x6,#-16]
+ .endif
+ .irp off,0,32
+ .if \b == 8 && \off == 32
+ ldur q0,[x0,#-16]
+ .endif
+ dual_decode \b,\width,\q,\f
+ add x9,x16,#\off
+ hot_dot \n,0
+ .endr
+ add x28,x28,x17
+ add x16,x16,x3,lsl #6
+ subs x26,x26,#1
+ b.ne \label\()_\n
+ b Lhot_next
+.endm
+.macro inline_table label,b,width,q,f
+\label\()_table:
+ .long Lhot_tile-\label\()_table
+ .irp n,1,2,3,4,5,6,7,8
+#ifdef PACKED_MM
+ .if \n==4 || \n==6 || \n==8
+#else
+ .if \n==1 || \n==2 || \n==3 || \n==5
+#endif
+ .long \label\()_\n-\label\()_table
+ .else
+ .long Lhot_tile-\label\()_table
+ .endif
+ .endr
+#ifdef PACKED_MM
+ .irp n,4,6,8
+#else
+ .irp n,1,2,3,5
+#endif
+ inline_loop \label,\n,\b,\width,\q,\f
+ .endr
+.endm
+inline_table Lfast35,6,24,2,2
+inline_table Lfast4,8,32,3,2
+inline_table Lfast6,8,32,4,4

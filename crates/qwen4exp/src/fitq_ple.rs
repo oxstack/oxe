@@ -16,6 +16,7 @@ use std::{
     io::{Error, Result},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
+    sync::{mpsc, Arc, Mutex},
 };
 // E4M3FN: exponent 15 is finite except for the two signed NaNs.
 const FP8: [f32; 256] = {
@@ -165,7 +166,57 @@ struct Table {
     base: u64,
     file: File,
 }
+#[derive(Default)]
+struct Batch {
+    indices: Vec<[u64; 16]>,
+    scale: f32,
+    emb: Vec<f32>,
+}
+
+struct Worker {
+    send: mpsc::SyncSender<Batch>,
+    done: mpsc::Receiver<(Batch, Result<()>)>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Worker {
+    fn start(rows: Arc<Mutex<Lookup>>) -> Result<Self> {
+        let (send, requests) = mpsc::sync_channel::<Batch>(1);
+        let (reply, done) = mpsc::sync_channel(1);
+        let handle = std::thread::Builder::new()
+            .name("fitq-ple".into())
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                sched::pin_helper(0);
+                while let Ok(mut batch) = requests.recv() {
+                    let result = rows.lock().map_err(|_| invalid()).and_then(|mut rows| {
+                        rows.batch(&batch.indices, batch.scale, &mut batch.emb)
+                    });
+                    if reply.send((batch, result)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { send, done, handle })
+    }
+}
+
 pub struct FitqPle {
+    rows: Arc<Mutex<Lookup>>,
+    worker: Option<Worker>,
+    indices: Vec<[u64; 16]>,
+}
+impl Drop for FitqPle {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            drop(worker.send);
+            drop(worker.done);
+            let _ = worker.handle.join();
+        }
+    }
+}
+
+struct Lookup {
     tables: Vec<Table>,
     row_bytes: usize,
     #[cfg(target_os = "linux")]
@@ -175,6 +226,9 @@ pub struct FitqPle {
     hand: usize,
     capacity: usize,
     reads: u64,
+    positions: HashMap<u64, usize>,
+    unique: Vec<u64>,
+    remap: Vec<usize>,
 }
 impl FitqPle {
     /// Consecutive logical row ranges, each specified by (file, absolute offset, row count).
@@ -206,7 +260,7 @@ impl FitqPle {
         }
         // Includes Clock metadata and hash buckets, not just payload bytes.
         let capacity = budget / 384;
-        Ok(Self {
+        let rows = Lookup {
             tables,
             row_bytes,
             #[cfg(target_os = "linux")]
@@ -216,13 +270,119 @@ impl FitqPle {
             hand: 0,
             capacity,
             reads: 0,
+            positions: HashMap::new(),
+            unique: Vec::new(),
+            remap: Vec::new(),
+        };
+        Ok(Self {
+            rows: Arc::new(Mutex::new(rows)),
+            worker: None,
+            indices: Vec::new(),
         })
     }
     pub fn rows(&self) -> u64 {
-        self.tables.last().map_or(0, |t| t.end)
+        self.rows.lock().unwrap().tables.last().map_or(0, |t| t.end)
     }
     pub fn reads(&self) -> u64 {
-        self.reads
+        self.rows.lock().unwrap().reads
+    }
+    pub(crate) fn gather_during(
+        &mut self,
+        indices: &[[u64; 16]],
+        scale: f32,
+        emb: &mut Vec<f32>,
+        compute: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if !(1..=2048).contains(&indices.len()) {
+            return Err(invalid());
+        }
+        // Don't wake the reader for hot decode. Only one request can
+        // be outstanding and it owns both vectors until the reply.
+        if indices.len() <= 4 {
+            let mut rows = self.rows.lock().map_err(|_| invalid())?;
+            if indices
+                .iter()
+                .flatten()
+                .all(|id| rows.slots.contains_key(id))
+            {
+                compute()?;
+                return rows.batch(indices, scale, emb);
+            }
+        }
+        if self.worker.is_none() {
+            self.worker = Some(Worker::start(self.rows.clone())?);
+        }
+        let worker = self.worker.as_ref().unwrap();
+        self.indices.clear();
+        self.indices.extend_from_slice(indices);
+        worker
+            .send
+            .send(Batch {
+                indices: std::mem::take(&mut self.indices),
+                scale,
+                emb: std::mem::take(emb),
+            })
+            .map_err(|_| Error::other("PLE worker stopped"))?;
+        let result = compute();
+        let (batch, data) = worker
+            .done
+            .recv()
+            .map_err(|_| Error::other("PLE gather failed"))?;
+        self.indices = batch.indices;
+        *emb = batch.emb;
+        result?;
+        data
+    }
+
+    pub fn gather(&mut self, ids: [u64; 16], out: &mut [f32; 2048]) -> Result<()> {
+        self.rows.lock().map_err(|_| invalid())?.gather(ids, out)
+    }
+}
+
+impl Lookup {
+    // Split at the ring depth, not token boundaries. First occurrences
+    // are compacted into the front of emb. Reverse expansion is safe
+    // because remap[i] <= i, even with a one-row eviction budget.
+    fn batch(&mut self, indices: &[[u64; 16]], scale: f32, emb: &mut Vec<f32>) -> Result<()> {
+        emb.resize(indices.len() * 2048, 0.);
+        if indices.len() == 1 {
+            self.gather(indices[0], emb.as_mut_slice().try_into().unwrap())?;
+        } else {
+            self.positions.clear();
+            self.unique.clear();
+            self.remap.clear();
+            for &id in indices.iter().flatten() {
+                let i = *self.positions.entry(id).or_insert_with(|| {
+                    self.unique.push(id);
+                    self.unique.len() - 1
+                });
+                self.remap.push(i);
+            }
+            for (i, out) in emb
+                .as_chunks_mut::<2048>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .take(self.unique.len().div_ceil(16))
+            {
+                let src = &self.unique[i * 16..];
+                let mut ids = [src[0]; 16];
+                let n = src.len().min(16);
+                ids[..n].copy_from_slice(&src[..n]);
+                self.gather(ids, out)?;
+            }
+            for (i, &src) in self.remap.iter().enumerate().rev() {
+                if src != i {
+                    emb.copy_within(src * 128..(src + 1) * 128, i * 128);
+                }
+            }
+        }
+        if scale != 1. {
+            for x in emb {
+                *x *= scale;
+            }
+        }
+        Ok(())
     }
     fn insert(&mut self, id: u64, data: [u8; 256]) {
         let row = Row {
@@ -247,47 +407,6 @@ impl FitqPle {
             }
         };
         self.slots.insert(id, slot);
-    }
-    pub(crate) fn gather_during(
-        &mut self,
-        indices: &[[u64; 16]],
-        scale: f32,
-        emb: &mut Vec<f32>,
-        compute: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        if !(1..=2048).contains(&indices.len()) {
-            return Err(invalid());
-        }
-        let cached = indices.len() <= 4
-            && indices
-                .iter()
-                .flatten()
-                .all(|id| self.slots.contains_key(id));
-        let mut gather = move || -> Result<()> {
-            emb.resize(indices.len() * 2048, 0.);
-            for (&ids, out) in indices.iter().zip(emb.as_chunks_mut::<2048>().0) {
-                self.gather(ids, out)?;
-                if scale != 1. {
-                    for x in out {
-                        *x *= scale;
-                    }
-                }
-            }
-            Ok(())
-        };
-        if cached {
-            compute()?;
-            return gather();
-        }
-        std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, gather)?;
-            let result = compute();
-            let data = worker
-                .join()
-                .map_err(|_| Error::other("PLE gather failed"))?;
-            result?;
-            data
-        })
     }
     /// Concatenate heads in model order; the PLE key/value projections consume all 2048 lanes.
     pub fn gather(&mut self, ids: [u64; 16], out: &mut [f32; 2048]) -> Result<()> {
@@ -472,7 +591,20 @@ fn overlapped_gather_matches_serial_with_evictions() {
         .gather_during(&indices, 0.25, &mut actual, || Ok(()))
         .unwrap();
     assert_eq!(actual, expected);
-    assert_eq!(concurrent.reads(), serial.reads());
+    assert_eq!(concurrent.reads(), 19);
+    assert!(concurrent.reads() < serial.reads());
+    let worker = concurrent.worker.as_ref().unwrap().handle.thread().id();
+    assert!(concurrent
+        .gather_during(&indices, 1., &mut actual, || Err(invalid()))
+        .is_err());
+    concurrent
+        .gather_during(&indices, 0.25, &mut actual, || Ok(()))
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        worker,
+        concurrent.worker.as_ref().unwrap().handle.thread().id()
+    );
 
     let cached = [indices.last().unwrap()[15]; 16];
     let mut row = [0.; 2048];
