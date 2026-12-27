@@ -2,13 +2,13 @@
 
 ## Homepage
 ### Run coding agents locally
-Serve Qwen4 with **oxe v0.11.0** on Snapdragon X Linux or Apple Silicon macOS. In a Snapdragon X Elite preview, eight chats sharing a code prefix delivered **50.63 tok/s** in total, up from **27.06 tok/s** for one chat.
+Serve Qwen4 with **oxe v0.11.0** on Snapdragon X Linux or Apple Silicon macOS. In a Snapdragon X Elite preview, continuous `:strict` batching defaults to four chats (**37.22 tok/s** shared prefix) and reached **50.63 tok/s** across eight chats (`OXE_BATCH_MAX_SEQS=8`), up from **27.06 tok/s** for one chat.
 
 [Explore oxe](/oxe)
 
 ## Hero
 ### Connect Codex and Claude Code to one local Qwen4 model
-Serve several chats on Snapdragon X Linux or Apple Silicon macOS. In the [v0.11.0 preview](https://github.com/oxstack/oxe/blob/6ce8e416fa41f894a6c9aea8187ad472d12d3ff5/README.md#v0110-preview-measurements) on Snapdragon X Elite Linux, eight `:strict` chats sharing a code prefix delivered **50.63 tok/s** together versus **27.06 tok/s** for one chat, including prompt processing.
+Serve several chats on Snapdragon X Linux or Apple Silicon macOS. In the [v0.11.0 preview](../README.md#v0110-preview-measurements) on Snapdragon X Elite Linux, continuous `:strict` batching defaults to four chats (**37.22 tok/s** shared prefix) and reached **50.63 tok/s** across eight chats (`OXE_BATCH_MAX_SEQS=8`) versus **27.06 tok/s** for one chat, including prompt processing.
 
 - [Compare results](#benchmarks)
 - [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/download/v0.11.0/OXE-Arcade-v0.11.0-darwin-aarch64.dmg)
@@ -544,11 +544,11 @@ For full setup, run-by-run logs and parity tables, see the v0.10.0 lab notes for
 
 #### v0.11.0 preview measurements
 
-These [preview results and test conditions](https://github.com/oxstack/oxe/blob/6ce8e416fa41f894a6c9aea8187ad472d12d3ff5/README.md#v0110-preview-measurements) cover separate workloads from the v0.10.0 charts.
+These [preview results and test conditions](../README.md#v0110-preview-measurements) cover separate workloads from the v0.10.0 charts.
 
-- **Snapdragon X Elite Linux.** Qwen4-35B-A3B UD-Q4_K_S used Hexagon prefill and CPU decode with 240/256 experts per layer. Each client sent 70–71 tokens with a shared code prefix and received 192 tokens. One run per width measured aggregate throughput including queueing and prefill, with speculation and prompt reuse off. All 9,630 completed strict IDs in the [192-token matrix](https://github.com/oxstack/oxe/blob/6b302bcb0c7beaccbcdaf552904b7f1d7832fa09/docs/lab-notes/V011-W1-CONTINUOUS-BATCHING-1.md#192-output-tokens-per-client) matched solo references.
+- **Snapdragon X Elite Linux.** Qwen4-35B-A3B UD-Q4_K_S used Hexagon prefill and CPU decode with 240/256 experts per layer. Linux defaults to four concurrent clients (`OXE_BATCH_MAX_SEQS=auto`: **37.22** shared / **40.40** unrelated aggregate tok/s), while eight clients (`OXE_BATCH_MAX_SEQS=8`) reached **50.63** / **55.97** tok/s. Each client sent 70–71 tokens with a shared code prefix and received 192 tokens. One run per width measured aggregate throughput including queueing and prefill, with speculation and prompt reuse off. All 9,630 completed strict IDs in the [192-token matrix](https://github.com/oxstack/oxe/blob/6b302bcb0c7beaccbcdaf552904b7f1d7832fa09/docs/lab-notes/V011-W1-CONTINUOUS-BATCHING-1.md#192-output-tokens-per-client) matched solo references.
 - **Snapdragon X Plus Linux.** With a 4 GiB streamed expert cache, Qwen4-35B-A3B FITQ2 3 bpw resumed a parked 96-token prefix from RAM in **46.5 ms** versus **9,712.1 ms** for v0.10.2 replay. The full warm prompt took 489.8 ms. All 26 strict output IDs matched plain decode. [Resume test](https://github.com/oxstack/oxe/blob/6b302bcb0c7beaccbcdaf552904b7f1d7832fa09/docs/lab-notes/V011-W3-FITQ2-NATIVE-PARITY-1.md)
-- **Apple M2 Linux.** On a fanless 16 GiB system, median cold `:strict` CPU prefill rose from **106.798 to 115.406 tok/s** for MiniCPM5-15B-A2.5B Q4_K_M and **38.590 to 39.455 tok/s** for Nanbeige4.3-3B Q6_K. Timing included all 4,096 prompt tokens and thermal pauses. Each request generated two tokens. Both Nanbeige builds used the same CPU quota. All 4,128 generated IDs across the [strict suite](https://github.com/oxstack/oxe/blob/6b302bcb0c7beaccbcdaf552904b7f1d7832fa09/docs/lab-notes/V011-W4-M2-LINUX-PREFILL-1.md) matched plain controls.
+- **Apple M2 Linux.** On a fanless 16 GiB system, median cold `:strict` CPU prefill rose from **106.798 to 115.406 tok/s** for MiniCPM5-15B-A2.5B Q4_K_M and **38.590 to 39.455 tok/s** for Nanbeige4.3-3B Q6_K. Timing included all 4,096 prompt tokens and thermal pauses. Each request generated two tokens. Both Nanbeige builds used the same CPU quota. All 4,128 generated IDs across the [strict suite](https://github.com/oxstack/oxe/blob/6b302bcb0c7beaccbcdaf552904b7f1d7832fa09/docs/lab-notes/V011-W4-M2-LINUX-PREFILL-1.md) matched plain controls; MiniCPM5 four-turn decode dipped 3.05%, and neither model showed a sustained decode gain.
 
 #### Cold conversation restores in v0.10.1
 
