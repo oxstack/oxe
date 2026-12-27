@@ -1,6 +1,6 @@
 # FITQ containers and ARM64 A8 projections
 
-> **When to use FITQ 2.0 vs GGUF:** Use **GGUF** by default on all platforms (especially Snapdragon X Linux, where GGUF is 1.87–3.10× faster). Use **FITQ 2.0** primarily on RAM-constrained **Apple Silicon Metal** or GPU systems where sub-4-bit (`2.5–3.75 bpw`) trellis compression keeps a larger model or longer context resident. See [docs/FITQ2.md](../../docs/FITQ2.md).
+> **When to use FITQ 2.0 vs GGUF:** Use **GGUF** by default on all platforms (especially Snapdragon X Linux, where GGUF is 1.84–4.15× faster in our [Snapdragon X Plus showdown](../../docs/lab-notes/V012-FITQ2-VS-GGUF-X-PLUS-SHOWDOWN.md)). Use **FITQ 2.0** primarily on RAM-constrained **Apple Silicon Metal** or GPU systems where sub-4-bit (`2.5–3.75 bpw`) trellis compression keeps a larger model or longer context resident. See [docs/FITQ2.md](../../docs/FITQ2.md).
 
 This crate does not enable any model or change inference policy. Treat checkpoint
 files as immutable throughout validation and use. The SHA-256 fields detect
