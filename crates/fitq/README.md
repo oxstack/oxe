@@ -26,9 +26,14 @@ inconsistency; they do not authenticate the publisher.
   and ARM64 dot product. `Activation128::prepare_rows` writes caller storage.
   Workers can use `prepare_blocks` with disjoint slices of T entries per K
   block. Both accept identity or 128-wide input rotations.
-  On I8MM cores, `Backend::Auto` selects SMMLA from T=3 for plain8, T=4
-  for fq2, fq3, fq4 and t1p5, and T=8 for fq2p5 and fq3p5. Other cases
-  use SDOT. Both paths can be forced. See [dispatch measurements](dispatch.md).
+  On I8MM cores, `Backend::Auto` selects SMMLA from T=4 for plain8,
+  fq2, fq3, fq4 and t1p5. The threshold is T=8 for fq2p5 and fq3p5,
+  except that Snapdragon uses T=4 for fq3p5. Snapdragon also uses SMMLA
+  from T=6 for t3p5, t4 and t5. For fq4p5, fq5, fq5p5 and fq6 it runs
+  at T=4 and T>=6. When `calibrated_x_elite()` is true, all six RCO
+  codes use SMMLA from T=4 except fq3p5, fq4 and fq6 at T=5.
+  Other cases use SDOT. Both paths can be forced.
+  See [dispatch measurements](dispatch.md).
   Plain8 uses raw row-major bytes, not a packed trellis. SyAv uses denominator
   256 rather than 2 so the fractional centre survives integer accumulation.
 * `reference-decode` exposes the offline decoder and FP64 inverse rotations;
@@ -58,6 +63,10 @@ LSB-first indices per five bytes. The 256 × 8 book uses byte indices.
 ## Verification
 
 Run `cargo test -p fitq --release` and `crates/fitq/check-asm.sh` on ARM64.
+The assembly check permits NEON `tbl` for splicing 24-bit and 32-bit coarse
+windows in `fitq_dual.inc`. It rejects `tbx` throughout and any `[sp` stack
+access in the checked decoder and dot loops.
+
 For the Linux PMU benchmark, pin to a single core and run
 `cargo test -p fitq --release microbench -- --ignored --nocapture`.
 The median of seven warm 32-pass runs measures a 2048 × 512 packed matrix,

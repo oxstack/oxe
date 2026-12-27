@@ -126,48 +126,91 @@ chains Linit,first_one,first_pair
 #else
 #define STRIP fitq_strip_sdot
 #endif
+// One copy of each 16-byte activation feeds every bank of gate and up.
+// Four rows use eight independent SDOT chains. M8 issues two groups
+// against the same decoded weights without loading another activation.
+.macro load_rows n
+ .irp i,8,9,10,11,12,13,14,15
+ .if \i < 8+\n
+ ldr q\i,[x1],136
+ .endif
+ .endr
+.endm
+.macro hot_sdot_group n,init,a,b,c,d
+ .if \init
+ movi v0.4s,#0
+ movi v1.4s,#0
+ .if \n >= 2
+ movi v2.4s,#0
+ movi v3.4s,#0
+ .endif
+ .if \n >= 3
+ movi v4.4s,#0
+ movi v5.4s,#0
+ .endif
+ .if \n >= 4
+ movi v6.4s,#0
+ movi v7.4s,#0
+ .endif
+ .else
+ ldp q0,q1,[x9]
+ .if \n >= 2
+ ldp q2,q3,[x9,#64]
+ .endif
+ .if \n >= 3
+ ldp q4,q5,[x9,#128]
+ .endif
+ .if \n >= 4
+ ldp q6,q7,[x9,#192]
+ .endif
+ .endif
+ hot_sdot_lane \n,\a,\b,\c,\d,16,20,0
+ hot_sdot_lane \n,\a,\b,\c,\d,17,21,1
+ hot_sdot_lane \n,\a,\b,\c,\d,18,22,2
+ hot_sdot_lane \n,\a,\b,\c,\d,19,23,3
+ stp q0,q1,[x9]
+ .if \n >= 2
+ stp q2,q3,[x9,#64]
+ .endif
+ .if \n >= 3
+ stp q4,q5,[x9,#128]
+ .endif
+ .if \n >= 4
+ stp q6,q7,[x9,#192]
+ .endif
+.endm
+.macro hot_sdot_lane n,a,b,c,d,lo,hi,i
+ sdot v0.4s,v\lo\().16b,v\a\().4b[\i]
+ sdot v1.4s,v\hi\().16b,v\a\().4b[\i]
+ .if \n >= 2
+ sdot v2.4s,v\lo\().16b,v\b\().4b[\i]
+ sdot v3.4s,v\hi\().16b,v\b\().4b[\i]
+ .endif
+ .if \n >= 3
+ sdot v4.4s,v\lo\().16b,v\c\().4b[\i]
+ sdot v5.4s,v\hi\().16b,v\c\().4b[\i]
+ .endif
+ .if \n >= 4
+ sdot v6.4s,v\lo\().16b,v\d\().4b[\i]
+ sdot v7.4s,v\hi\().16b,v\d\().4b[\i]
+ .endif
+.endm
+.macro hot_dot n,init
+ hot_sdot_group \n,\init,8,9,10,11
+ .if \n > 4
+ add x9,x9,#256
+ hot_sdot_group (\n-4),\init,12,13,14,15
+ .endif
+.endm
 #include "fitq_strip.inc"
 
-// Fq3p5 strip leaves. Keep both decoded banks (v16..23) live across
-// every group. Four independent rows give eight accumulator chains.
+// Wider Fq3p5 prefill strips load their activation groups on demand.
 .macro fq_four init
  .irp a,8,9,10,11
  ldr q\a,[x8],136
  .endr
-.if \init
- movi v0.4s,#0
- movi v1.4s,#0
- movi v2.4s,#0
- movi v3.4s,#0
- movi v4.4s,#0
- movi v5.4s,#0
- movi v6.4s,#0
- movi v7.4s,#0
-.else
- ldp q0,q1,[x9]
- ldp q2,q3,[x9,#64]
- ldp q4,q5,[x9,#128]
- ldp q6,q7,[x9,#192]
-.endif
- fq_lane 16,20,0
- fq_lane 17,21,1
- fq_lane 18,22,2
- fq_lane 19,23,3
- stp q0,q1,[x9]
- stp q2,q3,[x9,#64]
- stp q4,q5,[x9,#128]
- stp q6,q7,[x9,#192]
+ hot_sdot_group 4,\init,8,9,10,11
  add x9,x9,#256
-.endm
-.macro fq_lane lo,hi,i
- sdot v0.4s,v\lo\().16b,v8.4b[\i]
- sdot v1.4s,v\hi\().16b,v8.4b[\i]
- sdot v2.4s,v\lo\().16b,v9.4b[\i]
- sdot v3.4s,v\hi\().16b,v9.4b[\i]
- sdot v4.4s,v\lo\().16b,v10.4b[\i]
- sdot v5.4s,v\hi\().16b,v10.4b[\i]
- sdot v6.4s,v\lo\().16b,v11.4b[\i]
- sdot v7.4s,v\hi\().16b,v11.4b[\i]
 .endm
 // M8 holds all eight activation rows across both four-column banks.
 .macro fq_eight_lane w,i

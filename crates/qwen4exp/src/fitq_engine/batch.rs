@@ -235,6 +235,7 @@ impl FitqQwen4Engine<'_> {
                     self.with_bank(c.slot.as_deref_mut(), |e| {
                         let indices = e.ple.indices(&c.ids);
                         e.ple.io.gather_during(
+                            trunk.team().map(|team| team.pool),
                             &indices,
                             e.ple.scale,
                             &mut e.ple.scratch[0],

@@ -18,8 +18,11 @@ mod native {
         output_bytes: usize,
         denom: i32,
         correction: i32,
+        up: *const u8,
+        blocks: usize,
+        accumulate: usize,
     }
-    const _: () = assert!(std::mem::size_of::<Strip>() == 40);
+    const _: () = assert!(std::mem::size_of::<Strip>() == 64);
     unsafe extern "C" {
         fn fitq_strip_sdot(
             w: *const u8,
@@ -49,9 +52,13 @@ mod native {
         fn fitq_scale(x: *mut f32, scales: *const f32, n: usize, unit: f32);
         fn fitq_inverse(x: *mut f32, s: *const u8);
     }
-    // Conservative crossovers from repeated full projections on X Plus.
-    // Fq6 did not show a sustained advantage at the larger batch sizes.
     fn faster_mm(code: CodeId, t: usize) -> bool {
+        // X Elite, three full projection shapes. The duplicated odd row at
+        // M5 loses to the inlined SDOT banks on the three wider codes.
+        if sched::placement::calibrated_x_elite() && CodeId::RCO.contains(&code) {
+            return t >= 4
+                && !(t == 5 && matches!(code, CodeId::Fq3p5 | CodeId::Fq4 | CodeId::Fq6));
+        }
         match code {
             CodeId::Fq2p5 => t >= 8,
             CodeId::Fq3p5 => t >= 8 || (sched::is_snapdragon() && t >= 4),
@@ -157,15 +164,13 @@ mod native {
         }
         Ok(())
     }
-    pub(super) fn project<const HMX_ORDER: bool>(
+    fn validate(
         start: usize,
         len: usize,
         m: &Projection<'_>,
         a: &[Activation128],
-        out: &mut [f32],
-        backend: Backend,
         validated: Option<&ValidatedScales<'_>>,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let p = m.plan;
         check(p.bytes()? == m.weights.len() && p.k.is_multiple_of(128))?;
         let t = a.len() / (p.k / 128);
@@ -177,7 +182,6 @@ mod native {
                 && len <= p.n - start
                 && start.is_multiple_of(16)
                 && len.is_multiple_of(16)
-                && len.checked_mul(t) == Some(out.len())
                 && m.scales.len() == p.n
                 && (validated.is_some_and(|v| std::ptr::eq(v.values(), m.scales))
                     || m.scales[start..start + len]
@@ -190,10 +194,45 @@ mod native {
                         && s.len() == p.n / 8
                 }),
         )?;
-        check(
-            a.iter()
-                .all(|x| x.scale.is_finite() && x.scale > 0. && (-16384..=16384).contains(&x.sum)),
-        )?;
+        Ok(t)
+    }
+
+    // 128 KiB of integer partials plus up to 8 metadata bytes per row.
+    // Static TLS avoids both first-use allocation and large worker stack frames.
+    const PARTIAL_ROWS: usize = 2048;
+    const PANEL_ROWS: usize = PARTIAL_ROWS + PARTIAL_ROWS / 8;
+    thread_local! {
+        static PANEL: std::cell::RefCell<[[i32; 16]; PANEL_ROWS]> =
+            const { std::cell::RefCell::new([[0; 16]; PANEL_ROWS]) };
+    }
+
+    pub(super) fn project<const HMX_ORDER: bool>(
+        start: usize,
+        len: usize,
+        m: &Projection<'_>,
+        a: &[Activation128],
+        out: &mut [f32],
+        backend: Backend,
+        validated: Option<&ValidatedScales<'_>>,
+    ) -> Result<()> {
+        let t = validate(start, len, m, a, validated)?;
+        check(len.checked_mul(t) == Some(out.len()))?;
+        strips(start, m, None, a, out, backend)?;
+        finish::<HMX_ORDER>(start, len, m, out);
+        Ok(())
+    }
+
+    fn strips(
+        start: usize,
+        m: &Projection<'_>,
+        up: Option<&Projection<'_>>,
+        a: &[Activation128],
+        out: &mut [f32],
+        backend: Backend,
+    ) -> Result<()> {
+        let p = m.plan;
+        let t = a.len() / (p.k / 128);
+        let len = out.len() / t;
         let spec = p.code.spec();
         // SyAv has a 1/256 centre. A doubled integer would lose 7 bits.
         let denom = if spec.centre * 2.0 == (spec.centre * 2.0).trunc() {
@@ -202,7 +241,10 @@ mod native {
             256
         };
         let correction = ((spec.offset as f32 - spec.centre) * denom as f32) as i32;
-        check(a.len() == t * (p.k / 128))?;
+        check(
+            a.iter()
+                .all(|x| x.scale.is_finite() && x.scale > 0. && (-16384..=16384).contains(&x.sum)),
+        )?;
         let run = if use_mm(backend, t, p.code)? {
             fitq_strip_i8mm
         } else {
@@ -225,36 +267,64 @@ mod native {
         } else {
             (p.k / 16 * spec.tile_bytes, spec.tile_bytes)
         };
-        out.fill(0.);
-        // Assembly writes each scratch row before the epilogue reads it.
-        let mut panel = [std::mem::MaybeUninit::<[i32; 16]>::uninit(); 128];
-        let width = panel.len() / t;
-        for col in (0..len / 16).step_by(width) {
-            let strip = Strip {
-                count: width.min(len / 16 - col),
-                column_bytes,
-                phase_bytes,
-                output_bytes: len * 4,
-                denom,
-                correction,
-            };
-            let off = p.tile(start / 16 + col, 0);
-            // SAFETY: the validated tile grid spans the full weight slice. Each
-            // of K/128 blocks reads T contiguous activations and uses count*T
-            // scratch rows. Each output row has len/16 complete tiles.
-            unsafe {
-                run(
-                    m.weights[off..].as_ptr(),
-                    a.as_ptr(),
-                    out[col * 16..].as_mut_ptr(),
-                    t,
-                    dispatch,
-                    p.k,
-                    &strip,
-                    panel.as_mut_ptr().cast(),
-                )
-            };
-        }
+        // Each gate/up pair must fit in a single strip.
+        // Ordinary strips target at most 128 KiB of integer partials.
+        let width = if up.is_some() {
+            len / 16
+        } else {
+            (PARTIAL_ROWS / a.len()).clamp(1, 128 / t).min(len / 16)
+        };
+        // Split large K at complete Grouped32 boundaries (four blocks).
+        // width * t <= 128, including paired gate/up projections.
+        let chunk_blocks = if a.len() <= PARTIAL_ROWS / width {
+            a.len() / t
+        } else {
+            (PARTIAL_ROWS / (width * t)) & !3
+        };
+        PANEL.with_borrow_mut(|panel| {
+            for (chunk, input) in a.chunks(chunk_blocks * t).enumerate() {
+                for col in (0..len / 16).step_by(width) {
+                    let off = p.tile(start / 16 + col, chunk * chunk_blocks * 8);
+                    let strip = Strip {
+                        blocks: input.len() / t,
+                        accumulate: usize::from(chunk != 0),
+                        count: width.min(len / 16 - col),
+                        column_bytes,
+                        phase_bytes,
+                        output_bytes: len * 4,
+                        denom,
+                        correction,
+                        up: up.map_or(std::ptr::null(), |u| u.weights[off..].as_ptr()),
+                    };
+                    // SAFETY: validation covers the tile range in each matrix.
+                    // The paired case is one strip with count/2 tiles per matrix.
+                    // The kernel writes count * input.len() rows of 16 i32 and eight
+                    // metadata bytes per activation, then reads only those bytes.
+                    unsafe {
+                        run(
+                            m.weights[off..].as_ptr(),
+                            input.as_ptr(),
+                            out[col * 16..].as_mut_ptr(),
+                            t,
+                            dispatch,
+                            if grouped { strip.blocks * 128 } else { p.k },
+                            &strip,
+                            panel.as_mut_ptr().cast(),
+                        )
+                    };
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn finish<const HMX_ORDER: bool>(
+        start: usize,
+        len: usize,
+        m: &Projection<'_>,
+        out: &mut [f32],
+    ) {
+        let p = m.plan;
         for row in out.chunks_exact_mut(len) {
             if HMX_ORDER {
                 // SAFETY: both slices span len lanes, a positive multiple of 16.
@@ -277,7 +347,52 @@ mod native {
                 }
             }
         }
-        Ok(())
+    }
+
+    pub(super) fn gate_up(
+        start: usize,
+        gate: &Projection<'_>,
+        up: &Projection<'_>,
+        a: &[Activation128],
+        signs: Option<&[u8]>,
+        dst: &mut [Activation128],
+        backend: Backend,
+    ) -> Result<()> {
+        let t = a.len().checked_div(gate.plan.k / 128).ok_or_else(invalid)?;
+        check((1..=8).contains(&t) && (1..=8).contains(&dst.len()) && dst.len().is_multiple_of(t))?;
+        let len = dst.len() / t * 128;
+        validate(start, len, gate, a, None)?;
+        let p = gate.plan;
+        check(
+            signs.is_none_or(|s| s.len() == len / 8)
+                && CodeId::RCO.contains(&p.code)
+                && p.code == up.plan.code
+                && p.order == up.plan.order
+                && p.k == up.plan.k
+                && p.n == up.plan.n,
+        )?;
+        validate(start, len, up, a, None)?;
+        thread_local! {
+            static PAIR: std::cell::RefCell<[f32; 8 * 256]> =
+                const { std::cell::RefCell::new([0.; 8 * 256]) };
+        }
+        PAIR.with_borrow_mut(|pair| {
+            let pair = &mut pair[..t * 2 * len];
+            strips(start, gate, Some(up), a, pair, backend)?;
+            for (r, row) in pair.chunks_exact_mut(2 * len).enumerate() {
+                let (g, u) = row.split_at_mut(len);
+                finish::<false>(start, len, gate, g);
+                finish::<false>(start, len, up, u);
+                for (v, &b) in g.iter_mut().zip(u.iter()) {
+                    *v = *v / (1. + (-*v).exp()) * b;
+                }
+                for (b, x) in g.as_chunks::<128>().0.iter().enumerate() {
+                    dst[b * t + r] =
+                        Activation128::prepare(x, signs.map(|s| &s.as_chunks::<16>().0[b]))?;
+                }
+            }
+            Ok(())
+        })
     }
 }
 #[cfg(all(test, target_arch = "aarch64"))]
@@ -289,6 +404,21 @@ pub struct Projection<'a> {
     pub out_signs: Option<&'a [u8]>,
 }
 impl Projection<'_> {
+    /// Project a pair of matching FQ matrices into up to eight down
+    /// activations. Both rotations and row scales are independent.
+    #[cfg(target_arch = "aarch64")]
+    pub fn gate_up_blocks(
+        &self,
+        up: &Self,
+        start: usize,
+        a: &[Activation128],
+        signs: Option<&[u8]>,
+        dst: &mut [Activation128],
+        backend: Backend,
+    ) -> Result<()> {
+        native::gate_up(start, self, up, a, signs, dst, backend)
+    }
+
     /// Block-major A8 input, token-major FP32 output. No scalar decoder is linked.
     pub fn project(&self, a: &[Activation128], out: &mut [f32], backend: Backend) -> Result<()> {
         self.project_range(0, self.plan.n, a, out, backend)
@@ -443,4 +573,321 @@ fn fq6_hexagon_order_rounds_after_unit_before_row_scale() {
         different |= y.to_bits() != (x * (plan.unit * scale)).to_bits();
     }
     assert!(different);
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+mod fitq_oryon {
+    use super::*;
+    use crate::{code::CodeId, descriptor::TileOrder};
+
+    fn bytes(n: usize) -> Vec<u8> {
+        let mut seed = 0x1748u32;
+        (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn inputs(k: usize, t: usize) -> Vec<Activation128> {
+        (0..t * k / 128)
+            .map(|b| {
+                let row = std::array::from_fn(|i| {
+                    ((i * 71 + b * 17) % 137) as f32 / (73 + b) as f32 - 0.5
+                });
+                Activation128::prepare(&row, Some(&[0x35; 16])).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fitq_multi_panel_preserves_block_order() {
+        // A 15-token batch spans two panels with a short final group.
+        // Single-token projections fit in one panel.
+        let (k, t) = (141 * 128, 15);
+        let a = inputs(k, t);
+        for (code, order) in [
+            (CodeId::Fq3p5, TileOrder::InputMajor),
+            (CodeId::Plain8, TileOrder::InputMajor),
+            (CodeId::T2p5, TileOrder::Grouped32),
+            (CodeId::T4, TileOrder::OutputMajor),
+        ] {
+            let plan = MatrixPlan {
+                code,
+                order,
+                k,
+                n: 32,
+                unit: 1.,
+            };
+            let p = Projection {
+                plan,
+                weights: &bytes(plan.bytes().unwrap()),
+                scales: &[1.; 32],
+                out_signs: None,
+            };
+            let mut expected = vec![0.; t * 32];
+            for (token, row) in expected.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                let single: Vec<_> = a.iter().skip(token).step_by(t).copied().collect();
+                p.project(&single, row, Backend::Sdot).unwrap();
+            }
+            for backend in [Backend::Sdot, Backend::I8mm] {
+                if matches!(backend, Backend::I8mm)
+                    && !std::arch::is_aarch64_feature_detected!("i8mm")
+                {
+                    continue;
+                }
+                let mut actual = vec![f32::NAN; t * 32];
+                p.project(&a, &mut actual, backend).unwrap();
+                for (x, y) in actual.iter().zip(&expected) {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{code:?} {backend:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ordered_reference() {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        let (k, n) = (2048, 128);
+        let signs = bytes(n / 8);
+        let scales: Vec<_> = (0..n).map(|i| (i + 1) as f32 / 137.).collect();
+        for code in CodeId::RCO {
+            let spec = code.spec();
+            let plan = MatrixPlan {
+                code,
+                k,
+                n,
+                order: TileOrder::InputMajor,
+                unit: spec.unit,
+            };
+            let w = bytes(plan.bytes().unwrap());
+            let mut decoded = vec![0i16; n * k];
+            for (i, tile) in w.chunks_exact(spec.tile_bytes).enumerate() {
+                let q = crate::reference::decode(code, tile, 256).unwrap();
+                for (j, v) in q.into_iter().enumerate() {
+                    let col = i % (n / 16) * 16 + j / 16;
+                    decoded[col * k + i / (n / 16) * 16 + j % 16] =
+                        2 * i16::from(v) - (spec.centre * 2.) as i16;
+                }
+            }
+            for t in 1..=16 {
+                let a = inputs(k, t);
+                let mut want = vec![0.; t * n];
+                for (j, v) in want.iter_mut().enumerate() {
+                    let col = j % n;
+                    for (b, block) in decoded[col * k..][..k]
+                        .as_chunks::<128>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
+                        let x = &a[b * t + j / n];
+                        let num: i32 = block
+                            .iter()
+                            .zip(x.q)
+                            .map(|(&w, q)| i32::from(w) * i32::from(q))
+                            .sum();
+                        *v += num as f32 * (x.scale * 0.5);
+                    }
+                    *v *= scales[col] * spec.unit;
+                }
+                for rotate in [false, true] {
+                    if rotate {
+                        for row in want.as_chunks_mut::<128>().0.iter_mut() {
+                            for stage in 0..7 {
+                                let h = 1 << stage;
+                                for pair in row.chunks_exact_mut(2 * h) {
+                                    let (l, r) = pair.split_at_mut(h);
+                                    for (u, v) in l.iter_mut().zip(r) {
+                                        (*u, *v) = (*u + *v, *u - *v);
+                                    }
+                                }
+                            }
+                            for (i, v) in row.iter_mut().enumerate() {
+                                *v *= 0.088388346;
+                                if signs[i / 8] >> (i % 8) & 1 != 0 {
+                                    *v = -*v;
+                                }
+                            }
+                        }
+                    }
+                    let p = Projection {
+                        plan,
+                        weights: &w,
+                        scales: &scales,
+                        out_signs: rotate.then_some(&signs),
+                    };
+                    for be in [Backend::Auto, Backend::Sdot, Backend::I8mm] {
+                        if matches!(be, Backend::I8mm)
+                            && !std::arch::is_aarch64_feature_detected!("i8mm")
+                        {
+                            continue;
+                        }
+                        let mut y = vec![f32::NAN; n * t];
+                        p.project(&a, &mut y, be).unwrap();
+                        for (idx, (&v, &expected)) in y.iter().zip(&want).enumerate() {
+                            assert_eq!(
+                                v.to_bits(),
+                                expected.to_bits(),
+                                "{code:?} M={t} {rotate} {be:?} {idx}"
+                            );
+                            digest.update(v.to_le_bytes());
+                        }
+                    }
+                }
+            }
+        }
+        eprintln!("ordered FP32 {:x}", digest.finalize());
+    }
+
+    #[test]
+    fn paired_rotations_and_silu() {
+        let (k, n) = (2176, 256);
+        for code in CodeId::RCO {
+            let plan = MatrixPlan {
+                code,
+                k,
+                n,
+                order: TileOrder::InputMajor,
+                unit: code.spec().unit,
+            };
+            let w = bytes(plan.bytes().unwrap() * 2);
+            let (a, b) = w.split_at(w.len() / 2);
+            let signs = bytes(32);
+            let gate = Projection {
+                plan,
+                weights: a,
+                scales: &[0.014; 256],
+                out_signs: Some(&signs),
+            };
+            let up = Projection {
+                plan: MatrixPlan {
+                    unit: 0.067,
+                    ..plan
+                },
+                weights: b,
+                scales: &[0.011; 256],
+                out_signs: None,
+            };
+            for t in 1..=8 {
+                let input = inputs(k, t);
+                for width in [128, 256] {
+                    if width * t > 8 * 128 {
+                        continue;
+                    }
+                    let start = n - width;
+                    let mut g = vec![0.; t * width];
+                    let mut u = vec![0.; t * width];
+                    gate.project_range(start, width, &input, &mut g, Backend::Sdot)
+                        .unwrap();
+                    up.project_range(start, width, &input, &mut u, Backend::Sdot)
+                        .unwrap();
+                    for (v, b) in g.iter_mut().zip(u) {
+                        *v = *v / (1. + (-*v).exp()) * b;
+                    }
+                    for be in [Backend::Sdot, Backend::I8mm] {
+                        if matches!(be, Backend::I8mm)
+                            && !std::arch::is_aarch64_feature_detected!("i8mm")
+                        {
+                            continue;
+                        }
+                        let mut actual = vec![input[0]; t * width / 128];
+                        let rotation = Some(&signs[..width / 8]);
+                        gate.gate_up_blocks(&up, start, &input, rotation, &mut actual, be)
+                            .unwrap();
+                        let mut reference = actual.clone();
+                        Activation128::prepare_rows(&g, width, rotation, &mut reference).unwrap();
+                        for (dst, expected) in actual.iter().zip(reference) {
+                            assert_eq!(dst.q, expected.q, "{code:?} {be:?} M={t}");
+                            assert_eq!(dst.scale.to_bits(), expected.scale.to_bits());
+                            assert_eq!(dst.sum, expected.sum);
+                        }
+                    }
+                }
+            }
+            let input = inputs(k, 1);
+            let short = Projection {
+                weights: &b[..b.len() - 1],
+                ..up
+            };
+            assert!(gate
+                .gate_up_blocks(&short, 128, &input, None, &mut [input[0]], Backend::Auto)
+                .is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn measure(sweep: bool) {
+        use std::time::Instant;
+        sched::pin_current_thread(7).unwrap();
+        for (k, n) in [(2048, 512), (512, 2048), (2048, 4096)] {
+            let scales = vec![0.001; n];
+            let signs = bytes(n / 8);
+            for code in CodeId::RCO {
+                if !sweep && !matches!(code, CodeId::Fq3p5 | CodeId::Fq4 | CodeId::Fq6) {
+                    continue;
+                }
+                let plan = MatrixPlan {
+                    code,
+                    k,
+                    n,
+                    order: TileOrder::InputMajor,
+                    unit: code.spec().unit,
+                };
+                let weights = bytes(plan.bytes().unwrap());
+                let p = Projection {
+                    plan,
+                    weights: &weights,
+                    scales: &scales,
+                    out_signs: Some(&signs),
+                };
+                for t in [1, 2, 3, 4, 5, 6, 8, 12, 16] {
+                    if !sweep && !matches!(t, 1 | 4 | 6 | 8) {
+                        continue;
+                    }
+                    let a = inputs(k, t);
+                    let mut y = vec![0.; t * n];
+                    let mut run = |be| {
+                        p.project(&a, &mut y, be).unwrap();
+                        std::hint::black_box(&y);
+                    };
+                    let mut sample = |be| {
+                        run(be);
+                        let reps = if k * n > 1 << 20 { 2 } else { 10 };
+                        let start = Instant::now();
+                        for _ in 0..reps {
+                            run(be);
+                        }
+                        start.elapsed().as_nanos() / reps
+                    };
+                    if sweep {
+                        let s = Backend::Sdot;
+                        let m = Backend::I8mm;
+                        let pairs = [sample(s), sample(m), sample(m), sample(s)];
+                        println!("sweep {k} {n} {code:?} {t} {pairs:?}");
+                    } else {
+                        let mut times = std::array::from_fn::<_, 5, _>(|_| sample(Backend::Auto));
+                        times.sort_unstable();
+                        println!("proj {k} {n} {code:?} {t} {}", times[2]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "physical X Elite release timing"]
+    fn projections() {
+        measure(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "physical X Elite SDOT/I8MM ABBA"]
+    fn crossovers() {
+        measure(true)
+    }
 }
