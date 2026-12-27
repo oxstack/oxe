@@ -1,6 +1,11 @@
 //! Byte accounting for the Qwen4-35B text trunk. Budget excludes OS reserve.
 use std::io::{Error, Result};
 const MIB: u64 = 1 << 20;
+
+mod verify;
+pub(crate) use verify::checkpoint_bytes;
+pub use verify::{qwen_depth, verify_workspace, DEFAULT_DRAFT_DEPTH};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FitqExpertResidency {
     Resident,

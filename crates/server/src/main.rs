@@ -1720,9 +1720,10 @@ fn main() {
             } else if let Some(d) = draft {
                 let limits = fitq::dflash::admission(d, n_ctx)
                     .unwrap_or_else(|e| prepare_flags::invalid(e.to_string()));
-                draft_n_max.unwrap_or(5.min(limits.max_depth))
+                draft_n_max
+                    .unwrap_or(server::fitq_engine::DEFAULT_DRAFT_DEPTH.min(limits.max_depth))
             } else {
-                draft_n_max.unwrap_or(5)
+                draft_n_max.unwrap_or(server::fitq_engine::DEFAULT_DRAFT_DEPTH)
             };
             let eng = server::fitq_engine::Native::open_with_draft(
                 model.as_ref(),

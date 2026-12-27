@@ -149,10 +149,6 @@ impl FitqQwen4Engine<'_> {
         {
             return Err(invalid());
         }
-        #[cfg(feature = "npu-prefill")]
-        if matches!(exec, Executor::HybridQFloat(..)) {
-            return Err(invalid());
-        }
         // Check every bank before drafting or arming any rollback journal.
         let backend = Some(self.backend(exec));
         for c in chains.iter() {
@@ -170,6 +166,7 @@ impl FitqQwen4Engine<'_> {
             }
         }
         let width = 4 * self.s.d;
+        self.scored_ids.clear();
         let mut x = Vec::new();
         for c in chains.iter_mut() {
             self.with_bank(c.slot.as_deref_mut(), |e| {
@@ -201,7 +198,7 @@ impl FitqQwen4Engine<'_> {
         let mut cpu;
         #[cfg(feature = "npu-prefill")]
         let trunk = match &mut *exec {
-            Executor::Hybrid(team, _) => {
+            Executor::Hybrid(team, _) | Executor::HybridQFloat(team, ..) => {
                 cpu = Executor::CpuTeam(team);
                 &mut cpu
             }
@@ -249,8 +246,8 @@ impl FitqQwen4Engine<'_> {
                 }
             }
         }
-        let y = self.head.mix(exec, &x)?.0;
-        let logits = self.logits(exec, &y)?;
+        let y = self.head.mix(trunk, &x)?.0;
+        let logits = self.logits(trunk, &y)?;
         if logits.len() != x.len() / width * self.s.vocab {
             return Err(invalid());
         }

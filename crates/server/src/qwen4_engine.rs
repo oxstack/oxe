@@ -1966,7 +1966,7 @@ fn merge_history_into_verify_tree(
 
 /// Build the trailing context slice `[..., anchor]` for `WorkspaceSam` queries without heap allocation.
 #[inline]
-fn build_workspace_sam_tail(
+pub(crate) fn build_workspace_sam_tail(
     live_tokens: &[u32],
     anchor: u32,
     buf: &mut [u32; crate::workspace_sam::SAM_QUERY_WINDOW],
@@ -2201,8 +2201,8 @@ fn try_sam_bypass_with_min_match(
 
 /// Arbitrate `0.00 ms` verbatim SAM bypass (`SAM-15`): query live `sam` first (`min_match >= 5`),
 /// then fall back to tenant-scoped `WorkspaceSam` (`min_match >= 6`). Returns `(hit, from_workspace)`.
-#[cfg(test)]
-fn try_sam_bypass(
+#[cfg(any(test, target_arch = "aarch64", feature = "fitq-testkit"))]
+pub(crate) fn try_sam_bypass(
     sam: &model::dflash::SuffixAutomaton,
     sam_len_matches_pos: bool,
     workspace_scope: Option<&crate::workspace_sam::WorkspaceSamScope>,

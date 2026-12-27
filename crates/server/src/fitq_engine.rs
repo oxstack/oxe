@@ -1,5 +1,6 @@
 //! One owner thread keeps the model, borrowed views, pinned pool and causal
 //! state together. A bounded rendezvous never queues unbounded logits or KV.
+mod spec;
 use crate::engine::{CascadeCheckpoint, Engine, EngineError, Result};
 use fitq::counters::ExpertMonitor;
 use fitq::state::{Layout, Transfer};
@@ -19,6 +20,9 @@ use std::{
 };
 
 use oxe_control::checkpoint::NativeFamily as Architecture;
+use qwen4exp::fitq_admission::qwen_depth;
+pub use qwen4exp::fitq_admission::DEFAULT_DRAFT_DEPTH;
+
 fn architecture(path: &Path) -> io::Result<Architecture> {
     oxe_control::checkpoint::inspect(path)?
         .and_then(|info| info.native_family())
@@ -87,7 +91,8 @@ enum Op {
     Rewind(usize, Vec<u32>),
     Prompt,
     Decode,
-    Greedy(usize, usize),
+    Greedy(usize, usize, Vec<u32>),
+    Linear(Vec<u32>),
     Score(usize),
     Trim(usize, Vec<u32>),
     Sample(f64, [f64; 3]),
@@ -136,6 +141,8 @@ pub struct Native {
     // submission (e.g. an explicit checkpoint inside a full device tile).
     device_end: Option<usize>,
     sampled_mtp: bool,
+    copies: spec::Copies,
+    neural: spec::NeuralDepth,
     copy_limit: std::cell::Cell<usize>,
     max_depth: usize,
     depth: usize,
@@ -189,6 +196,32 @@ impl Native {
             "kv": self.kv_layout, "active_backend": self.active_backend(),
             "expert_slots_per_layer": experts.resident, "experts_per_layer": experts.total,
         })
+    }
+
+    fn greedy_round(&mut self, token: u32, op: Op) -> Result<(Vec<u32>, Vec<u32>)> {
+        self.spec_start = self.tokens.len();
+        let depth = match &op {
+            Op::Greedy(k, ..) => *k,
+            Op::Linear(block) => block.len() - 1,
+            _ => return Err(stopped()),
+        };
+        let (ids, proposed, copy) = match self.request(op, &[token])? {
+            Output::Verified {
+                ids,
+                proposed,
+                copy,
+            } => (ids, proposed, copy),
+            Output::Tokens(ids) => (ids, depth, false),
+            _ => return Err(stopped()),
+        };
+        let extra = &ids[..ids.len() - 1];
+        self.tokens.extend_from_slice(extra);
+        self.copies.commit(&[token]);
+        self.record_drafts(proposed, extra.len(), copy);
+        if self.linear_capable() && !copy {
+            self.neural.observe(proposed, extra.len());
+        }
+        Ok((extra.to_vec(), ids))
     }
 
     fn record_drafts(&mut self, proposed: usize, accepted: usize, copy: bool) {
@@ -289,6 +322,10 @@ impl Native {
         };
         identity.update(native.arith_id());
         identity.update([u8::from(native.max_depth > 0)]);
+        // External Qwen drafts now persist the copy ladder alongside their KV.
+        if arch == Architecture::Qwen && external {
+            identity.update(b"copy-v1");
+        }
         native.model_key = identity.finalize().into();
         Ok(native)
     }
@@ -422,7 +459,9 @@ impl Native {
                                 }
                                 Op::Prompt => Output::Row(session.prefill(ids, &mut prefill)?),
                                 Op::Decode => Output::Row(session.decode(ids[0])?),
-                                Op::Greedy(k, _) => Output::Tokens(session.speculative(ids[0], k)?),
+                                Op::Greedy(k, _, _) => {
+                                    Output::Tokens(session.speculative(ids[0], k)?)
+                                }
                                 Op::Score(k) => Output::Points(session.score_points(ids[0], k)?),
                                 Op::Trim(start, keep) | Op::Rewind(start, keep) => {
                                     session.rewind(start + keep.len(), None)?;
@@ -547,7 +586,9 @@ impl Native {
                                     }
                                     Output::Row(session.prefill_last(ids)?)
                                 }
-                                Op::Greedy(k, _) => Output::Tokens(session.speculative(ids[0], k)?),
+                                Op::Greedy(k, _, _) => {
+                                    Output::Tokens(session.speculative(ids[0], k)?)
+                                }
                                 Op::Score(k) => Output::Points(session.score_points(ids[0], k)?),
                                 Op::Trim(start, keep) => {
                                     session.trim_verified(start, &keep)?;
@@ -569,8 +610,7 @@ impl Native {
             Architecture::Qwen => (),
         }
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let depth = if external { depth } else { depth.min(3) };
+        let depth = qwen_depth(depth, external);
         let mtp = depth > 0 && !external;
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
             let model = if preverified {
@@ -586,9 +626,7 @@ impl Native {
             } else {
                 0
             };
-            // Keep existing depth defaults. Explicitly requested longer
-            // bursts include the intermediate GDN slabs in admission.
-            let checkpoints = if depth > 5 { depth * (80 << 20) } else { 0 };
+            let checkpoints = qwen4exp::fitq_admission::verify_workspace(depth)?;
             let weights = model.active_weights()?;
             // Qwen4 selects eight of its 256 experts per token.
             crate::routing::configure_weights(
@@ -633,7 +671,7 @@ impl Native {
             if checkpoints > 0 {
                 session.reserve_verify(depth, checkpoints)?;
             }
-            session.set_context_copy(mtp)?;
+            session.set_context_copy(depth > 0)?;
             if let Some(d) = load_draft()? {
                 session.attach_dflash(d, depth)?;
             }
@@ -687,7 +725,7 @@ impl Native {
             // The largest supported sidecar and loader scratch fit in
             // 176 MiB. Keep the same headroom for subsequent BF16 staging.
             let room = budget - if gpu || metal { 512 << 20 } else { 0 };
-            let head = mtp
+            let head = depth > 0
                 && room - plan.total >= 176 << 20
                 && discover_head(&path, |p| match session.load_discovered_head(p) {
                     Ok(()) => true,
@@ -830,6 +868,8 @@ impl Native {
             model_key: [0; 32],
             device_end: Some(0),
             sampled_mtp: false,
+            copies: Default::default(),
+            neural: Default::default(),
             copy_limit: std::cell::Cell::new(0),
             max_depth: 0,
             depth: 0,
@@ -889,15 +929,21 @@ impl Native {
 fn discover_head(dir: &Path, mut load: impl FnMut(&Path) -> bool) -> bool {
     let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
     let canonical = dir.join("lm_head.svd256.fqsv");
-    if regular(&canonical) && load(&canonical) {
-        return true;
+    let draft = dir.join("draft.fqsv");
+    for path in [&canonical, &draft] {
+        if regular(path) && load(path) {
+            return true;
+        }
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for path in entries
             .flatten()
             .map(|e| e.path())
             .filter(|path| {
-                path.extension().is_some_and(|x| x == "fqsv") && path != &canonical && regular(path)
+                path.extension().is_some_and(|x| x == "fqsv")
+                    && path != &canonical
+                    && path != &draft
+                    && regular(path)
             })
             .take(16)
         {
@@ -1016,17 +1062,15 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                         session.trim_points(exec, keep)?;
                         Output::Tokens(vec![])
                     }
-                    Op::Greedy(k, limit) => {
+                    Op::Linear(ref ids) => Output::Verified {
+                        ids: session.verify_linear(exec, ids)?,
+                        proposed: ids.len() - 1,
+                        copy: true,
+                    },
+                    Op::Greedy(k, limit, ref sam) => {
                         let before = session.context_copy_stats().map(|(bursts, _)| bursts);
-                        let ids = if before.is_some()
-                            && matches!(
-                                session.identity(),
-                                Some(
-                                    qwen4exp::fitq_draft::PrefillIdentity::OryonA8_128
-                                        | qwen4exp::fitq_draft::PrefillIdentity::HexagonA8_128
-                                )
-                            ) {
-                            session.context_copy_step_with(exec, tokens[0], limit, k)?
+                        let ids = if before.is_some() {
+                            session.greedy_step_with_sam(exec, tokens[0], limit, k, sam)?
                         } else {
                             session.speculative_step_with(exec, tokens[0], k)?
                         };
@@ -1125,6 +1169,9 @@ impl BatchEngine for Native {
     fn ragged(&self) -> bool {
         true
     }
+    fn scoped_copies(&self) -> bool {
+        self.linear_capable()
+    }
     fn chat_fits(&self, count: usize, history: usize, _: usize) -> bool {
         // KV including MTP, two GDN banks, convolution, transient logits
         // and packed workspace. Charge unmaterialized pages on every join.
@@ -1174,6 +1221,7 @@ impl BatchEngine for Native {
             .into_iter()
             .chain(ids)
             .map(|t| Chain {
+                tool: false,
                 tokens: vec![t],
                 neural: 0,
             })
@@ -1314,6 +1362,8 @@ impl Engine for Native {
         2048
     }
     fn reset(&mut self) {
+        self.copies.invalidate();
+        self.neural = Default::default();
         self.copy_limit.set(0);
         self.spec_start = 0;
         self.device_end = Some(0);
@@ -1340,11 +1390,48 @@ impl Engine for Native {
             self.row(Op::Prompt, &tokens[device..])?;
         }
         self.spec_start = self.tokens.len();
+        self.copies.commit(tokens);
+        self.neural = Default::default();
         Ok(&self.logits)
     }
     fn decode(&mut self, token: u32) -> Result<&[f32]> {
         self.spec_start = self.tokens.len() + 1;
-        self.row(Op::Decode, &[token])
+        self.row(Op::Decode, &[token])?;
+        self.copies.commit(&[token]);
+        Ok(&self.logits)
+    }
+    fn set_sam_scope(&mut self, scope: Option<crate::workspace_sam::WorkspaceSamScope>) {
+        self.neural = Default::default();
+        if self.linear_capable() {
+            self.copies.bind(scope);
+        }
+    }
+    fn consume_spec_token(&mut self, token: u32) {
+        self.copies.commit(&[token]);
+    }
+    fn linear_capable(&self) -> bool {
+        self.kv_layout == "q4_0" && self.max_depth > 0
+    }
+    fn decode_linear(
+        &mut self,
+        block: &[u32],
+        retain: bool,
+    ) -> Result<Option<crate::engine::VerifiedBlock>> {
+        if retain
+            || !self.linear_capable()
+            || self.depth == 0
+            || !(2..=self.linear_draft_limit() + 1).contains(&block.len())
+            || block.len() > self.ctx - self.tokens.len()
+            || block.iter().any(|&id| id as usize >= self.vocab)
+        {
+            return Ok(None);
+        }
+        let (extra, winners) = self.greedy_round(block[0], Op::Linear(block.to_vec()))?;
+        Ok(Some(crate::engine::VerifiedBlock {
+            extra,
+            winners,
+            rows: Vec::new(),
+        }))
     }
     fn spec_max_depth(&self) -> usize {
         self.max_depth
@@ -1363,25 +1450,26 @@ impl Engine for Native {
         if k == 0 {
             return Ok(None);
         }
-        self.spec_start = self.tokens.len();
         let limit = self
             .copy_limit
             .replace(0)
             .max(k + 1)
             .min(self.ctx - self.tokens.len());
-        let (ids, proposed, copy) = match self.request(Op::Greedy(k, limit), &[token])? {
-            Output::Verified {
-                ids,
-                proposed,
-                copy,
-            } => (ids, proposed, copy),
-            Output::Tokens(ids) => (ids, k, false),
-            _ => return Err(stopped()),
+        let sam = if self.linear_capable() {
+            self.copies.propose(&self.tokens, token, limit - 1)
+        } else {
+            Vec::new()
         };
-        let extra = &ids[..ids.len() - 1];
-        self.tokens.extend_from_slice(extra);
-        self.record_drafts(proposed, extra.len(), copy);
-        Ok(Some((extra.to_vec(), ids)))
+        let k = if self.linear_capable() && sam.is_empty() {
+            self.neural.next(k)
+        } else {
+            k
+        };
+        if k == 0 {
+            return Ok(None);
+        }
+        self.greedy_round(token, Op::Greedy(k, limit, sam))
+            .map(Some)
     }
     fn spec_rewind(&mut self, keep: usize) -> Result<()> {
         let end = self
@@ -1396,6 +1484,7 @@ impl Engine for Native {
             let kept = self.tokens[self.spec_start..end].to_vec();
             self.request(Op::Rewind(self.spec_start, kept), &[])?;
             self.tokens.truncate(end);
+            self.copies.invalidate();
             self.logits.clear();
             self.spec_start = end;
         }
@@ -1651,7 +1740,7 @@ fn fitq_verified_bonus_and_rewind() {
                     assert_eq!(kept, [2, 3]);
                     Output::Tokens(vec![])
                 }
-                Op::Greedy(3, 4) => {
+                Op::Greedy(3, 4, _) => {
                     assert_eq!(batch.tokens, [2]);
                     Output::Tokens(vec![3, 4, 5])
                 }
@@ -1809,7 +1898,7 @@ fn fitq_modes_keep_exact_prefill_and_recursive_mtp() {
         for batch in requests {
             let output = match batch.op {
                 Op::Prompt => Output::Row(vec![0.; 8]),
-                Op::Greedy(5, 6) => Output::Tokens(vec![3]),
+                Op::Greedy(5, 6, _) => Output::Tokens(vec![3]),
                 _ => panic!("unexpected operation"),
             };
             replies.send(Ok(output)).unwrap();
@@ -1856,6 +1945,77 @@ mod tests {
     use tokenizer::gguf_meta::Meta;
 
     #[test]
+    fn discovered_fqsv_proposes_for_mtp_and_dflash_only() -> io::Result<()> {
+        use qwen4exp::fitq_draft::greedy;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        testkit::write(root);
+        let companion = root.join("companion");
+        fitq::pack::draft_fixture(&companion, 128, true, &"a".repeat(64))?;
+        let model = FitqModel::open(root, false)?;
+        let views = model.load()?;
+        let digest = model.manifest()["meta"]["tensor_sha256"]["lm_head.weight"]
+            .as_str()
+            .unwrap();
+        let mut file = b"FQSV2562".to_vec();
+        for i in (0..64).step_by(2) {
+            file.push(u8::from_str_radix(&digest[i..i + 2], 16).unwrap());
+        }
+        // A valid but deliberately poor rank-256 projection. Equal
+        // approximate scores cannot replace the target's real readout.
+        let mut payload = 256u32.to_le_bytes().to_vec();
+        payload.resize(4 + 264 * 128 * 4, 0);
+        payload.extend(1f32.to_le_bytes().repeat(128));
+        payload.resize(payload.len() + 128 * 9 * 2 + 32, 0);
+        payload.resize(payload.len() + 128 * 256, 128);
+        file.extend(Sha256::digest(&payload));
+        file.extend(payload);
+        let canonical = root.join("lm_head.svd256.fqsv");
+        let alternate = root.join("draft.fqsv");
+        std::fs::write(&canonical, &file)?;
+        for external in [false, true] {
+            let mut target = if external {
+                std::fs::rename(&canonical, &alternate)?;
+                std::fs::write(&canonical, &file[..72])?;
+                let mut target = testkit::session(&views)?;
+                target.attach_dflash(fitq::dflash::DFlash2::open(&companion, 64, 1 << 30)?, 3)?;
+                target
+            } else {
+                testkit::mtp_session(&views)?
+            };
+            let mut tried = 0;
+            assert!(discover_head(root, |p| {
+                tried += 1;
+                target.load_discovered_head(p).is_ok()
+            }));
+            assert_eq!(tried, 1 + usize::from(external));
+            let mut plain = testkit::session(&views)?;
+            let mut cpu = Executor::Cpu;
+            let prompt = [3, 7, 11];
+            let initial = plain.prefill(&mut cpu, &prompt)?;
+            assert_eq!(target.prefill(&mut cpu, &prompt)?, initial);
+            let mut token = greedy(&initial)? as u32;
+            let ids = target.speculative_step_with(&mut cpu, token, 3)?;
+            assert_eq!(target.last_proposals(), 3);
+            for next in ids {
+                assert_eq!(next, greedy(&plain.step(token)?)? as u32);
+                token = next;
+            }
+            assert_eq!(target.step(token)?, plain.step(token)?);
+        }
+        *file.last_mut().unwrap() ^= 1;
+        std::fs::write(&alternate, file)?;
+        let mut fallback = testkit::mtp_session(&views)?;
+        assert!(!discover_head(root, |p| fallback
+            .load_discovered_head(p)
+            .is_ok()));
+        fallback.step(3)?;
+        fallback.speculative_step_with(&mut Executor::Cpu, 4, 5)?;
+        assert_eq!(fallback.last_proposals(), 5);
+        Ok(())
+    }
+
+    #[test]
     fn dflash_strict_burst_rewind_and_state() -> io::Result<()> {
         let dir = tempfile::tempdir()?;
         testkit::write(dir.path());
@@ -1866,6 +2026,8 @@ mod tests {
         let mut engine = testkit::session(&views)?;
         let mut plain = testkit::session(&views)?;
         let mut cpu = Executor::Cpu;
+        engine.reserve_verify(3, 2 << 20)?;
+        engine.set_context_copy(true)?;
         engine.attach_dflash(fitq::dflash::DFlash2::open(&path, 64, 1 << 30)?, 3)?;
         let prompt = [2, 4, 6, 7];
         assert_eq!(
@@ -1901,6 +2063,8 @@ mod tests {
             let model = FitqModel::open(&root, false)?;
             let views = model.load()?;
             let mut engine = testkit::session(&views)?;
+            engine.reserve_verify(3, 2 << 20)?;
+            engine.set_context_copy(true)?;
             engine.attach_dflash(fitq::dflash::DFlash2::open(&path, 32, 1 << 30)?, 3)?;
             run(
                 requests,
@@ -2052,6 +2216,7 @@ mod tests {
                     }
                     expected.push(rows);
                     chains.push(Chain {
+                        tool: false,
                         tokens: ids,
                         neural: if step == 2 { 1 } else { 0 },
                     });
@@ -2216,7 +2381,7 @@ mod tests {
             let prompt = [1, 2, 3];
             engine.prefill(&prompt).unwrap();
             plain.prefill(&mut Executor::Cpu, &prompt).unwrap();
-            engine.request(Op::Greedy(5, 6), &[4]).unwrap();
+            engine.request(Op::Greedy(5, 6, vec![]), &[4]).unwrap();
             engine.request(Op::Rewind(3, vec![4]), &[]).unwrap();
             if reset {
                 engine.reset();
@@ -2227,15 +2392,25 @@ mod tests {
             assert_eq!(engine.decode(5).unwrap(), plain.step(5).unwrap());
         }
     }
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_fitq_http() {
-        let dir = tempfile::tempdir().unwrap();
-        testkit::write(dir.path());
-        let path = dir.path().to_owned();
-        let mut eng = Native::launch(256, 128, move |requests, replies| {
+    fn http_engine(dir: &Path, requested: usize) -> Native {
+        let depth = qwen_depth(requested, false);
+        let path = dir.to_owned();
+        let mut eng = Native::launch(1024, 128, move |requests, replies| {
             let model = FitqModel::open(&path, false)?;
             let views = model.load()?;
-            let mut session = testkit::mtp_session(&views)?;
+            let mut session = if depth == 0 {
+                testkit::session(&views)?
+            } else {
+                let mut target = testkit::mtp_session(&views)?;
+                target.set_context_copy(true)?;
+                if depth >= 2 {
+                    target.reserve_verify(
+                        depth,
+                        qwen4exp::fitq_admission::verify_workspace(depth)?,
+                    )?;
+                }
+                target
+            };
             run(
                 requests,
                 replies,
@@ -2248,9 +2423,13 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        eng.depth = 3;
-        eng.max_depth = 3;
-        eng.sampled_mtp = true;
+        eng.depth = depth;
+        eng.max_depth = depth;
+        eng.sampled_mtp = depth > 0;
+        eng
+    }
+
+    fn http_state(eng: Native) -> Arc<State<Native>> {
         let chars = tokenizer::unicode::byte_to_cpt_table();
         let tok = tokenizer::Tokenizer::from_metadata(&HashMap::from([
             ("tokenizer.ggml.model".into(), Meta::Str("gpt2".into())),
@@ -2282,7 +2461,166 @@ mod tests {
             idle_reprefill: false,
             engine_status: Some(eng.engine_status(false)),
         };
-        let st = Arc::new(State::new(cfg, tok, Worker::new(eng, 0)).unwrap());
+        Arc::new(State::new(cfg, tok, Worker::new(eng, 0)).unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_and_explicit_mtp_five() {
+        let dir = tempfile::tempdir().unwrap();
+        testkit::write(dir.path());
+        for requested in [DEFAULT_DRAFT_DEPTH, 5] {
+            let mut native = http_engine(dir.path(), requested);
+            let mut plain = http_engine(dir.path(), 0);
+            let prompt = [3, 9, 1, 2];
+            let mut token = crate::sampling::argmax(plain.prefill(&prompt).unwrap());
+            native.prefill(&prompt).unwrap();
+            assert_eq!(native.spec_max_depth(), 5);
+            let (_, winners) = native.decode_spec_argmax(token).unwrap().unwrap();
+            assert_eq!(native.cascade_checkpoint().mtp.0, 5);
+            for next in winners {
+                assert_eq!(next, plain.decode_argmax(token).unwrap());
+                token = next;
+            }
+            assert_eq!(native.decode(token).unwrap(), plain.decode(token).unwrap());
+        }
+    }
+
+    #[test]
+    fn native_text_and_tool_history() {
+        use serde_json::json;
+        let template =
+            chat::ChatTemplate::new(qwen4exp::fitq_tokenizer::CHAT, "", "<|im_end|>").unwrap();
+        let render = |body| {
+            let inputs = chat::chat_inputs(&body, &Default::default(), &template).unwrap();
+            chat::apply(&template, &inputs).unwrap().prompt
+        };
+        let prompt = render(json!({"messages":[{"role":"user","content":"Hello"}]}));
+        assert_eq!(prompt, "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>");
+        let prompt = render(json!({
+            "messages":[
+                {"role":"user","content":"Read"},
+                {"role":"assistant","tool_calls":[{"type":"function","function":{"name":"read","arguments":{"path":"foo","lines":2}}}]},
+                {"role":"tool","content":"first"},
+                {"role":"tool","content":"second"}
+            ],
+            "tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","required":["path"]}}}]
+        }));
+        assert!(prompt.contains("<tools>") && prompt.contains("required"));
+        assert!(prompt.contains("<tool_call>\n<function=read>\n<parameter=path>\nfoo\n</parameter>\n<parameter=lines>\n2\n</parameter>\n</function>\n</tool_call>"), "{prompt}");
+        assert!(prompt.contains("<|im_start|>user\n<tool_response>\nfirst\n</tool_response>\n<tool_response>\nsecond\n</tool_response><|im_end|>"));
+    }
+
+    async fn json_request(
+        st: &Arc<State<Native>>,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> serde_json::Value {
+        use crate::service::{handle, Reply};
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let data = body.map(serde_json::Value::to_string).unwrap_or_default();
+        let Reply::Json(code, reply) = handle(st.clone(), method, path, "", data.as_bytes()).await
+        else {
+            panic!("unexpected stream");
+        };
+        assert_eq!(code, 200, "{path} {reply}");
+        reply
+    }
+
+    #[tokio::test]
+    async fn verified_workspace_and_tool_sam_on_all_native_routes() {
+        use serde_json::json;
+        let dir = tempfile::tempdir().unwrap();
+        // The first five schema proposals match, then the target diverges.
+        let sequence = br#">{"name1234567890ABCDEF"#;
+        testkit::write_sequence(dir.path(), sequence);
+        let plain = http_state(http_engine(dir.path(), 0));
+        let spec = http_state(http_engine(dir.path(), DEFAULT_DRAFT_DEPTH));
+        let schema =
+            json!({"type":"object","properties":{"path":{"type":"string"}},"required":["path"]});
+        for (route, pointer, tool) in [
+            (
+                "/v1/chat/completions",
+                "/choices/0/message/content",
+                json!({"type":"function","function":{"name":"read","parameters":schema}}),
+            ),
+            (
+                "/v1/responses",
+                "/output/0/content/0/text",
+                json!({"type":"function","name":"read","parameters":schema}),
+            ),
+            (
+                "/v1/messages",
+                "/content/0/text",
+                json!({"name":"read","input_schema":schema}),
+            ),
+        ] {
+            for stage in ["sam", "tool_sam"] {
+                let mut body = json!({"model":"fitq-mini","temperature":0,"chat_template_kwargs":{"enable_thinking":false}});
+                let count = if stage == "sam" { 17 } else { 8 };
+                if route == "/v1/responses" {
+                    body["input"] = json!("Hello");
+                    body["max_output_tokens"] = json!(count);
+                } else {
+                    body["messages"] = json!([{"role":"user","content":"Hello"}]);
+                    body["max_tokens"] = json!(count);
+                }
+                if stage == "tool_sam" {
+                    body["tools"] = json!([tool]);
+                } else {
+                    let scope = spec.sam_scope(0, None, false).unwrap();
+                    let history = b"</think"
+                        .iter()
+                        .chain(sequence)
+                        .map(|&id| u32::from(id))
+                        .collect::<Vec<_>>();
+                    scope.observe_tokens(&history);
+                }
+                let baseline = json_request(&plain, route, Some(&body)).await;
+                let before = json_request(&spec, "/status", None).await;
+                let reply = json_request(&spec, route, Some(&body)).await;
+                let after = json_request(&spec, "/status", None).await;
+                let expected = std::str::from_utf8(&sequence[1..=count]).unwrap();
+                // The fixture has exactly one token per ASCII byte.
+                assert_eq!(
+                    baseline.pointer(pointer).and_then(|v| v.as_str()),
+                    Some(expected),
+                    "{route} {baseline}"
+                );
+                assert_eq!(
+                    reply.pointer(pointer),
+                    baseline.pointer(pointer),
+                    "{route} {reply}"
+                );
+                assert_eq!(
+                    spec.lock_worker().engine.tokens,
+                    plain.lock_worker().engine.tokens
+                );
+                let accepted = |status: &serde_json::Value, name: &str| {
+                    status["throughput"]["runtime"]["cascade"][name]["accepted"]
+                        .as_u64()
+                        .unwrap_or(0)
+                };
+                let gained = accepted(&after, stage) - accepted(&before, stage);
+                assert!(
+                    gained >= if stage == "sam" { 15 } else { 2 },
+                    "{route} {stage} accepted {gained}"
+                );
+                let other = if stage == "sam" { "tool_sam" } else { "sam" };
+                assert_eq!(
+                    accepted(&after, other),
+                    accepted(&before, other),
+                    "{route} {stage} counted twice"
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_fitq_http() {
+        let dir = tempfile::tempdir().unwrap();
+        testkit::write(dir.path());
+        let st = http_state(http_engine(dir.path(), 3));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(crate::http::serve(st, listener));

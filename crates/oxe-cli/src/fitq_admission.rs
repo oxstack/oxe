@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use oxe_control::checkpoint::inspect;
 
+#[path = "../../qwen4exp/src/fitq_admission/verify.rs"]
+mod verify;
+
 fn companion(
     path: &Path,
     target: &Checkpoint,
@@ -180,6 +183,23 @@ pub(super) fn report(
     let staging = matches!(p.npu_prefill.as_deref(), Some("device" | "emu"))
         || (cfg!(target_os = "linux") && matches!(p.npu_prefill.as_deref(), None | Some("auto")));
     let padded = (ctx as u64).next_multiple_of(2048);
+    let mut depth = p.draft_n_max;
+    let draft_workspace = match &draft {
+        Some((dir, _)) if native => {
+            let limits =
+                fitq::dflash::admission(dir, ctx).map_err(|e| format!("FITQ DFlash2: {e}"))?;
+            if depth.is_some_and(|k| k > limits.max_depth) {
+                return Err(format!(
+                    "FITQ DFlash2 supports at most {} drafts per block",
+                    limits.max_depth
+                ));
+            }
+            depth.get_or_insert(verify::DEFAULT_DRAFT_DEPTH.min(limits.max_depth));
+            limits.workspace
+        }
+        _ if family == Mini && mtp => ctx as u64 * 2048 * 4,
+        _ => 0,
+    };
     let (kv, workspace, layout) = match family {
         Mini => {
             let b =
@@ -197,9 +217,14 @@ pub(super) fn report(
         ),
         Qwen if native => {
             let kv = 8960;
-            let journal = match p.draft_n_max {
-                Some(k) if (mtp || draft.is_some()) && k > 5 => k as u64 * (80 << 20),
-                _ => 0,
+            let journal = if mtp || draft.is_some() {
+                let k = verify::qwen_depth(
+                    depth.unwrap_or(verify::DEFAULT_DRAFT_DEPTH),
+                    draft.is_some(),
+                );
+                verify::verify_workspace(k).map_err(|e| e.to_string())? as u64
+            } else {
+                0
             };
             let teacher = if mtp { 896 * padded + (68 << 20) } else { 0 };
             let npu = if staging {
@@ -229,23 +254,6 @@ pub(super) fn report(
                 quant,
             )
         }
-    };
-    let mut depth = p.draft_n_max;
-    let draft_workspace = match &draft {
-        Some((dir, _)) if native => {
-            let limits =
-                fitq::dflash::admission(dir, ctx).map_err(|e| format!("FITQ DFlash2: {e}"))?;
-            if depth.is_some_and(|k| k > limits.max_depth) {
-                return Err(format!(
-                    "FITQ DFlash2 supports at most {} drafts per block",
-                    limits.max_depth
-                ));
-            }
-            depth.get_or_insert(5.min(limits.max_depth));
-            limits.workspace
-        }
-        _ if family == Mini && mtp => ctx as u64 * 2048 * 4,
-        _ => 0,
     };
     let scratch = workspace
         .checked_add(draft_workspace)
@@ -430,10 +438,21 @@ fn recursive_and_hybrid_budgets() {
         let r = run(&p);
         assert_eq!(r["speculative"], true);
         let budget = &r["limits"]["allocation_budget"];
-        assert_eq!(
-            budget["scratch_bytes"],
-            (2u64 << 30) + (68 << 20) + 896 * 4096 + staging
-        );
+        let base = (2u64 << 30) + (68 << 20) + 896 * 4096 + staging;
+        let journal =
+            |depth| verify::verify_workspace(verify::qwen_depth(depth, false)).unwrap() as u64;
+        assert_eq!(budget["scratch_bytes"], base + journal(5));
+        for depth in [1, 2, 3, 5, 8] {
+            p.draft_n_max = Some(depth);
+            let r = run(&p);
+            assert_eq!(
+                r["limits"]["allocation_budget"]["scratch_bytes"],
+                base + journal(depth)
+            );
+            let required = r["required_bytes"].as_u64().unwrap();
+            assert!(report(Path::new("model"), &target, &p, None, Some(required - 1)).is_err());
+        }
+        p.draft_n_max = None;
         p.spec_mtp = Some(false);
         let r = run(&p);
         assert_eq!(r["speculative"], false);

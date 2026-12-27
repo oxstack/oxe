@@ -15,6 +15,7 @@ pub(crate) trait ChatState {
 pub(crate) struct Chain {
     pub tokens: Vec<u32>,
     pub neural: usize,
+    pub tool: bool,
 }
 
 pub(super) fn propose(
@@ -22,6 +23,7 @@ pub(super) fn propose(
     pos: usize,
     ctx: usize,
     limits: (usize, usize),
+    scoped: bool,
 ) -> Chain {
     let anchor = slot.pending_tok.expect("active slot");
     let cap = limits
@@ -36,6 +38,19 @@ pub(super) fn propose(
         );
     let mut tokens = vec![];
     if cap > 0 && slot.greedy_spec_ok() {
+        if scoped {
+            if let Some(block) = slot
+                .tool_sam
+                .as_mut()
+                .and_then(|tool| tool.propose(&slot.tokens, cap.min(15)))
+            {
+                return Chain {
+                    tokens: block.to_vec(),
+                    neural: 0,
+                    tool: true,
+                };
+            }
+        }
         let sam = &mut slot.primary_draft.sam;
         // A primary may have stepped alone before a peer arrived.
         if sam.len() < slot.prompt.len() {
@@ -46,18 +61,36 @@ pub(super) fn propose(
         if start < end {
             sam.extend_slice(&slot.tokens[start..end]);
         }
-        sam.try_draft(anchor, 6, 1, cap, &mut tokens);
+        let hit = if scoped {
+            sam.try_draft(anchor, 5, 4, cap.min(15), &mut tokens)
+        } else {
+            sam.try_draft(anchor, 6, 1, cap, &mut tokens)
+        };
+        if !hit && scoped && !slot.gp.ephemeral {
+            if let Some(scope) = &slot.gp.sam_scope {
+                let mut tail = [0; crate::workspace_sam::SAM_QUERY_WINDOW];
+                let suffix = &sam.tokens()[sam.len().saturating_sub(tail.len() - 1)..];
+                tail[..suffix.len()].copy_from_slice(suffix);
+                tail[suffix.len()] = anchor;
+                scope.try_draft_min_avail(&tail[..=suffix.len()], 6, 4, cap.min(15), &mut tokens);
+            }
+        }
         tokens.insert(0, anchor);
         let neural = if tokens.len() == 1 {
             limits.1.min(cap)
         } else {
             0
         };
-        return Chain { tokens, neural };
+        return Chain {
+            tokens,
+            neural,
+            tool: false,
+        };
     }
     Chain {
         tokens: vec![anchor],
         neural: 0,
+        tool: false,
     }
 }
 
@@ -91,6 +124,10 @@ pub(crate) trait BatchEngine: Engine {
         64
     }
     fn ragged(&self) -> bool {
+        false
+    }
+    /// Opt in to request-local tool and workspace drafts on packed ticks.
+    fn scoped_copies(&self) -> bool {
         false
     }
     /// Return one full target row per committed input. Include the first
@@ -162,7 +199,9 @@ fn emit_verified(
     let pos = slot.prompt.len() + slot.tokens.len() - 1;
     let proposed = chain.tokens.len().saturating_sub(1) as u64;
     let accepted = rows.len().saturating_sub(1) as u64;
-    if chain.neural == 0 {
+    if chain.tool {
+        crate::telemetry::tool_sam(proposed, accepted);
+    } else if chain.neural == 0 {
         crate::telemetry::sam(proposed, accepted);
     } else {
         crate::telemetry::mtp(proposed, accepted);
@@ -230,6 +269,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
         .max(1)
         .saturating_mul(crate::generate::CANCEL_UBATCHES);
     let serial = requires_serial(w);
+    let scoped = w.engine.scoped_copies();
     while let Some(mut first) = pop_active(st) {
         if first.gp.cancelled() {
             let _ = first.done_tx.send(Err(GenError::Cancelled));
@@ -372,6 +412,20 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                         ..Default::default()
                     };
                     let mut slot = start_slot(w, j.req, timing, true, Some(j.telemetry));
+                    if scoped && slot.greedy_spec_ok() {
+                        if !slot.gp.ephemeral {
+                            if let Some(scope) = &slot.gp.sam_scope {
+                                scope.observe_tokens(&slot.prompt);
+                            }
+                        }
+                        if slot.gp.tool_escape_sam || slot.gp.tool_templates.is_some() {
+                            slot.tool_sam = Some(Box::new(crate::tool_sam::ToolSam::new(
+                                &st.tok,
+                                &slot.prompt,
+                                &slot.gp,
+                            )));
+                        }
+                    }
                     #[cfg(test)]
                     if let Some(trace) = &mut w.trace_logits {
                         trace.push(j.chat.logits().to_vec());
@@ -479,6 +533,7 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                                 p,
                                 ctx,
                                 (grants.as_ref().map_or(limits.0, |g| g[i]), limits.1),
+                                scoped,
                             )
                         })
                         .collect()
