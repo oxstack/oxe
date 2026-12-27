@@ -150,5 +150,15 @@ fn fitq_engine_multimodal_requires_discovery() {
     };
     assert!(run(&gguf).contains("architecture unknown_fixture is not supported"));
     std::fs::write(dir.path().join("fitq_manifest.json"), "{}").unwrap();
-    assert!(run(dir.path()).contains("FITQ inference backend"));
+    let stderr = run(dir.path());
+    let expected = if cfg!(all(
+        feature = "flash",
+        target_arch = "aarch64",
+        any(target_os = "linux", target_os = "macos")
+    )) {
+        "FITQ inference requires text serving and the native KV layout"
+    } else {
+        "FITQ inference backend requires a FITQ2 directory"
+    };
+    assert!(stderr.contains(expected), "{stderr}");
 }

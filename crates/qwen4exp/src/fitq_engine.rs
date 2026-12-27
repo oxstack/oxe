@@ -389,6 +389,18 @@ fn project_pair(
     right.run_into(exec, x, z)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[derive(Default)]
+struct GroupScratch {
+    jobs: Vec<(usize, usize)>,
+    a: [Vec<fitq::activation::Activation128>; 4],
+    tmp: Vec<f32>,
+}
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static GROUP_JOBS: std::cell::RefCell<GroupScratch> = Default::default();
+}
+
 /// One activation per input block, one pool join for all four projections.
 /// Charge the entire mixed GDN group (including both BF16 gates) to packed.
 fn project_group(
@@ -414,15 +426,11 @@ fn project_group(
         if tokens >= 64 {
             // QSA has one wide projection and three narrow ones. GDN
             // has two wide projections followed by the two BF16 gates.
-            let wide = layers
-                .iter()
-                .take_while(|l| {
-                    let Weight::Packed(m) = &l.weight else {
-                        return false;
-                    };
-                    crate::fitq_experts::hmx_wide(&m.projection(), qfloat)
-                })
-                .count();
+            let device = layers.map(|l| match &l.weight {
+                Weight::Packed(m) => crate::fitq_experts::hmx_wide(&m.projection(), qfloat),
+                _ => false,
+            });
+            let wide = device.iter().take_while(|&&on_device| on_device).count();
             if wide > 0 && layers[wide..].iter().all(|l| l.n < qfloat.unwrap_or(4096)) {
                 let _timer = Timer::start(3);
                 let (dense, narrow) = dst.split_at_mut(wide);
@@ -469,10 +477,14 @@ fn project_group(
                     Ok(())
                 });
             }
-            for (l, y) in layers.iter().zip(dst.iter_mut()) {
-                l.run_into(exec, x, y)?;
+            // Keep mixed device groups on their individual dispatch paths.
+            // An all-host strict group can share rotations and one job queue.
+            if qfloat.is_some() || device.contains(&true) {
+                for (l, y) in layers.iter().zip(dst.iter_mut()) {
+                    l.run_into(exec, x, y)?;
+                }
+                return Ok(());
             }
-            return Ok(());
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -496,37 +508,45 @@ fn project_group(
             // A narrow strip walks K with a multi-KiB stride. Keep
             // enough adjacent tiles in each job to stream complete lines.
             let tile = if t <= 8 { 640 } else { 256 };
-            #[derive(Default)]
-            struct GroupScratch {
-                jobs: Vec<(usize, usize)>,
-                a: [Vec<fitq::activation::Activation128>; 4],
-                tmp: Vec<f32>,
-            }
-            thread_local! {static GROUP_JOBS: std::cell::RefCell<GroupScratch> = Default::default();}
             return GROUP_JOBS.with_borrow_mut(|GroupScratch { jobs, a, tmp }| {
                 jobs.clear();
-                let mut group = [0; 4];
+                let mut group = [None; 4];
+                #[cfg(feature = "npu-prefill")]
+                let mut ordered = [false; 4];
                 for (i, l) in layers.iter().enumerate() {
                     if let Weight::Packed(m) = &l.weight {
-                        group[i] = layers[..i]
-                            .iter()
-                            .position(|prev| match &prev.weight {
-                                Weight::Packed(p) => same_rotation(m, p),
-                                _ => false,
-                            })
-                            .unwrap_or(i);
+                        #[cfg(feature = "npu-prefill")]
+                        if let Some(end) = exec.ordered_host_columns(&m.projection(), t) {
+                            if end < l.n {
+                                // A split needs the full activation for its HMX tail.
+                                // Batch the remaining projections as usual.
+                                l.run_into(exec, x, dst[i])?;
+                                continue;
+                            }
+                            ordered[i] = true;
+                        }
+                        let shared =
+                            layers[..i].iter().enumerate().position(|(j, prev)| {
+                                match &prev.weight {
+                                    Weight::Packed(p) => group[j].is_some() && same_rotation(m, p),
+                                    _ => false,
+                                }
+                            });
+                        group[i] = Some(shared.unwrap_or(i));
                     }
                     dst[i].resize(l.n * t, 0.);
                     for start in (0..l.n).step_by(tile) {
                         jobs.push((i, start));
                     }
                 }
-
+                if jobs.is_empty() {
+                    return Ok(());
+                }
                 for (batch, src) in x.chunks(16 * k).enumerate() {
                     let count = src.len() / k;
                     for (i, l) in layers.iter().enumerate() {
                         if let Weight::Packed(m) = &l.weight {
-                            if group[i] == i {
+                            if group[i] == Some(i) {
                                 crate::fitq_experts::prepare_into(m, src, &mut a[i])?;
                             }
                         }
@@ -538,7 +558,19 @@ fn project_group(
                         match &l.weight {
                             Weight::Packed(m) => {
                                 let width = tile.min(l.n - start);
-                                m.tile(start, &a[group[i]], count, &mut out[..count * width])
+                                let input = &a[group[i].unwrap()];
+                                let dst = &mut out[..count * width];
+                                #[cfg(feature = "npu-prefill")]
+                                if ordered[i] {
+                                    return m.projection().project_hexagon_order(
+                                        start,
+                                        width,
+                                        input,
+                                        dst,
+                                        crate::fitq_experts::backend(m.plan.code, count),
+                                    );
+                                }
+                                m.tile(start, input, count, dst)
                             }
                             Weight::Panels(p) => {
                                 p.columns(src, k, 0, l.n, &mut out[..count * l.n]);
@@ -2372,6 +2404,10 @@ impl<'a> FitqQwen4Engine<'a> {
     }
     fn backend(&self, exec: &Executor<'_, '_>) -> PrefillIdentity {
         match exec {
+            // Verification, rewind and state transfer check the identity
+            // of the prompt even when they run entirely on the decode pool.
+            #[cfg(feature = "npu-prefill")]
+            Executor::CpuTeam(team) if team.hybrid_decode => PrefillIdentity::HexagonA8_128,
             Executor::Cpu | Executor::CpuTeam(_) => PrefillIdentity::OryonA8_128,
             #[cfg(feature = "npu-prefill")]
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3476,6 +3512,65 @@ fn fitq_rotation_groups_match_independent_projections() -> Result<()> {
             project_pair(&mut exec, &x, [&layers[0], &layers[i]], [a, b])?;
             assert_eq!(bits(a), bits(&expected[0]));
             assert_eq!(bits(b), bits(&expected[i]));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    test,
+    feature = "npu-prefill",
+    target_arch = "aarch64",
+    target_os = "linux"
+))]
+#[test]
+fn fitq_hybrid_host_group_shares_rotations_and_preserves_scaling() -> Result<()> {
+    use crate::fitq_experts::{CpuTeam, MatrixFixture};
+    use fitq::code::CodeId;
+    use oxn::fitq::{Code, Shape, Staging};
+    let cpus = sched::online_allowed_cpus();
+    let pool = sched::Pool::new(&cpus[..cpus.len().min(3)], std::time::Duration::ZERO)?;
+    let team = CpuTeam::for_test(&pool);
+    let fixture = MatrixFixture::new();
+    let layers = [4096, 768, 512, 128].map(|n| Linear {
+        panel: None,
+        decode_panel: None,
+        weight: Weight::Packed(Box::new(fixture.matrix(CodeId::Fq6, 256, n))),
+        k: 256,
+        n,
+    });
+    let mut emu = oxn::emu::Emu::new(1 << 20, 1);
+    let mut stage = Staging::new(
+        &mut emu,
+        Shape {
+            m: 128,
+            k: 256,
+            n: 4096,
+            code: Code::Fq6,
+        },
+    )
+    .map_err(Error::other)?;
+    let mut exec = Executor::Hybrid(&team, &mut stage);
+    for t in [64, 65] {
+        let x: Vec<_> = (0..t * 256)
+            .map(|i| ((i * 71 % 137) as f32 - 68.) / 73.)
+            .collect();
+        let expected = layers.each_ref().map(|l| l.run(&mut exec, &x).unwrap());
+        let mut dst: [Vec<f32>; 4] = Default::default();
+        GROUP_JOBS.with_borrow_mut(|s| *s = GroupScratch::default());
+        project_group(&mut exec, &x, layers.each_ref(), dst.each_mut())?;
+        for (actual, want) in dst.iter().zip(expected) {
+            assert_eq!(
+                bytemuck::cast_slice::<_, u32>(actual),
+                bytemuck::cast_slice::<_, u32>(&want)
+            );
+        }
+        // Equality alone would also pass with four independent dispatches.
+        if std::env::var("OXE_FITQ_HOST_FQ6").as_deref() != Ok("0") {
+            GROUP_JOBS.with_borrow(|s| {
+                assert!(!s.jobs.is_empty());
+                assert_eq!(s.a.iter().filter(|a| !a.is_empty()).count(), 1);
+            });
         }
     }
     Ok(())
