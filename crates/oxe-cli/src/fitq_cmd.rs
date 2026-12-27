@@ -130,7 +130,16 @@ pub fn pack_budget(
     let mut calibration = None;
     if let Some(h) = hessian {
         let mut magic = [0; 4];
-        std::fs::File::open(h)?.read_exact(&mut magic)?;
+        use nix::libc;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(h)?;
+        if !file.metadata()?.is_file() {
+            return Err("Hessian must be a regular file".into());
+        }
+        file.read_exact(&mut magic)?;
         if &magic == b"OXH1" {
             if g.header.architecture() != Some("minicpm5_moe") {
                 return Err("OXH1 requires MiniCPM5".into());
@@ -310,6 +319,9 @@ fn gguf_oxh_roundtrip() -> Result<()> {
         side.extend(1f32.to_le_bytes().repeat(160));
     }
     std::fs::write(&h, &side)?;
+    let link = dir.path().join("linked.oxh");
+    std::os::unix::fs::symlink(&h, &link)?;
+    assert!(pack(&path, Some(&link), &out, None).is_err());
     pack(&path, Some(&h), &out, None)?;
     let f = fitq::container_v2::Folder::open(&out)?;
     let name = "token_embd.weight";
@@ -604,6 +616,8 @@ fn hf_index_beam_and_bf16_mtp() -> Result<()> {
     let index = dir.join("model.safetensors.index.json");
     let gate = "model.language_model.layers.0.mlp.experts.gate_up_proj";
     let mtp = "mtp.fc_embedding.weight";
+    let key = "mtp.layers.0.self_attn.k_proj.weight";
+    let query = "mtp.layers.0.self_attn.q_proj.weight";
     let router = "mtp.layers.0.mlp.gate.weight";
     let table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
     let write =
@@ -618,10 +632,11 @@ fn hf_index_beam_and_bf16_mtp() -> Result<()> {
     fs::write(
         &index,
         serde_json::to_vec(&json!({"weight_map":{
-            (gate):"a.safetensors",(mtp):"b.safetensors",(router):"b.safetensors",(table):"b.safetensors"
+            (gate):"a.safetensors",(mtp):"b.safetensors",(router):"b.safetensors",(table):"b.safetensors",
+            (key):"b.safetensors",(query):"b.safetensors"
         }}))?,
     )?;
-    let data: Vec<_> = (0..33024)
+    let data: Vec<_> = (0..65792)
         .flat_map(|i| half::bf16::from_f32((i as f32 * 0.71).sin()).to_le_bytes())
         .collect();
     write(
@@ -637,7 +652,9 @@ fn hf_index_beam_and_bf16_mtp() -> Result<()> {
         json!({
             (mtp):{"dtype":"BF16","shape":[128,128],"data_offsets":[0,32768]},
             (router):{"dtype":"BF16","shape":[128,128],"data_offsets":[32768,65536]},
-            (table):{"dtype":"BF16","shape":[2,128],"data_offsets":[65536,66048]}
+            (table):{"dtype":"BF16","shape":[2,128],"data_offsets":[65536,66048]},
+            (key):{"dtype":"BF16","shape":[128,128],"data_offsets":[66048,98816]},
+            (query):{"dtype":"BF16","shape":[128,128],"data_offsets":[98816,131584]}
         }),
         &data,
         &[],
@@ -665,6 +682,21 @@ fn hf_index_beam_and_bf16_mtp() -> Result<()> {
         ])?;
         let f = fitq::container_v2::Folder::open_with_options(&out, Default::default())?;
         let m = f.manifest();
+        assert_eq!(m["meta"]["names"]["experts"], "mlp.experts");
+        assert_eq!(m["meta"]["names"]["head"], "lm_head.weight");
+        for name in [mtp, key, query, router, "L40.in.mtp.k128"] {
+            assert_eq!(m["tensors"][name]["layer"], 40, "{name}");
+        }
+        assert_eq!(m["tensors"][key]["kind"], "exact");
+        assert_eq!(m["tensors"][key]["dtype"], "BF16");
+        assert_eq!(
+            f.mapped(f.shard_for(key).unwrap())
+                .unwrap()
+                .part(key, "data")
+                .unwrap(),
+            &data[66048..98816]
+        );
+        assert_eq!(m["tensors"][query]["code"], "fq6");
         assert_eq!(m["tensors"][mtp]["code"], "fq6");
         assert_eq!(m["tensors"][mtp]["effort"], width.to_string());
         assert_eq!(m["tensors"][mtp]["sign_in"], "L40.in.mtp.k128");
@@ -674,7 +706,7 @@ fn hf_index_beam_and_bf16_mtp() -> Result<()> {
                 .unwrap()
                 .part(table, "data")
                 .unwrap(),
-            &data[65536..]
+            &data[65536..66048]
         );
         for proj in ["gate", "up"] {
             let name = format!("model.language_model.layers.0.mlp.experts.0.{proj}_proj.weight");

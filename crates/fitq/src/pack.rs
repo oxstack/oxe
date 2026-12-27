@@ -753,12 +753,15 @@ impl Writer<'_> {
         if self.gate.is_some() {
             self.original(name)?;
         }
-        let layer = name
-            .split('.')
-            .skip_while(|s| !matches!(*s, "layers" | "blk"))
-            .nth(1)
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(-1);
+        let layer = if name.starts_with("mtp.") || name.starts_with("L40.in.mtp.") {
+            40
+        } else {
+            name.split('.')
+                .skip_while(|s| !matches!(*s, "layers" | "blk"))
+                .nth(1)
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(-1)
+        };
         let resident = self.plan.budget.is_some_and(rco::Budget::routed_only);
         if !resident
             && (self.qwen4_35b || name.contains(".ple.ple_embedding.ngram_embedding.shard_"))
@@ -778,6 +781,8 @@ impl Writer<'_> {
         let mtp_linear = resident
             && !self.fp8_tables
             && name.starts_with("mtp.")
+            // Turbo staging reads the MTP key projection directly as BF16.
+            && name != "mtp.layers.0.self_attn.k_proj.weight"
             && (name == "mtp.fc_embedding.weight"
                 || name == "mtp.fc_hidden.weight"
                 || name.ends_with("_proj.weight"));
@@ -1291,7 +1296,12 @@ pub fn pack_with_beam(
     beam_width: usize,
 ) -> Result<()> {
     let model = if model.is_dir() {
-        model.join(INDEX)
+        let index = model.join(INDEX);
+        if index.try_exists()? {
+            index
+        } else {
+            model.join("model.safetensors")
+        }
     } else {
         model.to_owned()
     };
@@ -1308,6 +1318,8 @@ pub fn pack_with_beam(
         .flat_map(|s| &s.records)
         .any(|t| t.name.starts_with("model.language_model.layers."))
     {
+        writer.root["meta"]["names"]["experts"] = json!("mlp.experts");
+        writer.root["meta"]["names"]["head"] = json!("lm_head.weight");
         writer.root["meta"]["names"]["layers"] = json!("model.language_model.layers");
         writer.root["meta"]["names"]["embedding"] = json!("model.language_model.embed_tokens");
     }
@@ -1425,11 +1437,16 @@ impl<'a> Writer<'a> {
             if name == "config.json" {
                 let data = fs::read(self.stage.join(name))?;
                 let cfg = parse(&data)?;
-                self.root["meta"]["config_sha256"] = json!(sha(&data));
+                let digest = sha(&data);
                 if let Some(kind) = cfg["model_type"].as_str() {
                     check(arch.is_none_or(|a| a == kind))?;
                     architecture = Some(kind.to_owned());
                 }
+                self.root["meta"]["config_sha256"] = json!(digest);
+                self.root["meta"]["model"] = json!({
+                    "model_type": architecture.as_deref().unwrap_or("unknown"),
+                    "config_sha256": digest,
+                });
                 let text = cfg.get("text_config").unwrap_or(&cfg);
                 self.qwen4_35b = matches!(
                     architecture.as_deref(),
@@ -1996,8 +2013,15 @@ mod tests {
                 .code,
             CodeId::Fq4
         );
-        pack_file(&src, None, &out).unwrap();
+        let config = br#"{"model_type":"qwen4_moe"}"#;
+        fs::write(dir.path().join("config.json"), config).unwrap();
+        pack_file(dir.path(), None, &out).unwrap();
         let f = crate::container_v2::Folder::open(&out).unwrap();
+        let meta = &f.manifest()["meta"];
+        assert_eq!(meta["model"]["config_sha256"], sha(config));
+        assert_eq!(meta["model"]["model_type"], "qwen4_moe");
+        assert_eq!(meta["config_sha256"], meta["model"]["config_sha256"]);
+        assert_eq!(meta["architecture"], meta["model"]["model_type"]);
         assert_eq!(f.a8_block_size(), Some(128));
         assert_eq!(
             f.load(0).unwrap().part("norm", "data").unwrap(),
