@@ -888,7 +888,7 @@ pub fn calibrated_x_elite() -> bool {
     static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MATCH.get_or_init(|| {
         cfg!(all(target_arch = "aarch64", target_os = "linux"))
-            && super::read_device_tree_compatible()
+            && super::read_device_tree_compatible(&mut [0; 512])
                 .is_some_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100"))
     })
 }

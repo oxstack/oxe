@@ -43,7 +43,7 @@ STRIP:
  mov x21,x2
  mov x22,x6
  mov x23,x7
- lsr x24,x5,#7
+ ldr x24,[x22,#48]
  select_dot
  // All strip decoders emit two banks. Initialize partials in phase
  // zero instead of clearing and then rereading the entire panel.
@@ -297,7 +297,8 @@ Lcorrect:
 
  // Change traversal at the integer/FP32 boundary. For one tile hold
  // four (SDOT) or eight (paired SMMLA) vectors through every K block.
- // No FP32 initialization pass or partial output traffic.
+ // Resume the ordered FP32 sum only when K spans multiple panels.
+ ldr x14,[x22,#56]
  ldr x23,[x29,#96]
  ldr x20,[x29,#128]
  ldr w6,[x22,#32]
@@ -316,7 +317,14 @@ Lrows:
 Lpair_column:
  mov x8,x20
  mov x16,x15
- lsr x24,x5,#7
+ ldr x24,[x22,#48]
+ cbz x14,2f
+ ldp q8,q9,[x9]
+ ldp q10,q11,[x9,#32]
+ ldp q12,q13,[x11]
+ ldp q14,q15,[x11,#32]
+ b 1f
+2:
  .irp r,8,9,10,11,12,13,14,15
  movi v\r\().4s,#0
  .endr
@@ -366,7 +374,12 @@ Lpair_column:
 Lcolumn:
  mov x8,x20
  mov x16,x15
- lsr x24,x5,#7
+ ldr x24,[x22,#48]
+ cbz x14,2f
+ ldp q8,q9,[x9]
+ ldp q10,q11,[x9,#32]
+ b 1f
+2:
  .irp r,8,9,10,11
  movi v\r\().4s,#0
  .endr

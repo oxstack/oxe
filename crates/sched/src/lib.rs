@@ -427,17 +427,38 @@ fn m2_compatible(dt: &[u8]) -> bool {
     dt.split(|&b| b == 0).any(|id| id == b"apple,t8112")
 }
 
-fn read_device_tree_compatible() -> Option<Vec<u8>> {
-    std::fs::read("/proc/device-tree/compatible")
-        .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
-        .ok()
+// FITQ dispatch can be the first caller. Keep both probes off the heap.
+fn read_device_tree_compatible(buf: &mut [u8; 512]) -> Option<&[u8]> {
+    use std::io::Read;
+    for path in [
+        "/proc/device-tree/compatible",
+        "/sys/firmware/devicetree/base/compatible",
+    ] {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            continue;
+        };
+        let mut used = 0;
+        while used < buf.len() {
+            match file.read(&mut buf[used..]) {
+                Ok(0) => return Some(&buf[..used]),
+                Ok(n) => used += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        // Never match a truncated ID at the buffer boundary.
+        if used == buf.len() {
+            return buf.iter().rposition(|&b| b == 0).map(|i| &buf[..i]);
+        }
+    }
+    None
 }
 
 /// Match the base Apple M2 on Linux by its exact device-tree compatible ID.
 pub fn is_linux_m2() -> bool {
     static M2: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(target_os = "linux", target_arch = "aarch64"))
-        && *M2.get_or_init(|| read_device_tree_compatible().is_some_and(|v| m2_compatible(&v)))
+        && *M2.get_or_init(|| read_device_tree_compatible(&mut [0; 512]).is_some_and(m2_compatible))
 }
 
 #[test]
@@ -1331,21 +1352,63 @@ pub fn forbid_fallback(site: &str) {
     );
 }
 
+fn snapdragon_cpuinfo(mut reader: impl std::io::Read) -> bool {
+    let mut buf = [0; 4096];
+    let mut used = 0;
+    let mut found = false;
+    loop {
+        let n = match reader.read(&mut buf[used..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        used += n;
+        let start = if n == 0 {
+            used
+        } else {
+            buf[..used]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(0, |i| i + 1)
+        };
+        let Ok(lines) = std::str::from_utf8(&buf[..start]) else {
+            return false;
+        };
+        for (key, value) in lines.lines().filter_map(|line| line.split_once(':')) {
+            if key.trim() == "CPU implementer" {
+                if value.trim() != "0x51" {
+                    return false;
+                }
+                found = true;
+            }
+        }
+        if n == 0 {
+            return found;
+        }
+        if start == 0 && used == buf.len() {
+            return false;
+        }
+        buf.copy_within(start..used, 0);
+        used -= start;
+    }
+}
+
+#[test]
+fn fitq_cpuinfo_checks_all_implementers_across_reads() {
+    let mut info = "\n".repeat(4090);
+    info.push_str("CPU implementer\t: 0x51");
+    assert!(snapdragon_cpuinfo(info.as_bytes()));
+    info.push_str("\nCPU implementer: 0x41\n");
+    assert!(!snapdragon_cpuinfo(info.as_bytes()));
+    assert!(!snapdragon_cpuinfo("processor: 0".as_bytes()));
+}
+
 /// Detect homogeneous Qualcomm Linux CPUs once, independently of worker affinity.
 pub fn is_snapdragon() -> bool {
     static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MATCH.get_or_init(|| {
         cfg!(all(target_arch = "aarch64", target_os = "linux"))
-            && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|info| {
-                let mut ids = info
-                    .lines()
-                    .filter_map(|line| {
-                        let (key, value) = line.split_once(':')?;
-                        (key.trim() == "CPU implementer").then(|| value.trim())
-                    })
-                    .peekable();
-                ids.peek().is_some() && ids.all(|id| id == "0x51")
-            })
+            && std::fs::File::open("/proc/cpuinfo").is_ok_and(snapdragon_cpuinfo)
     })
 }
 
@@ -1354,7 +1417,7 @@ pub fn calibrated_x_plus() -> bool {
     static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *MATCH.get_or_init(|| {
         cfg!(all(target_arch = "aarch64", target_os = "linux"))
-            && read_device_tree_compatible()
+            && read_device_tree_compatible(&mut [0; 512])
                 .is_some_and(|dt| dt.split(|&byte| byte == 0).any(|id| id == b"qcom,x1p42100"))
     })
 }

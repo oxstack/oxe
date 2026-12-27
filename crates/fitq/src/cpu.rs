@@ -19,8 +19,10 @@ mod native {
         denom: i32,
         correction: i32,
         up: *const u8,
+        blocks: usize,
+        accumulate: usize,
     }
-    const _: () = assert!(std::mem::size_of::<Strip>() == 48);
+    const _: () = assert!(std::mem::size_of::<Strip>() == 64);
     unsafe extern "C" {
         fn fitq_strip_sdot(
             w: *const u8,
@@ -195,9 +197,13 @@ mod native {
         Ok(t)
     }
 
+    // 128 KiB of integer partials plus up to 8 metadata bytes per row.
+    // Static TLS avoids both first-use allocation and large worker stack frames.
+    const PARTIAL_ROWS: usize = 2048;
+    const PANEL_ROWS: usize = PARTIAL_ROWS + PARTIAL_ROWS / 8;
     thread_local! {
-        // Bounded working set per worker. No large variable stack frames.
-        static PANEL: std::cell::RefCell<Vec<[i32;16]>> = const {std::cell::RefCell::new(Vec::new())};
+        static PANEL: std::cell::RefCell<[[i32; 16]; PANEL_ROWS]> =
+            const { std::cell::RefCell::new([[0; 16]; PANEL_ROWS]) };
     }
 
     pub(super) fn project<const HMX_ORDER: bool>(
@@ -266,44 +272,47 @@ mod native {
         let width = if up.is_some() {
             len / 16
         } else {
-            (2048 / a.len()).clamp(1, 128 / t).min(len / 16)
+            (PARTIAL_ROWS / a.len()).clamp(1, 128 / t).min(len / 16)
         };
-        let rows = width
-            .checked_mul(a.len())
-            .and_then(|n| n.checked_add(a.len().div_ceil(8)))
-            .ok_or_else(invalid)?;
+        // Split large K at complete Grouped32 boundaries (four blocks).
+        // width * t <= 128, including paired gate/up projections.
+        let chunk_blocks = if a.len() <= PARTIAL_ROWS / width {
+            a.len() / t
+        } else {
+            (PARTIAL_ROWS / (width * t)) & !3
+        };
         PANEL.with_borrow_mut(|panel| {
-            // Unusually large K must not permanently expand every worker.
-            let mut large = Vec::new();
-            let panel = if rows > 2304 { &mut large } else { panel };
-            panel.try_reserve_exact(rows).map_err(|_| invalid())?;
-            for col in (0..len / 16).step_by(width) {
-                let off = p.tile(start / 16 + col, 0);
-                let strip = Strip {
-                    count: width.min(len / 16 - col),
-                    column_bytes,
-                    phase_bytes,
-                    output_bytes: len * 4,
-                    denom,
-                    correction,
-                    up: up.map_or(std::ptr::null(), |u| u.weights[off..].as_ptr()),
-                };
-                // SAFETY: validation covers the tile range in each matrix.
-                // The paired case is one strip with count/2 tiles per matrix.
-                // The kernel writes count * a.len() rows of 16 i32 and eight
-                // metadata bytes per activation, then reads only those bytes.
-                unsafe {
-                    run(
-                        m.weights[off..].as_ptr(),
-                        a.as_ptr(),
-                        out[col * 16..].as_mut_ptr(),
-                        t,
-                        dispatch,
-                        p.k,
-                        &strip,
-                        panel.spare_capacity_mut().as_mut_ptr().cast(),
-                    )
-                };
+            for (chunk, input) in a.chunks(chunk_blocks * t).enumerate() {
+                for col in (0..len / 16).step_by(width) {
+                    let off = p.tile(start / 16 + col, chunk * chunk_blocks * 8);
+                    let strip = Strip {
+                        blocks: input.len() / t,
+                        accumulate: usize::from(chunk != 0),
+                        count: width.min(len / 16 - col),
+                        column_bytes,
+                        phase_bytes,
+                        output_bytes: len * 4,
+                        denom,
+                        correction,
+                        up: up.map_or(std::ptr::null(), |u| u.weights[off..].as_ptr()),
+                    };
+                    // SAFETY: validation covers the tile range in each matrix.
+                    // The paired case is one strip with count/2 tiles per matrix.
+                    // The kernel writes count * input.len() rows of 16 i32 and eight
+                    // metadata bytes per activation, then reads only those bytes.
+                    unsafe {
+                        run(
+                            m.weights[off..].as_ptr(),
+                            input.as_ptr(),
+                            out[col * 16..].as_mut_ptr(),
+                            t,
+                            dispatch,
+                            if grouped { strip.blocks * 128 } else { p.k },
+                            &strip,
+                            panel.as_mut_ptr().cast(),
+                        )
+                    };
+                }
             }
             Ok(())
         })
@@ -593,6 +602,51 @@ mod fitq_oryon {
     }
 
     #[test]
+    fn fitq_multi_panel_preserves_block_order() {
+        // A 15-token batch spans two panels with a short final group.
+        // Single-token projections fit in one panel.
+        let (k, t) = (141 * 128, 15);
+        let a = inputs(k, t);
+        for (code, order) in [
+            (CodeId::Fq3p5, TileOrder::InputMajor),
+            (CodeId::Plain8, TileOrder::InputMajor),
+            (CodeId::T2p5, TileOrder::Grouped32),
+            (CodeId::T4, TileOrder::OutputMajor),
+        ] {
+            let plan = MatrixPlan {
+                code,
+                order,
+                k,
+                n: 32,
+                unit: 1.,
+            };
+            let p = Projection {
+                plan,
+                weights: &bytes(plan.bytes().unwrap()),
+                scales: &[1.; 32],
+                out_signs: None,
+            };
+            let mut expected = vec![0.; t * 32];
+            for (token, row) in expected.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                let single: Vec<_> = a.iter().skip(token).step_by(t).copied().collect();
+                p.project(&single, row, Backend::Sdot).unwrap();
+            }
+            for backend in [Backend::Sdot, Backend::I8mm] {
+                if matches!(backend, Backend::I8mm)
+                    && !std::arch::is_aarch64_feature_detected!("i8mm")
+                {
+                    continue;
+                }
+                let mut actual = vec![f32::NAN; t * 32];
+                p.project(&a, &mut actual, backend).unwrap();
+                for (x, y) in actual.iter().zip(&expected) {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{code:?} {backend:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ordered_reference() {
         use sha2::{Digest, Sha256};
         let mut digest = Sha256::new();
@@ -690,7 +744,7 @@ mod fitq_oryon {
 
     #[test]
     fn paired_rotations_and_silu() {
-        let (k, n) = (512, 256);
+        let (k, n) = (2176, 256);
         for code in CodeId::RCO {
             let plan = MatrixPlan {
                 code,
