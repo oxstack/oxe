@@ -74,7 +74,7 @@ enum External {
     #[cfg(feature = "hyperdrive")]
     Fitq(Option<Box<[u32]>>),
     #[cfg(feature = "hyperdrive")]
-    Fq3p5,
+    PackedFitq { request_coop: bool },
     #[cfg(feature = "suffix")]
     Index(SharedMemory),
     #[cfg(feature = "hyperdrive")]
@@ -88,7 +88,7 @@ impl External {
             #[cfg(feature = "hyperdrive")]
             Self::Activations(ref m) => Some(m.as_fd()),
             #[cfg(feature = "hyperdrive")]
-            Self::Fitq(_) | Self::Fq3p5 => None,
+            Self::Fitq(_) | Self::PackedFitq { .. } => None,
         }
     }
 }
@@ -110,6 +110,8 @@ struct LogicalDevice {
     queue_lock: std::sync::Mutex<()>,
     #[cfg(feature = "hyperdrive")]
     m2_fitq: bool,
+    #[cfg(feature = "hyperdrive")]
+    coop_fitq: bool,
     context: Context,
     device: Device,
     pd: vk::PhysicalDevice,
@@ -227,6 +229,10 @@ impl Queue {
     #[cfg(any(feature = "suffix", feature = "hyperdrive"))]
     unsafe fn init(shared: Option<External>, kernel: Kernel) -> Result<Self, vk::Result> {
         let fitq = shared.as_ref().is_some_and(|s| s.dma_fd().is_none());
+        #[cfg(feature = "hyperdrive")]
+        let packed = matches!(shared, Some(External::PackedFitq { .. }));
+        #[cfg(not(feature = "hyperdrive"))]
+        let packed = false;
         let entry = Entry::load().map_err(|_| vk::Result::ERROR_INCOMPATIBLE_DRIVER)?;
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = entry.create_instance(
@@ -260,19 +266,12 @@ impl Queue {
                 let portable_test = cfg!(test) && feat.shader_integer_dot_product != 0;
                 if fitq {
                     let props = i.get_physical_device_properties(p);
-                    // Asahi advertises packed mixed dot support without native
-                    // acceleration. Admit only the measured copied Fq3p5 path.
-                    #[cfg(feature = "hyperdrive")]
-                    let apple = cfg!(all(target_os = "linux", target_arch = "aarch64"))
-                        && props.vendor_id == 0x10005
-                        && props.device_id == 0x8112
-                        && props.api_version >= vk::make_api_version(0, 1, 4, 0)
-                        && matches!(shared, Some(External::Fq3p5));
-                    #[cfg(not(feature = "hyperdrive"))]
-                    let apple = false;
+                    // Imported weights and Adreno retain their original contract.
+                    // Copied FITQ panels can use emulated integer dot for fallback.
+                    let portable = packed && props.vendor_id != 0x5143;
                     let adreno = props.vendor_id == 0x5143
                         && idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0;
-                    if !(apple || adreno)
+                    if !(portable || adreno)
                         || feat.shader_integer_dot_product == 0
                         || kernel
                             .lengths
@@ -366,8 +365,25 @@ impl Queue {
             }
             info = info.enabled_extension_names(&host_ext);
         }
+        #[cfg(feature = "hyperdrive")]
+        if matches!(shared, Some(External::PackedFitq { request_coop: true }))
+            && i.get_physical_device_properties(pd).vendor_id != 0x5143
+        {
+            if let Some(device) = fitq2::cooperative_device(&context, pd, info) {
+                return Self::from_device(context, device, pd, family, shared, kernel, true);
+            }
+        }
         let device = i.create_device(pd, &info, None)?;
-        Self::from_device(context, device, pd, family, shared, kernel)
+        Self::from_device(
+            context,
+            device,
+            pd,
+            family,
+            shared,
+            kernel,
+            #[cfg(feature = "hyperdrive")]
+            false,
+        )
     }
 
     unsafe fn from_device(
@@ -377,19 +393,19 @@ impl Queue {
         family: u32,
         shared: Option<External>,
         kernel: Kernel,
+        #[cfg(feature = "hyperdrive")] coop_fitq: bool,
     ) -> Result<Self, vk::Result> {
         Self::on_device(
             std::sync::Arc::new(LogicalDevice {
                 queue_lock: std::sync::Mutex::new(()),
-                // Queue::init already checked the device ID, API and dot features.
-                // Subsequent output panels inherit the first panel's device.
                 #[cfg(feature = "hyperdrive")]
-                m2_fitq: matches!(shared, Some(External::Fq3p5))
-                    && context
-                        .instance
-                        .get_physical_device_properties(pd)
-                        .vendor_id
-                        == 0x10005,
+                coop_fitq,
+                // Only the legacy scalar tuning and qualification are M2-specific.
+                #[cfg(feature = "hyperdrive")]
+                m2_fitq: matches!(shared, Some(External::PackedFitq { .. })) && {
+                    let props = context.instance.get_physical_device_properties(pd);
+                    (props.vendor_id, props.device_id) == (0x10005, 0x8112)
+                },
                 context,
                 device,
                 pd,
@@ -620,20 +636,23 @@ impl Queue {
         self.record(kernel)
     }
     unsafe fn record(&mut self, kernel: Kernel) -> Result<(), vk::Result> {
+        let pipeline =
+            self.create_pipeline(kernel.code, vk::PipelineShaderStageCreateFlags::empty())?;
+        self.record_pipeline(kernel, pipeline)
+    }
+    // Creating an optional pipeline must leave all scalar commands intact on failure.
+    unsafe fn create_pipeline(
+        &self,
+        code: &[u8],
+        flags: vk::PipelineShaderStageCreateFlags,
+    ) -> Result<vk::Pipeline, vk::Result> {
         let d = &self.device;
-        let family = self.owner.family;
-        let dma = self.shared.as_ref().and_then(External::dma_fd);
-        let lengths = kernel.lengths;
-        let sets = [self.set];
-        if self.pipeline != vk::Pipeline::null() {
-            self.variants
-                .push((std::mem::take(&mut self.pipeline), self.cmd));
-        }
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(kernel.code))
+        let code = ash::util::read_spv(&mut std::io::Cursor::new(code))
             .map_err(|_| vk::Result::ERROR_INVALID_SHADER_NV)?;
         let shader =
             d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
         let stage = vk::PipelineShaderStageCreateInfo::default()
+            .flags(flags)
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(shader)
             .name(c"main");
@@ -645,7 +664,22 @@ impl Queue {
             None,
         );
         d.destroy_shader_module(shader, None);
-        self.pipeline = pipeline.map_err(|(_, err)| err)?[0];
+        Ok(pipeline.map_err(|(_, err)| err)?[0])
+    }
+    unsafe fn record_pipeline(
+        &mut self,
+        kernel: Kernel,
+        pipeline: vk::Pipeline,
+    ) -> Result<(), vk::Result> {
+        let d = &self.device;
+        let family = self.owner.family;
+        let dma = self.shared.as_ref().and_then(External::dma_fd);
+        let lengths = kernel.lengths;
+        let sets = [self.set];
+        if self.pipeline != vk::Pipeline::null() {
+            self.variants.push((self.pipeline, self.cmd));
+        }
+        self.pipeline = pipeline;
         self.cmd = d.allocate_command_buffers(
             &vk::CommandBufferAllocateInfo::default()
                 .command_pool(self.pool)

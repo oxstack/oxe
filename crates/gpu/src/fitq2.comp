@@ -1,4 +1,10 @@
 #version 450
+#ifdef COOP
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#endif
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_integer_dot_product : require
 // One lane decodes four consecutive K steps for a column, reusing each
@@ -14,7 +20,7 @@ layout(binding=1,std430) readonly buffer Input {
 layout(binding=2,std430) writeonly buffer Output { int y[]; };
 layout(push_constant) uniform Panel { uint command; };
 // All tiles contain a multiple of four words, including the coarse ring.
-#if M2 && ROWS > 1
+#if defined(COOP) || (M2 && ROWS > 1)
 layout(binding=0,std430) readonly buffer ScalarStream { uint words[]; };
 uint wordAt(uint i) { return words[i]; }
 #else
@@ -80,10 +86,85 @@ uvec4 decode(uint base, uint r) {
 #endif
 }
 
-#if M2 && ROWS > 1
+#ifdef COOP
+// Scaled 8 x 64 tile. Only this workgroup's current 32 x 64 weight
+// stripe is expanded. The A8 and unsigned q bytes are exact in FP16.
+// Even Fq6 has |partial sum| <= 128 * 128 * 240 < 2^24 in FP32.
+#define ACC coopmat<float,gl_ScopeSubgroup,8,8,gl_MatrixUseAccumulator>
+shared float16_t activations[8*128], stripe[32*64];
+shared float result[8*64];
+
+// With 128 invocations and full, power-of-two subgroups, the subgroup
+// count divides eight or is a multiple of eight. Keep the loop bound
+// independent of the subgroup ID so the driver can fold unused products.
+bool ownsTile(uint l) {
+    return l*gl_NumSubgroups<8 && (gl_NumSubgroups<=8 || gl_SubgroupID<8);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationIndex;
+    uint start = (command & 65535u)*16;
+    uint cols = command==0 ? width & 0x7fffffffu : (command>>16)*16;
+    uint col = gl_WorkGroupID.x*64 + tid%64;
+    precise float z[4] = float[4](0,0,0,0);
+    for (uint b=0; b<blocks; ++b) {
+        // Distribute eight column tiles across full subgroups. At width
+        // 32 each of the four subgroups computes two independent products.
+        ACC acc[8];
+        [[unroll]] for (uint l=0; l<8; ++l)
+            if (ownsTile(l)) acc[l] = ACC(0.);
+        for (uint i=tid; i<256; i+=128) {
+            int x = data[total+(min(i/32,rows-1)*blocks+b)*34+2+i%32];
+            [[unroll]] for (int u=0; u<4; ++u)
+                activations[i*4+u] = float16_t(bitfieldExtract(x,8*u,8));
+        }
+        for (uint base=0; base<128; base+=32) {
+            uint j = base/16 + tid/64;
+            uint tile = (8*b+j)*(cols/16)+col/16;
+            uvec4 q = decode(tile*(2*B+8*F),col%16);
+            [[unroll]] for (uint v=0; v<4; ++v)
+                [[unroll]] for (uint u=0; u<4; ++u)
+                    stripe[((tid/64)*16+v*4+u)*64+tid%64] = float16_t((q[v]>>(8*u))&255u);
+            barrier();
+            [[unroll]] for (uint k=0; k<32; k+=8) {
+                coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseA> a;
+                coopMatLoad(a,activations,base+k,128,gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint l=0; l<8; ++l) {
+                    uint tileCol = gl_SubgroupID + l*gl_NumSubgroups;
+                    if (ownsTile(l)) {
+                        coopmat<float16_t,gl_ScopeSubgroup,8,8,gl_MatrixUseB> w;
+                        coopMatLoad(w,stripe,k*64+8*tileCol,64,gl_CooperativeMatrixLayoutRowMajor);
+                        acc[l] = coopMatMulAdd(a,w,acc[l]);
+                    }
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (uint l=0; l<8; ++l) {
+            uint tileCol = gl_SubgroupID + l*gl_NumSubgroups;
+            if (ownsTile(l))
+                coopMatStore(acc[l],result,8*tileCol,64,gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+        [[unroll]] for (uint l=0; l<4; ++l) {
+            uint i = l*128+tid;
+            uint mb = min(i/64,rows-1)*blocks+b;
+            int r = 2*int(result[i])-CENTER2*data[total+mb*34];
+            z[l] += (intBitsToFloat(data[total+mb*34+1])*0.5)*float(r);
+        }
+        // The next stripe's first barrier orders these reads before
+        // result is reused. Activations and stripe have separate storage.
+    }
+    [[unroll]] for (uint l=0; l<4; ++l) {
+        uint row = (l*128+tid)/64;
+        precise float value = intBitsToFloat(data[start+col])*unit*z[l];
+        if (row<rows) y[row*cols+col] = floatBitsToInt(value);
+    }
+}
+#elif M2 && ROWS > 1
 // On M2 packed integer dot is emulated. Expand A8 once per workgroup
 // and unpack each q stripe once per lane. Every product and partial
-// sum is an exact integer in FP32 (128 * 128 * 42 < 2^24).
+// sum is an exact integer in FP32, as in the cooperative kernel.
 shared vec4 activations[2*32*ROWS];
 
 void main() {
@@ -106,7 +187,7 @@ void main() {
         [[unroll]] for (uint i=0; i<ROWS; ++i) acc[i]=0.;
         for (uint j=0; j<8; ++j) {
             uint tile = (8*b+j)*(cols/16)+n/16;
-            uvec4 q = decode(tile*28,n%16);
+            uvec4 q = decode(tile*(2*B+8*F),n%16);
             [[unroll]] for (uint v=0; v<4; ++v) {
                 vec4 w = vec4((uvec4(q[v]) >> uvec4(0,8,16,24)) & 255u);
                 [[unroll]] for (uint i=0; i<ROWS; ++i)
@@ -115,7 +196,7 @@ void main() {
         }
         [[unroll]] for (uint i=0; i<ROWS; ++i) {
             uint mb = (first+i)*blocks+b;
-            int r = 2*int(acc[i])-42*data[total+mb*34];
+            int r = 2*int(acc[i])-CENTER2*data[total+mb*34];
             if (raw==0) z[i] += (intBitsToFloat(data[total+mb*34+1])*0.5)*float(r);
             else if (lane<cols && first+i<rows) y[mb*cols+n]=r;
         }

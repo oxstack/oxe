@@ -295,8 +295,65 @@ fn inverse_team_matches_serial() {
     }
 }
 
+// Exercise the scaled Fq6 runner with a resident capacity of 64. Alternate
+// cooperative and scalar widths on the very same buffers, including partial
+// buckets, the inverse greedy pass and a split CPU suffix.
+#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires Adreno with integer dot product and a Vulkan driver"]
+#[ignore = "live Vulkan FITQ Fq6 device"]
+fn native_rotated_head_mixed_widths() {
+    let dir = tempfile::tempdir().unwrap();
+    testkit::write(dir.path());
+    let model = crate::fitq_model::FitqModel::open_preverified(dir.path(), true).unwrap();
+    let views = model.load().unwrap();
+    let mut m = views.matrix("lm_head.weight").unwrap();
+    let (k, n) = (2048, 512);
+    m.plan.k = k;
+    m.plan.n = n;
+    m.desc.k = k as u64;
+    m.desc.n = n as u64;
+    m.desc.rot_in = 128;
+    let pattern = |len| {
+        (0..len)
+            .map(|i| (i * 71 + i / 113) as u8)
+            .collect::<Vec<_>>()
+    };
+    let weights = pattern(m.plan.bytes().unwrap());
+    let signs = pattern(k / 8);
+    let inverse = pattern(n / 8);
+    let scales: Vec<_> = (0..n).map(|i| (1 + i % 17) as f32 / 71.).collect();
+    m.weights = &weights;
+    m.scales = std::borrow::Cow::Borrowed(&scales);
+    m.signs = &signs;
+    m.out_signs = Some(&inverse);
+    m.checked = Default::default();
+    for split in [false, true] {
+        let mut head = load(&m, split).unwrap();
+        let mut exec = Executor::Cpu;
+        for rows in [8, 1, 4, 3, 7, 8, 9, 16, 4] {
+            let x: Vec<_> = (0..rows * k)
+                .map(|i| ((i * 73 + i / 97) as i8) as f32 / 127.)
+                .collect();
+            let mut reference = vec![0.; rows * n];
+            exec.dense(&m, &x, &mut reference).unwrap();
+            let scores = run(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
+            assert_eq!(scores.len(), reference.len());
+            assert!(scores
+                .iter()
+                .zip(&reference)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b.to_bits()));
+            head.recycle(scores);
+            let ids = run_greedy(&mut head, &m, &x, &mut exec, |_| Ok(())).unwrap();
+            assert_eq!(ids.len(), rows);
+            for (row, id) in reference.chunks_exact(n).zip(ids) {
+                assert_eq!(id, Some(greedy(row).unwrap() as u32));
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a Vulkan FITQ Fq6 device"]
 fn native_rotated_head_parity() {
     let dir = tempfile::tempdir().unwrap();
     testkit::write(dir.path());
