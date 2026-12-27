@@ -172,8 +172,12 @@ fn fitq_shaders() {
                 .output()
                 .expect("install glslang with SPIRV-Tools to build FITQ");
             let dis = String::from_utf8_lossy(&result.stdout);
+            let err = String::from_utf8_lossy(&result.stderr);
             // Older Adreno builders may have integer dot but no KHR matrix frontend.
-            if coop && !result.status.success() && dis.contains("extension not supported") {
+            if coop
+                && (err.contains("extension not supported")
+                    || dis.contains("extension not supported"))
+            {
                 println!("cargo:warning={id} cooperative matrices unavailable with this glslang");
                 std::fs::write(path, []).unwrap();
                 continue;
@@ -190,8 +194,7 @@ fn fitq_shaders() {
                             l.contains("OpSUDot ") && l.contains("PackedVectorFormat4x8Bit")
                         })
                     }),
-                "{id}{suffix} unexpected projection instructions: {}\n{dis}",
-                String::from_utf8_lossy(&result.stderr)
+                "{id}{suffix} unexpected projection instructions: {err}\n{dis}"
             );
         }
     }

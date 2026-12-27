@@ -268,7 +268,9 @@ impl Queue {
                     let props = i.get_physical_device_properties(p);
                     // Imported weights and Adreno retain their original contract.
                     // Copied FITQ panels can use emulated integer dot for fallback.
-                    let portable = packed && props.vendor_id != 0x5143;
+                    let portable = packed
+                        && props.vendor_id != 0x5143
+                        && props.device_type != vk::PhysicalDeviceType::CPU;
                     let adreno = props.vendor_id == 0x5143
                         && idp.integer_dot_product4x8_bit_packed_mixed_signedness_accelerated != 0;
                     if !(portable || adreno)
