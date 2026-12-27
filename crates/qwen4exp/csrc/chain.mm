@@ -2,6 +2,7 @@
 #import <Accelerate/Accelerate.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 #include "chain.h"
 #include "view_budget.h"
@@ -110,7 +111,99 @@ static bool routedEnabled() {
     }();
     return enabled;
 }
+
+static bool densePanel8() {
+    static const bool enabled=[] {
+        auto v=std::getenv("OXE_METAL_DENSE8");
+        return v && !strcmp(v,"on");
+    }();
+    return enabled;
+}
+
+// One archive per complete set of pipelines. Publish only after every
+// descriptor succeeds. Concurrent processes may safely race to replace it.
+struct QwenArchive {
+    id<MTLBinaryArchive> archive=nil;
+    NSURL *url=nil;
+    bool writing=false;
+
+    void open(id<MTLDevice> dev,NSString *source,MTLCompileOptions *opt,NSString *variant) {
+        auto process=NSProcessInfo.processInfo;
+        auto env=process.environment;
+        NSString *root=env[@"XDG_CACHE_HOME"];
+        if(!root.length) root=[env[@"HOME"] stringByAppendingPathComponent:@"Library/Caches"];
+        if(!root.isAbsolutePath) return;
+        auto dir=[NSURL fileURLWithPath:[root stringByAppendingPathComponent:@"oxe/metal"] isDirectory:YES];
+        auto fs=NSFileManager.defaultManager;
+        if(![fs createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) return;
+
+        auto key=[NSMutableString stringWithFormat:@"%@/%@/%@/%@/%lu/%lu/%lu",dev.name,
+                  dev.architecture.name,process.operatingSystemVersionString,variant,
+                  (unsigned long)opt.mathMode,(unsigned long)opt.mathFloatingPointFunctions,
+                  (unsigned long)opt.languageVersion];
+        auto macros=opt.preprocessorMacros;
+        for(NSString *name in [macros.allKeys sortedArrayUsingSelector:@selector(compare:)])
+            [key appendFormat:@"/%@=%@",name,macros[name]];
+        [key appendFormat:@"\n%@",source];
+        auto bytes=[key dataUsingEncoding:NSUTF8StringEncoding];
+        if(!bytes || bytes.length>UINT32_MAX) return;
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256(bytes.bytes,CC_LONG(bytes.length),digest);
+        auto name=[NSMutableString stringWithString:@"qwen4-"];
+        for(auto byte:digest) [name appendFormat:@"%02x",byte];
+        url=[dir URLByAppendingPathComponent:name];
+        auto desc=[MTLBinaryArchiveDescriptor new];
+        if([fs fileExistsAtPath:url.path]) {
+            desc.url=url;
+            archive=[dev newBinaryArchiveWithDescriptor:desc error:nil];
+            if(archive) return;
+            desc.url=nil;
+        }
+        archive=[dev newBinaryArchiveWithDescriptor:desc error:nil];
+        writing=archive!=nil;
+    }
+
+    id<MTLComputePipelineState> pipeline(id<MTLFunction> fn) {
+        auto dev=fn.device;
+        if(archive) {
+            auto desc=[MTLComputePipelineDescriptor new];
+            desc.computeFunction=fn;
+            auto lookup=[&]() {
+                desc.binaryArchives=@[archive];
+                return [dev newComputePipelineStateWithDescriptor:desc
+                    options:MTLPipelineOptionFailOnBinaryArchiveMiss reflection:nil error:nil];
+            };
+            if(!writing) {
+                if(auto pipe=lookup()) return pipe;
+                // A readable archive can lack a descriptor. Extend the opened
+                // archive so earlier hits survive the atomic replacement.
+                desc.binaryArchives=nil;
+            }
+            if([archive addComputePipelineFunctionsWithDescriptor:desc error:nil]) {
+                writing=true;
+                if(auto pipe=lookup()) return pipe;
+            }
+            // Unavailable archive or entry. Compile normally for this process.
+            archive=nil;
+            writing=false;
+        }
+        return [dev newComputePipelineStateWithFunction:fn error:nil];
+    }
+
+    void finish() {
+        if(writing) {
+            auto temp=[url URLByAppendingPathExtension:NSUUID.UUID.UUIDString];
+            if(![archive serializeToURL:temp error:nil] ||
+               rename(temp.fileSystemRepresentation,url.fileSystemRepresentation))
+                [NSFileManager.defaultManager removeItemAtURL:temp error:nil];
+            writing=false;
+        }
+        archive=nil;
+    }
+};
+
 struct Chain {
+    QwenArchive cache;
     std::mutex lock;
     id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> queue=[dev newCommandQueue];
@@ -139,14 +232,38 @@ struct Chain {
         opt.mathMode=MTLMathModeSafe;
         opt.mathFloatingPointFunctions=MTLMathFloatingPointFunctionsPrecise;
         NSError *err=nil;
-        lib=[dev newLibraryWithSource:[NSString stringWithUTF8String:source] options:opt error:&err];
+        auto shader=[NSString stringWithUTF8String:source];
+        NSString *variant=step ?
+            [NSString stringWithFormat:@"step/%d/%d/%d/%d",densePanel8(),batchQsaEnabled(),
+             int(stepTiles()),int(stepSchedule())] : @"chain";
+#ifdef QWEN_EMBED_STEP
+        // The offline step library has exactly one macro enabled. Custom
+        // variants and incompatible devices still use the source below.
+        if(step && macros.count==1 && macros[@"QWEN_STEP_TILES"]) {
+            static const char bytes[] =
+#include "step_binary.h"
+            ;
+            constexpr size_t length=sizeof(bytes)-1;
+            auto data=dispatch_data_create(bytes,length,nullptr,^{});
+            lib=[dev newLibraryWithData:data error:nil];
+            if(lib) {
+                unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+                CC_SHA256(bytes,CC_LONG(length),digest);
+                auto hash=[NSData dataWithBytes:digest length:sizeof digest];
+                variant=[variant stringByAppendingFormat:@"/%@",[hash base64EncodedStringWithOptions:0]];
+            }
+        }
+#endif
+        if(!lib) lib=[dev newLibraryWithSource:shader options:opt error:&err];
+        // Include host-only switches that change the set of prepared functions.
+        if(lib) cache.open(dev,shader,opt,variant);
         if (!lib) fprintf(stderr,"Qwen4 Metal chain: %s\n",err.localizedDescription.UTF8String);
     }
     id<MTLComputePipelineState> pipeline(const char *name) {
         auto &pipe=pipes[name];
         if(!pipe) {
             auto fn=[lib newFunctionWithName:[NSString stringWithUTF8String:name]];
-            if(fn) pipe=[dev newComputePipelineStateWithFunction:fn error:nil];
+            if(fn) pipe=cache.pipeline(fn);
         }
         return pipe;
     }
@@ -216,6 +333,7 @@ extern "C" bool fg_metal_chain_prepare() {
            chain.dev.recommendedMaxWorkingSetSize<(28ull<<30)) return false;
         for (NSString *name in chain.lib.functionNames)
             if(!chain.pipeline(name.UTF8String)) return false;
+        chain.cache.finish();
         return true;
     }
 }
@@ -251,7 +369,7 @@ static unsigned denseLowFormat(ggml_tensor *t) {
     X(step_down4) X(step_down42) X(step_down_one) X(step_down_small) X(step_embedding)\
     X(step_quad4) X(step_quad23) X(step_short4) X(step_short23) X(step_expert2) X(step_expert23) X(step_expert3) X(step_expert4) X(step_expert42)\
     X(step_expert5) X(step_gate5) X(step_gdn) X(step_gdn_conv) X(step_hc_1) X(step_hc_2) X(step_hc_3)\
-    X(step_hc_4) X(step_hc_6) X(step_history) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
+    X(step_hc_4) X(step_hc_6) X(step_history) X(step_pool_scores) X(step_indices) X(step_max_stripe) X(step_mm17_1)\
     X(step_mm17_13) X(step_mm17_2) X(step_mm17_3) X(step_mm17_4) X(step_mm17_8) X(step_mm3_1)\
     X(step_mm3_16) X(step_mm3_2) X(step_mm3_25) X(step_mm3_3) X(step_mm3_4) X(step_mm3_8)\
     X(step_mm40_1) X(step_mm40_16) X(step_mm40_2) X(step_mm40_25) X(step_mm40_3) X(step_mm40_4)\
@@ -278,14 +396,6 @@ static constexpr const char *stepNames[]={STEP_KERNELS(STEP_NAME)};
 static_assert(std::size(stepNames)==size_t(StepOp::Count));
 static constexpr const char *stepName(StepOp op) { return stepNames[size_t(op)]; }
 
-static bool densePanel8() {
-    static const bool enabled=[] {
-        auto v=std::getenv("OXE_METAL_DENSE8");
-        return v && !strcmp(v,"on");
-    }();
-    return enabled;
-}
-
 // Recomputing normalized keys in every recurrence group regresses decode.
 // Keep the shader for the standalone parity test only.
 static constexpr bool fuseGdnConv() { return false; }
@@ -293,7 +403,8 @@ static constexpr bool fuseGdnConv() { return false; }
 struct StepPipelines {
     id<MTLComputePipelineState> slots[std::size(stepNames)]={};
     bool ready=false;
-    explicit StepPipelines(id<MTLLibrary> lib) {
+    explicit StepPipelines(Chain &chain) {
+        auto lib=chain.lib;
         auto legacy=std::getenv("OXE_METAL_GDN_CONV_FUSE");
         if(legacy && !strcmp(legacy,"on"))
             fprintf(stderr,"Qwen4 fused GDN disabled, using separate convolution and recurrence\n");
@@ -311,7 +422,7 @@ struct StepPipelines {
                 fprintf(stderr,"Qwen4 Metal step missing or mismatched kernel %s\n",stepNames[i]);
                 return;
             }
-            auto pipe=[lib.device newComputePipelineStateWithFunction:fn error:nil];
+            auto pipe=chain.cache.pipeline(fn);
             unsigned required=i==size_t(StepOp::step_choose_pruned) ? 512 : 256;
             if(pipe.threadExecutionWidth!=32 || pipe.maxTotalThreadsPerThreadgroup<required) {
                 fprintf(stderr,"Qwen4 Metal step unavailable pipeline %s\n",stepNames[i]);
@@ -319,6 +430,7 @@ struct StepPipelines {
             }
             slots[i]=pipe;
         }
+        chain.cache.finish();
         ready=true;
     }
     id<MTLComputePipelineState> operator[](StepOp op) const { return slots[size_t(op)]; }
