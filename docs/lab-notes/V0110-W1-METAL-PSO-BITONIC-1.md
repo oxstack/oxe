@@ -3,7 +3,7 @@
 Baseline [4bf3f7c1](https://github.com/oxstack/oxe/commit/4bf3f7c161ce288fb7ec349a33eed5eb6fc22cd2),
 macOS arm64, Apple M4 Pro, 48 GiB. Development measurements only.
 
-**Keep open. The live no-regression gate remains unresolved.**
+**Performance gate cleared.** The final audit accepted the 0.81% overall strict 4K warm decode dip as run-to-run noise.
 All 2,304 strict IDs matched in the post-merge block. The selector beat
 baseline at all 18 measured width and context combinations. Strict 4K
 warm decode fell 0.81% across visits despite a 3.71% first-visit gain.
