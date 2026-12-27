@@ -430,7 +430,7 @@ impl OxeEngine {
                             (6 << 30..12 << 30).contains(&spare)
                         })
                     });
-                    !cpu_first
+                    (!cpu_first || (desc.arch == "minicpm5_moe" && n_ctx > 16384))
                         && multi_pd_prefill(
                             &desc,
                             oxn::wfmt::w4a8_moe_env_mode(),
@@ -1170,12 +1170,27 @@ impl OxeEngine {
         // Keep a compact trunk with no duplicate experts mapped.
         if let Some(s) = self.eng.npu_prefill_stats() {
             if s.calls > 0 && (s.moe_hot_slabs > 0 || s.host_bank_bytes > 0) {
-                self.release_mirrors_if(model::npu_prefill::decode_under_pressure(
-                    self.eng.weights(),
-                    self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
-                    self.eng.plan.desc.arch == "minicpm5_moe",
-                    s.moe_w4a8_layers > 0,
-                ));
+                // The live prefix is already charged to MemAvailable and the
+                // cgroup. Reserve the unfilled suffix, including layout padding.
+                let mini = self.eng.plan.desc.arch == "minicpm5_moe";
+                let long = mini && self.eng.n_ctx > 16_384;
+                let mut reserve = self.eng.estimate_slot_kv_bytes(self.eng.n_ctx);
+                if long {
+                    reserve = reserve
+                        .saturating_sub(self.eng.pos().saturating_mul(self.eng.kv_row_bytes()));
+                }
+                let pressure = |eng: &Core<'_>| {
+                    model::npu_prefill::decode_under_pressure(
+                        eng.weights(),
+                        reserve,
+                        mini,
+                        s.moe_w4a8_layers > 0,
+                    )
+                };
+                if pressure(&self.eng) {
+                    let retry = long && self.eng.trim_prefill_scratch();
+                    self.release_mirrors_if(!retry || pressure(&self.eng));
+                }
             }
         }
     }
@@ -1321,6 +1336,7 @@ impl OxeEngine {
                     "pd_used_slots": s.pd_used_slots,
                     "pd_sessions": s.pd_sessions,
                     "attn_calls": s.attn_calls,
+                    "attn_kv_q8_calls": s.attn_kv_q8_calls,
                     "first_error": s.first_error
                 })
             );
@@ -1557,7 +1573,10 @@ fn dspark_prefill_batched(
     };
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let (g, injected) = (
-        resident.or_else(|| target_prompt(eng, team, tokens, ubatch, state_only)),
+        resident.or_else(|| {
+            d.model
+                .prefill_target(eng, team, tokens, ubatch, state_only)
+        }),
         false,
     );
     let t1 = std::time::Instant::now();
@@ -3821,7 +3840,7 @@ impl OxeEngine {
                 .model
                 .kv_len()
                 .saturating_sub(d.model.materialized_kv_len());
-            if pending > 8 {
+            if pending > 8 && !d.defer_greedy_projection(&self.eng) {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
@@ -5230,7 +5249,7 @@ impl Engine for OxeEngine {
                 .model
                 .kv_len()
                 .saturating_sub(d.model.materialized_kv_len());
-            if pending > 8 {
+            if pending > 8 && !d.defer_greedy_projection(&self.eng) {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }

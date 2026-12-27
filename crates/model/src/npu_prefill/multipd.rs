@@ -291,11 +291,16 @@ pub(super) fn snap_mini_attempts(
     w4a8: bool,
     full_hot: Option<bool>,
     mirror_bytes: Option<usize>,
+    context: usize,
 ) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
     let (pd_cap, max_sessions) = match (w4a8, full_hot) {
         (true, Some(false)) => (2000 << 20, 3),
         (true, _) => (2000 << 20, 4),
         (false, Some(true)) => (3200 << 20, 4),
+        // Long GQA-16 passes spend most of their time in attention. On
+        // X Plus, a second partial native mirror cost ~3.5 GiB without
+        // improving prefill. W4A8 can instead fit the entire expert bank.
+        (false, None) if context > 16_384 => (3200 << 20, 1),
         (false, _) => (3200 << 20, 2),
     };
     session_attempts_with_pd_cap(budget, max_sessions, mirror_bytes, pd_cap)
@@ -313,12 +318,20 @@ fn snap_mini_full_hot_override_respects_budget_and_defaults() {
         (false, Some(true), 4),
     ] {
         assert_eq!(
-            snap_mini_attempts(budget, w4a8, full_hot, None).next(),
+            snap_mini_attempts(budget, w4a8, full_hot, None, 16384).next(),
             Some(expected)
         );
     }
     assert_eq!(
-        snap_mini_attempts(Some(6500 << 20), false, Some(true), None).next(),
+        snap_mini_attempts(budget, false, None, None, 65536).next(),
+        Some(1)
+    );
+    assert_eq!(
+        snap_mini_attempts(budget, true, None, None, 65536).next(),
+        Some(4)
+    );
+    assert_eq!(
+        snap_mini_attempts(Some(6500 << 20), false, Some(true), None, 65536).next(),
         Some(2)
     );
 }

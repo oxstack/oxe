@@ -2744,6 +2744,8 @@ impl<'a> Engine<'a> {
         if self.npu_prefill.is_some() {
             return Err("npu prefill: already prepared".into());
         }
+        let mut cfg = cfg;
+        cfg.attn_kv_q8 = self.kv == KvType::KV8;
         let p = crate::npu_prefill::Prefill::prepare(
             self.plan, self.ws, g, source_sha, backend, cfg, pack_cpus,
         )?;
@@ -12849,6 +12851,31 @@ impl<'a> Engine<'a> {
             // written only by this thread; wp / mask are this thread's scratch (>= n_ctx).
             let mut peaks = [-1; 3];
             let capture = self.pld && l + 1 == d.n_layer && ln == 0 && h == 0;
+            // Merge scale/max and normalize/convert on long score rows.
+            // Keep the same four-score exponent groups and ordered f64 sum.
+            #[cfg(target_os = "linux")]
+            if pos0 >= 16_384
+                && !capture
+                && self.att_stats.is_none()
+                && d.arch == "minicpm5_moe"
+                && sched::is_snapdragon()
+            {
+                // SAFETY: same completed column, worker scratch and exclusive
+                // padded output as the reference path immediately below.
+                unsafe {
+                    ffi::oxe_m2_softmax_row_f16(
+                        self.scratch.akq.ptr_at(c * self.scratch.acs),
+                        pos as i32,
+                        padded_n_kv(pos, n_ctx) as i32,
+                        scale,
+                        ts0.wp.as_mut_ptr(),
+                        ts0.mask.as_mut_ptr(),
+                        self.scratch.ap16.ptr_at(c * self.scratch.acs),
+                        n32 as i32,
+                    );
+                }
+                continue;
+            }
             // SAFETY: peaks is null or a live three-element output for this call.
             unsafe {
                 ffi::oxe_attn_softmax_row_f16_peaks(

@@ -194,10 +194,64 @@ pub(crate) struct NpuAttnStaging {
 unsafe impl Send for NpuAttnStaging {}
 unsafe impl Sync for NpuAttnStaging {}
 
+/// The DSP packs nkv into the upper half of the command word.
+pub(crate) const ATTN_MAX_KV: usize = u16::MAX as usize;
+
+#[derive(Debug, PartialEq)]
+struct AttnKvLayout {
+    stride: usize,
+    v_off: usize,
+    bytes: usize,
+}
+
+impl AttnKvLayout {
+    // FP16 strides are elements, Q8_0 strides are 128-byte aligned byte counts.
+    // Use the same checked layout for admission and both staging views.
+    fn new(tokens: usize, heads: usize, hd: usize, q8: bool) -> Option<Self> {
+        if !(1..=ATTN_MAX_KV).contains(&tokens)
+            || !(1..=255).contains(&heads)
+            || !oxn::attn_head_dim_supported(u32::try_from(hd).ok()?)
+        {
+            return None;
+        }
+        let (stride, elem) = if q8 {
+            (
+                oxn::attn_kv_q8_head_stride_bytes(tokens as u32, hd as u32) as usize,
+                1,
+            )
+        } else {
+            (tokens.checked_mul(hd)?, 2)
+        };
+        let k = heads.checked_mul(stride)?.checked_mul(elem)?;
+        let v_off = k.checked_add(127)? & !127;
+        Some(Self {
+            stride,
+            v_off,
+            bytes: v_off.checked_add(k)?,
+        })
+    }
+}
+
+/// Bound optional growth before allocating expert slabs. On small IOVA windows
+/// leave room for both MoE mappings. The backend still enforces the live DMA
+/// budget and can halve this request if the actual window is fragmented.
+fn moe_attn_budget(want: usize, reserved: usize, slots: usize, purwa: bool) -> Option<usize> {
+    const MIB: usize = 1 << 20;
+    if slots > oxn::MAX_SLOTS - 1 - 3 {
+        return None;
+    }
+    let ceiling = if purwa { 850 * MIB } else { MAX_PD_BYTES };
+    let available = ceiling.saturating_sub(reserved).saturating_sub(96 * MIB);
+    let bytes = want.min(64 * MIB).min(available) & !4095;
+    (bytes >= 4 * MIB).then_some(bytes)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
     /// CPU KV capacity that must remain available through decode.
     pub kv_reserve: usize,
+    /// Set by the engine from its actual cache, never inferred from the request mode.
+    pub attn_kv_q8: bool,
     pub min_rows: usize,
     pub max_rows: usize,
     pub weight_budget: usize,
@@ -230,6 +284,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             kv_reserve: 0,
+            attn_kv_q8: false,
             min_rows: 32,
             max_rows: MAX_PREFILL_ROWS,
             weight_budget: 3 << 30,
@@ -1124,7 +1179,9 @@ pub fn estimate_moe_w4a8_weight_bytes(plan: &Plan) -> usize {
         .saturating_mul(slot_b)
 }
 
-/// Estimated non-hot per-PD staging + slab-alignment overhead for MoE models (`320 MiB`:
+/// Short-context sizing for the initial session probe. The allocator charges
+/// the realized attention buffer to each PD before admitting hot slabs.
+/// Estimated non-hot staging and slab alignment for MoE models (`320 MiB`:
 /// `2×32 MiB` act + `32 MiB` out + `16 MiB` attn_kv + `64 MiB` MoeStaging xyd + `16 MiB` w +
 /// `128 MiB` slab-alignment headroom).
 const MOE_PER_PD_STAGING_OVERHEAD_BYTES: usize = 320usize << 20;
@@ -5183,7 +5240,7 @@ impl Prefill {
             ))
         });
         let attempts = if snap_mini {
-            multipd::snap_mini_attempts(budget, w4a8, full_hot_override, mirror_bytes)
+            multipd::snap_mini_attempts(budget, w4a8, full_hot_override, mirror_bytes, plan.n_kv)
         } else if w4a8 && full_hot {
             multipd::session_attempts_with_pd_cap(budget, 4, mirror_bytes, multipd::W4A8_PD_CAP)
         } else {
@@ -5266,7 +5323,12 @@ impl Prefill {
             return Err("npu prefill: backend session count must be 1..=8".into());
         }
         #[cfg(all(target_os = "linux", feature = "npu-device"))]
-        if multipd::calibrated_x_plus()
+        let long_mini = backend.name() == "device"
+            && native_multi_pd_eligible(&plan.desc)
+            && plan.n_kv > 16_384;
+        #[cfg(all(target_os = "linux", feature = "npu-device"))]
+        if !long_mini
+            && multipd::calibrated_x_plus()
             && ws.info.backing.starts_with("file")
             && matches!(plan.desc.arch.as_str(), "minicpm5_moe" | "nanbeige")
             && multipd::available()
@@ -6634,7 +6696,7 @@ impl Prefill {
         let cmd_bufs = Arc::new(cmd_bufs);
 
         // Wave 10: Allocate at most 1 compact shared `attn_kv` staging slot per session ONLY when
-        // the loaded DSP skeleton advertises `CAP_ATTN` and the model has `head_dim == 128`
+        // the loaded DSP skeleton advertises `CAP_ATTN` and supports the model’s head dimension for
         // attention layers (`Q`/`Gate` reuse `act[0]`/`act[1]`, `O` reuses `sess.out`).
         // Refusal never poisons the session (cleanly falls back to Adreno `vk_attn` / CPU).
         let mut attn_kv_bufs: Vec<Option<oxn::Buf>> = vec![None; ns];
@@ -6645,19 +6707,39 @@ impl Prefill {
                 .layers
                 .contains(&crate::desc::LayerKind::Attention);
         if attn_supported && attn_mode != NpuAttnMode::Off && has_attn_hd {
-            let (kv_pref, kv_min) = if plan.desc.n_embd < 1024 {
-                (4usize << 20, 1usize << 20)
-            } else if plan.desc.has_moe_ffn() {
-                (16usize << 20, 4usize << 20)
-            } else {
-                (32usize << 20, 8usize << 20)
-            };
+            let moe = plan.desc.has_moe_ffn() && plan.desc.n_embd >= 1024;
+            let purwa = moe && multipd::calibrated_x_plus();
+            let layout = AttnKvLayout::new(
+                plan.n_kv.min(ATTN_MAX_KV),
+                plan.desc.n_head_kv,
+                plan.desc.head_dim,
+                cfg.attn_kv_q8 && attn_v2_supported,
+            );
             for (s_idx, entry) in attn_kv_bufs.iter_mut().enumerate() {
-                if pd_usage.out_buf(s_idx).is_some() && pd_usage.used_slots(s_idx) < oxn::MAX_SLOTS
-                {
-                    if let Ok(buf) = ctx.alloc_aux_buf_adaptive(s_idx, kv_pref, kv_min) {
-                        *entry = Some(buf);
-                    }
+                let slots = pd_usage.used_slots(s_idx);
+                if pd_usage.out_buf(s_idx).is_none() || slots >= oxn::MAX_SLOTS - 1 {
+                    continue;
+                }
+                let (kv_pref, kv_min) = if plan.desc.n_embd < 1024 {
+                    (4usize << 20, 1usize << 20)
+                } else if moe {
+                    let want = layout
+                        .as_ref()
+                        .map_or(0, |kv| kv.bytes.div_ceil(4096) * 4096);
+                    let Some(bytes) = moe_attn_budget(
+                        want.max(4 << 20),
+                        pd_usage.reserved_bytes(s_idx),
+                        slots,
+                        purwa,
+                    ) else {
+                        continue;
+                    };
+                    (bytes, 4usize << 20)
+                } else {
+                    (32usize << 20, 8usize << 20)
+                };
+                if let Ok(buf) = ctx.alloc_aux_buf_adaptive(s_idx, kv_pref, kv_min) {
+                    *entry = Some(buf);
                 }
             }
         }
@@ -7322,12 +7404,24 @@ impl Prefill {
             );
         }
 
+        #[cfg(all(target_os = "linux", feature = "npu-device"))]
+        if long_mini {
+            // W4A8 owns prefill only. Warm the CPU experts after the last
+            // allocation so packing the mirror cannot evict them again.
+            let budget = multipd::available()
+                .unwrap_or_default()
+                .saturating_sub(cfg.kv_reserve);
+            if let Some(report) = ws.warm_file_cache(budget)? {
+                eprintln!("oxe: warmed {} bytes of mapped weights", report.bytes);
+            }
+        }
+
         let dense_q6k_count = dense_q6k_layers.len();
         let any_dense_q6k = dense_q6k_staging.iter().any(|s| s.is_some());
         let attn_active = attn_supported
             && attn_mode != NpuAttnMode::Off
             && attn_kv_bufs.iter().any(|b| b.is_some());
-        let attn_identity = if !attn_active {
+        let mut attn_identity = if !attn_active {
             "off".to_string()
         } else {
             format!(
@@ -7345,6 +7439,19 @@ impl Prefill {
                     .unwrap_or_else(|| "auto".into()),
             )
         };
+        // An allocation retry can change which layers fall back to CPU at long
+        // prefixes. Key on realized bytes in session order, including refusals.
+        if attn_active && plan.desc.has_moe_ffn() {
+            if attn_mode == NpuAttnMode::Auto
+                && multipd::calibrated_x_plus()
+                && plan.desc.arch == "minicpm5_moe"
+            {
+                attn_identity.push_str("-plus");
+            }
+            for buf in &attn_kv_bufs {
+                attn_identity.push_str(&format!("-kv{}", buf.map_or(0, |b| b.len)));
+            }
+        }
         // Different schedules and partial hot tiers can change the CPU/HMX
         // split. Keep persisted prefixes distinct even when mode is "auto".
         let unsplit_moe = native_multi_pd_eligible(&plan.desc)
@@ -8946,6 +9053,33 @@ impl Prefill {
         self.has_attn() && !self.is_failed() && self.attn_mode() != NpuAttnMode::Off
     }
 
+    /// Preserve the normal grouping unless a pass crosses the wire limit
+    /// and at least one PD can serve the prefix before that boundary.
+    pub(crate) fn attn_prefix_len(
+        &self,
+        start: usize,
+        count: usize,
+        heads: usize,
+        hd: usize,
+        q8: bool,
+    ) -> usize {
+        let prefix = ATTN_MAX_KV.saturating_sub(start);
+        if prefix == 0 || prefix >= count || !self.attn_enabled() {
+            return count;
+        }
+        let fits = AttnKvLayout::new(ATTN_MAX_KV, heads, hd, q8).is_some_and(|kv| {
+            self.attn_kv_bufs
+                .iter()
+                .flatten()
+                .any(|buf| buf.len >= kv.bytes)
+        });
+        if fits {
+            prefix
+        } else {
+            count
+        }
+    }
+
     /// Per-session activation staging buffer size in bytes (`act[0]` / `act[1]`).
     #[inline]
     pub(crate) fn act_bytes(&self) -> usize {
@@ -8995,8 +9129,6 @@ impl Prefill {
             || (kv_q8 && !self.attn_v2_supported)
             || nq == 0
             || nq > 0xffff
-            || kv_stride_tok == 0
-            || kv_stride_tok > 0xffff
             || hq == 0
             || hq > 0xff
             || hkv == 0
@@ -9026,16 +9158,11 @@ impl Prefill {
         if q_total > act_buf.len {
             return None;
         }
-        let (kv_stride_elems, k_bytes) = if kv_q8 {
-            let stride_b =
-                oxn::attn_kv_q8_head_stride_bytes(kv_stride_tok as u32, hd as u32) as usize;
-            (stride_b, hkv.checked_mul(stride_b)?)
-        } else {
-            let stride_e = kv_stride_tok.checked_mul(hd)?;
-            (stride_e, hkv.checked_mul(stride_e)?.checked_mul(2)?)
-        };
-        let v_off = (k_bytes.checked_add(127)?) & !127;
-        let kv_total = v_off.checked_add(k_bytes)?;
+        let AttnKvLayout {
+            stride: kv_stride_elems,
+            v_off,
+            bytes: kv_total,
+        } = AttnKvLayout::new(kv_stride_tok, hkv, hd, kv_q8)?;
         if kv_total > kv_buf.len {
             return None;
         }
@@ -9084,8 +9211,6 @@ impl Prefill {
         if !self.attn_enabled()
             || !self.attn_head_dim_ok(hd)
             || (kv_q8 && !self.attn_v2_supported)
-            || kv_stride_tok == 0
-            || kv_stride_tok > 0xffff
             || hq == 0
             || hq > 0xff
             || hkv == 0
@@ -9096,16 +9221,11 @@ impl Prefill {
         }
         let session = self.linears.get(&out_key).map(|l| l.session).unwrap_or(0);
         let kv_buf = self.attn_kv_bufs.get(session).copied().flatten()?;
-        let (kv_stride_elems, k_bytes) = if kv_q8 {
-            let stride_b =
-                oxn::attn_kv_q8_head_stride_bytes(kv_stride_tok as u32, hd as u32) as usize;
-            (stride_b, hkv.checked_mul(stride_b)?)
-        } else {
-            let stride_e = kv_stride_tok.checked_mul(hd)?;
-            (stride_e, hkv.checked_mul(stride_e)?.checked_mul(2)?)
-        };
-        let v_off = (k_bytes.checked_add(127)?) & !127;
-        let kv_total = v_off.checked_add(k_bytes)?;
+        let AttnKvLayout {
+            stride: kv_stride_elems,
+            v_off,
+            bytes: kv_total,
+        } = AttnKvLayout::new(kv_stride_tok, hkv, hd, kv_q8)?;
         if kv_total > kv_buf.len {
             return None;
         }
@@ -10296,6 +10416,64 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn long_moe_attn_wire_layout_and_budget() {
+        const MIB: usize = 1 << 20;
+        for n in [1, 4096, 16384, 18000, 21000, 65535] {
+            let fp = AttnKvLayout::new(n, 2, 128, false).unwrap();
+            assert_eq!(fp.stride, n * 128);
+            assert_eq!(fp.bytes, n * 1024);
+            let q = AttnKvLayout::new(n, 2, 128, true).unwrap();
+            assert_eq!(q.stride, (n * 136).next_multiple_of(128));
+            assert_eq!(q.bytes, 4 * q.stride);
+            assert_eq!(q.v_off, 2 * q.stride);
+        }
+        for q8 in [false, true] {
+            for n in [0, 65536, usize::MAX] {
+                assert!(AttnKvLayout::new(n, 2, 128, q8).is_none());
+            }
+            assert!(AttnKvLayout::new(1, 256, 128, q8).is_none());
+            assert!(AttnKvLayout::new(1, 2, usize::MAX, q8).is_none());
+        }
+        let want = 64 * MIB;
+        assert_eq!(moe_attn_budget(want, 700 * MIB, 8, true), Some(54 * MIB));
+        assert_eq!(moe_attn_budget(want, 700 * MIB, 8, false), Some(want));
+        assert_eq!(moe_attn_budget(want, 752 * MIB, 8, true), None);
+        assert_eq!(moe_attn_budget(want, MAX_PD_BYTES, 8, false), None);
+        assert_eq!(moe_attn_budget(want, 0, oxn::MAX_SLOTS - 3, false), None);
+        assert_eq!(
+            moe_attn_budget(want, 0, oxn::MAX_SLOTS - 4, false),
+            Some(want)
+        );
+    }
+
+    #[test]
+    fn long_moe_attn_preserves_the_last_causal_row() {
+        let mut npu = make_minimal_prefill_for_dual_test(32 << 20, 64 << 20);
+        npu.attn_supported = true;
+        npu.attn_mode = NpuAttnMode::Auto;
+        npu.attn_kv_bufs = vec![Some(Buf {
+            session: 0,
+            slot: 9,
+            ptr: std::ptr::null_mut(),
+            len: 64 << 20,
+        })];
+        for (pos, count, prefix) in [
+            (0, 65535, 65535),
+            (0, 65536, 65535),
+            (63488, 2048, 2047),
+            (65535, 1, 1),
+            (65536, 32, 32),
+        ] {
+            assert_eq!(npu.attn_prefix_len(pos, count, 2, 128, false), prefix);
+        }
+        npu.attn_kv_bufs[0].as_mut().unwrap().len = 34 << 20;
+        assert_eq!(npu.attn_prefix_len(63488, 2048, 2, 128, false), 2048);
+        assert_eq!(npu.attn_prefix_len(63488, 2048, 2, 128, true), 2047);
+        npu.attn_mode = NpuAttnMode::Off;
+        assert_eq!(npu.attn_prefix_len(63488, 2048, 2, 128, true), 2048);
+    }
 
     #[test]
     fn verify_tiles_match_rows_with_split_k_and_partial_tail() {

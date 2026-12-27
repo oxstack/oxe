@@ -2007,6 +2007,17 @@ fn main() {
                 );
             }
             let target = std::path::Path::new(&model);
+            // Each transposed V row spans just 128 KiB at 64K. Faulting a
+            // 2 MiB page per group of rows makes all 896 MiB resident even
+            // on the first short request. Leave K and the CPU weights alone.
+            #[cfg(feature = "npu-device")]
+            if mini_npu
+                && sched::is_snapdragon()
+                && n_ctx > 16_384
+                && std::env::var_os("OXE_KV_V_THP").is_none()
+            {
+                model::engine::set_kv_v_thp(false);
+            }
             let mut auto_draft =
                 if draft_model.is_none() && mtp_head.is_none() && spec_mtp != Some(false) {
                     model::dflash::find_companion_draft(target)
