@@ -536,6 +536,8 @@ fn numerics_epoch_golden_deep_tiled() {
         // Snapdragon X Elite laptop (Oryon) and the lab-arm64 helper (Apple M2, Asahi): the same kernel
         // path key as numerics_epoch_golden_state (recorded from ci-arm64 run 43242235946)
         ("4dbfb70103822fda", EPOCH, "dd6faf757a18be29"),
+        // Apple M2 Linux, Rust target apple-m1 (dotprod), verified on 0577b322.
+        ("2d93d70e8e53ccee", 2, "dd6faf757a18be29"),
         // Darwin ARM64, dotprod build, libm probe 7d4498cf1ecc8d5e.
         ("99cb4cace2889803", 2, "3965e6264b48e791"),
     ];
