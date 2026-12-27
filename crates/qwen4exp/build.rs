@@ -11,6 +11,7 @@ use std::process::Command;
 const CPU_ARCH: &str = "-march=armv8.6-a+dotprod+i8mm+fp16+fp16fml+bf16+nosve+nosme";
 
 fn main() {
+    println!("cargo:rerun-if-changed=../metal/src/archive.h");
     // Everything below is aarch64-only: the Flash C subset and the prefill tiles are compiled with
     // -march=armv8.6-a, the graph port with -mcpu=oryon-1, and the graph port is linked against a
     // pre-existing PRODUCTION ggml archive. On any other target nothing is compiled, no archive is

@@ -508,11 +508,10 @@ pub struct Views<'a> {
 }
 impl Views<'_> {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn head_mapping(&self) -> Option<&[u8]> {
+    pub(crate) fn metal_mapping(&self, i: usize) -> Option<&[u8]> {
         let Source::V2(f) = &self.model.source else {
             return None;
         };
-        let i = f.shard_for("lm_head.weight")?;
         if let Some(sh) = f.mapped(i) {
             return Some(sh.mapped_bytes());
         }
@@ -666,6 +665,8 @@ impl Views<'_> {
             Source::V2(_) => return Err(invalid()),
         };
         Ok(Matrix {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            metal: None,
             checked: Default::default(),
             desc,
             plan,
@@ -697,6 +698,8 @@ impl Views<'_> {
     }
 }
 pub struct Matrix<'a> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    pub(crate) metal: Option<std::sync::Arc<std::sync::Mutex<fitq::metal::Shard<'a>>>>,
     pub(crate) checked: std::sync::OnceLock<Option<fitq::cpu::ValidatedScales<'a>>>,
     pub(crate) desc: ExpertProjDesc,
     pub(crate) plan: MatrixPlan,
@@ -706,6 +709,17 @@ pub struct Matrix<'a> {
     pub(crate) out_signs: Option<&'a [u8]>,
 }
 impl Matrix<'_> {
+    pub(crate) fn on_metal(&self) -> bool {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            self.metal.is_some()
+        }
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn checked(&self) -> Result<Option<&fitq::cpu::ValidatedScales<'_>>> {
         if self.plan.order != fitq::descriptor::TileOrder::InputMajor {
             return Ok(None);

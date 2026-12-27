@@ -1,4 +1,4 @@
-//! Strict FQ6 and 3.5-bit projections. Errors propagate to the engine without CPU retry.
+//! Strict FITQ projections. Errors propagate to the engine without CPU retry.
 use super::{invalid, Weight};
 use fitq::{activation::Activation128, cpu::Projection};
 #[cfg(test)]
@@ -7,6 +7,71 @@ use std::io::Result;
 
 use fitq::metal::validate;
 pub(super) use fitq::metal::Head;
+
+impl<'a> super::FitqQwen4Engine<'a> {
+    pub(super) fn bind_metal_layers(&mut self) -> Result<()> {
+        use super::{Attention, Linear, Mix};
+        use std::sync::{Arc, Mutex};
+        fn mix<'b, 'a>(m: &'b mut Mix<'a>) -> impl Iterator<Item = &'b mut Linear<'a>> {
+            [&mut m.down, &mut m.up]
+                .into_iter()
+                .chain(m.inject.iter_mut())
+        }
+        let mut linears = vec![&mut self.ple.key, &mut self.ple.value];
+        linears.extend(mix(&mut self.head));
+        let mut matrices: Vec<_> = self.experts.resident_matrices()?.collect();
+        let mut layers: Vec<_> = self.layers.iter_mut().collect();
+        if let Some(m) = &mut self.mtp {
+            layers.push(&mut m.layer);
+            linears.extend(mix(&mut m.head));
+            linears.extend([&mut m.e, &mut m.h]);
+            linears.extend(&mut m.shared);
+            matrices.extend(m.experts.resident_matrices()?);
+        }
+        for l in layers {
+            linears.extend(mix(&mut l.attn_mix));
+            linears.extend(mix(&mut l.ffn_mix));
+            linears.extend([&mut l.router, &mut l.shared_gate]);
+            match &mut l.attention {
+                Attention::Qsa(q) => linears.extend(q.projections()),
+                Attention::Gdn(g) => {
+                    linears.extend([&mut g.qkv, &mut g.z, &mut g.alpha, &mut g.beta, &mut g.out])
+                }
+            }
+        }
+        matrices.extend(linears.into_iter().filter_map(|l| match &mut l.weight {
+            Weight::Packed(m) => Some(m.as_mut()),
+            _ => None,
+        }));
+        // Admission is atomic. No CPU session sees a partially bound layer
+        // if any mapping, scale plane or device allocation fails.
+        let mut shards = std::collections::BTreeMap::new();
+        // At most 1 MiB of scratch per mapping, plus the independent
+        // readout and pipeline allocations within the 512 MiB allowance.
+        const MAX_SHARDS: usize = 384;
+        for m in &matrices {
+            let idx = m.desc.shard as usize;
+            if shards.len() >= MAX_SHARDS && !shards.contains_key(&idx) {
+                return Err(invalid());
+            }
+            if let std::collections::btree_map::Entry::Vacant(e) = shards.entry(idx) {
+                let pages = self.metal_views.metal_mapping(idx).ok_or_else(invalid)?;
+                e.insert(Arc::new(Mutex::new(fitq::metal::Shard::new(pages)?)));
+            }
+            if m.checked()?.is_none() {
+                return Err(invalid());
+            }
+            shards[&idx]
+                .lock()
+                .map_err(|_| invalid())?
+                .check(&m.projection())?;
+        }
+        for m in matrices {
+            m.metal = Some(shards[&(m.desc.shard as usize)].clone());
+        }
+        Ok(())
+    }
+}
 
 fn project_chunks(
     head: &mut Head<'_>,
@@ -100,6 +165,28 @@ fn metal_fitq_vocab() {
 
 #[cfg(test)]
 fn check_head(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize) {
+    check_rotation(code, k, n, widths, reps, true)
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
+fn metal_fitq_mixed_rotation_and_tail() {
+    for code in CodeId::RCO {
+        for (n, rotate) in [(384, true), (384, false), (400, false)] {
+            check_rotation(
+                code,
+                384,
+                n,
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 25],
+                0,
+                rotate,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize, rotate: bool) {
     use fitq::{cpu::Backend, descriptor::MatrixPlan};
     let plan = MatrixPlan {
         code,
@@ -123,7 +210,7 @@ fn check_head(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize) {
         plan,
         weights: &weights,
         scales: &scales,
-        out_signs: Some(&weights[..n / 8]),
+        out_signs: rotate.then_some(&weights[..n / 8]),
     };
     let mut head = Head::new(&weights, &p).unwrap();
     for &rows in widths {
@@ -183,7 +270,7 @@ fn check_head(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize) {
                 ]
             );
         }
-        if rows <= 16 {
+        if rows <= 16 && reps > 0 {
             if n == 65536 {
                 for trial in 0..8 {
                     let mut seconds = 0.;
@@ -220,6 +307,59 @@ fn check_head(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usize) {
 
 #[test]
 #[ignore = "requires Apple GPU"]
+fn metal_fitq_quad_extremes() {
+    use fitq::{cpu::Backend, descriptor::MatrixPlan};
+    let code = CodeId::Fq3p5;
+    for blocks in [1, 3, 4, 5, 64] {
+        let plan = MatrixPlan {
+            code,
+            order: TileOrder::InputMajor,
+            k: 128 * blocks,
+            n: 256,
+            unit: code.spec().unit,
+        };
+        let mut weights = memmap2::MmapMut::map_anon(plan.bytes().unwrap()).unwrap();
+        for (i, w) in weights.iter_mut().enumerate() {
+            *w = (i * 59 + i / 13) as u8;
+        }
+        let p = Projection {
+            plan,
+            weights: &weights,
+            scales: &[0.75; 256],
+            out_signs: Some(&[0x36; 32]),
+        };
+        let mut head = Head::new(&weights, &p).unwrap();
+        // Alternate the expanded quad and ordinary A8 layouts on one binding.
+        for rows in [4, 1, 8, 4] {
+            let acts: Vec<_> = (0..blocks * rows)
+                .map(|r| {
+                    let q = std::array::from_fn(|i| match r % 4 {
+                        0 => i8::MIN,
+                        1 => i8::MAX,
+                        2 if i % 2 == 0 => i8::MIN,
+                        2 => i8::MAX,
+                        _ => 0,
+                    });
+                    Activation128 {
+                        q,
+                        scale: 1. / (r + 1) as f32,
+                        sum: q.iter().map(|&v| i32::from(v)).sum(),
+                    }
+                })
+                .collect();
+            let mut cpu = vec![0.; rows * plan.n];
+            p.project(&acts, &mut cpu, Backend::Auto).unwrap();
+            let bits = head.submit(&acts, false).unwrap();
+            assert!(cpu
+                .iter()
+                .zip(bits)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
 fn metal_fitq_session() {
     use super::{testkit, Executor};
     let dir = tempfile::tempdir().unwrap();
@@ -241,7 +381,7 @@ fn metal_fitq_session() {
                 gpu.verified_step(token).unwrap()
             );
         }
-        for k in [3, 7, 8] {
+        for k in [1, 2, 3] {
             assert_eq!(
                 cpu.speculative_step_with(&mut Executor::Cpu, 7, k).unwrap(),
                 gpu.speculative_step_with(&mut Executor::Cpu, 7, k).unwrap()
@@ -249,6 +389,60 @@ fn metal_fitq_session() {
         }
         cpu.reset();
         gpu.reset();
+    }
+}
+
+#[test]
+#[ignore = "requires Apple GPU, release timing"]
+fn metal_fitq_end_to_end() {
+    use super::{testkit, Executor};
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    testkit::write(dir.path());
+    let model = crate::fitq_model::FitqModel::open(dir.path(), false).unwrap();
+    let views = model.load().unwrap();
+    let prompt: Vec<_> = (1..=25).collect();
+    let mut reference = None;
+    for metal in [false, true, true, false] {
+        let mut engine = testkit::mtp_session(&views).unwrap();
+        if metal {
+            engine.enable_metal().unwrap();
+        }
+        let mut peak = fitq::metal::allocated_bytes();
+        let mut trials = [Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..7 {
+            engine.reset();
+            let start = Instant::now();
+            let logits = engine.prefill(&mut Executor::Cpu, &prompt).unwrap();
+            let prefill = start.elapsed();
+            let start = Instant::now();
+            let rows: Vec<_> = (26..=33).map(|id| engine.step(id).unwrap()).collect();
+            let decode = start.elapsed();
+            let pos = engine.position();
+            let start = Instant::now();
+            let ids = engine
+                .speculative_step_with(&mut Executor::Cpu, 34, 3)
+                .unwrap();
+            let verify = start.elapsed();
+            engine.rewind_to(&mut Executor::Cpu, pos, &[]).unwrap();
+            let replay = engine.step(34).unwrap();
+            let result = (logits, rows, ids, replay);
+            assert_eq!(reference.get_or_insert_with(|| result.clone()), &result);
+            peak = peak.max(fitq::metal::allocated_bytes());
+            if i >= 2 {
+                for (v, t) in trials.iter_mut().zip([prefill, decode, verify]) {
+                    v.push(t.as_micros());
+                }
+            }
+        }
+        let times = trials.map(|mut v| {
+            v.sort_unstable();
+            v[2]
+        });
+        eprintln!(
+            "resident={metal} prefill25_us={} decode8_us={} mtp3_us={} allocated_bytes={peak}",
+            times[0], times[1], times[2]
+        );
     }
 }
 
@@ -320,7 +514,7 @@ fn metal_fitq_irregular_panels() {
 #[ignore = "requires Apple GPU"]
 fn metal_fitq_35() {
     for code in [CodeId::Fq3p5, CodeId::T3p5] {
-        check_head(code, 2048, 65536, &[1, 4, 8, 16], 5);
+        check_head(code, 2048, 65536, &[1, 4, 8, 9, 16, 25], 5);
     }
 }
 
