@@ -291,6 +291,11 @@ hf download fishaudio/s2-pro --revision 1de9996b6be38b745688de084d87a5633f714e4e
 | Apple Silicon · macOS | Resident Metal prefill for eligible MiniCPM5, Nanbeige and Qwen4 prompts, plus default Metal decode for eligible Qwen4 models | [Wave 5A](https://github.com/oxstack/oxe/blob/4d0b7a45d958ce4e1eb744de9bfbf04400331f86/docs/lab-notes/V071-APPLE-M4-PRO-METAL-PREFILL-WAVE5.md) · [v0.7.0 CPU with eligible SME2](docs/lab-notes/V070-APPLE-M4-PRO-VS-LLAMACPP.md) |
 | Apple Silicon · Linux | ARM64 assembly with performance cores for decode | [Pure-Rust direct SPIR-V 1.6 JIT](docs/lab-notes/MOONSHOT-SPIRV-JIT-V2.md) runs separately from strict inference |
 
+### GGUF vs FITQ 2.0 — when to use which
+
+- **Default to GGUF (`UD-Q4_K_S`, `Q4_K_M`, `Q6_K`) everywhere — especially on Snapdragon X Linux.** On physical Snapdragon X Plus, GGUF `UD-Q4_K_S` beats FITQ 2.0 3 bpw by **1.87–3.10×** across cold 4K prefill (`289.46` vs `96.51` tok/s) and decode (`38.62` vs `16.49` Rust code, `114.07` vs `54.64` warm edit), because GGUF runs our hand-tuned Oryon `.S` kernels, Hexagon v73 HMX prefill, and compressed PLE tables.
+- **Use FITQ 2.0 on Apple Silicon Metal (or GPU) when RAM-constrained.** FITQ 2.0 is designed for **sub-4-bit (`2.5–3.75 bpw`) quality-per-bit and lower memory footprint** (`15.90` vs `19.31 GiB` peak RSS for Qwen4-35B-A3B with `256/256` experts resident) so larger models or longer KV caches stay resident in unified memory without spilling — not as a 2× speedup over GGUF. On Apple M4 Pro Metal, isolated `Fq3p5` projections beat `Q4_K` by **1.13–1.47×**. See [docs/FITQ2.md](docs/FITQ2.md) for the full breakdown and hardware guidance.
+
 Use the OpenAI-compatible `/v1/chat/completions`, `/v1/responses` (for modern Codex CLI `wire_api = "responses"`), `/v1/images/generations` and `/v1/images/edits` routes. [`oxe serve`](docs/SERVE.md#endpoints) adds experimental Fish speech at `/v1/audio/speech`, WebSocket sessions at `/v1/realtime` and fixture-only `/v1/audio/transcriptions`. Inspect the catalog and resident state at `/props` or `/_local/status`.
 
 For multiple hosts, [`oxe cluster`](docs/CLUSTER.md) discovers macOS and Linux nodes, plans model placement, and routes OpenAI and Anthropic requests through one endpoint with session affinity and failover.
