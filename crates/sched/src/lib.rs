@@ -735,6 +735,20 @@ impl Pool {
         })
     }
 
+    /// Choose a CPU for a child of the pinned leader using its pre-pool mask.
+    /// Prefer a spare outside all compute teams. If every CPU is busy, share
+    /// a non-leader lane instead of inheriting worker zero's singleton mask.
+    #[cfg(target_os = "linux")]
+    pub fn helper_cpu(&self, index: usize) -> Option<usize> {
+        let mask = self.caller_mask.as_ref()?;
+        let allowed: Vec<_> = (0..libc::CPU_SETSIZE as usize)
+            .filter(|&cpu| cpu != self.cpus[0] && in_mask(cpu, mask))
+            .collect();
+        let mut teams = COMPUTE.lock().unwrap().clone();
+        teams.push(Arc::from(self.cpus.as_slice()));
+        helper_cpu(&allowed, &teams, index).or_else(|| allowed.last().copied())
+    }
+
     /// F-VAE1: run `f` on the creating thread with that thread's mask from before [`Pool::new`] (all its CPUs),
     /// then pin it back to `cpus[0]`. Threads that `f` spawns (scoped loaders: weight copy / verify, an MTP head
     /// load) inherit the full mask instead of the one-CPU mask of worker 0. Call from the thread that created the

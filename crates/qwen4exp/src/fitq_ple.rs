@@ -180,14 +180,26 @@ struct Worker {
 }
 
 impl Worker {
-    fn start(rows: Arc<Mutex<Lookup>>) -> Result<Self> {
+    fn start(rows: Arc<Mutex<Lookup>>, pool: Option<&sched::Pool>) -> Result<Self> {
         let (send, requests) = mpsc::sync_channel::<Batch>(1);
         let (reply, done) = mpsc::sync_channel(1);
+        #[cfg(target_os = "linux")]
+        let cpu = pool.and_then(|pool| pool.helper_cpu(0));
+        #[cfg(not(target_os = "linux"))]
+        let _ = pool;
         let handle = std::thread::Builder::new()
             .name("fitq-ple".into())
             .spawn(move || {
                 #[cfg(target_os = "linux")]
-                sched::pin_helper(0);
+                if let Some(cpu) = cpu {
+                    let _ = sched::pin_current_thread(cpu);
+                } else {
+                    sched::pin_helper(0);
+                }
+                #[cfg(all(test, target_os = "linux"))]
+                {
+                    rows.lock().unwrap().worker_cpus = sched::online_allowed_cpus();
+                }
                 while let Ok(mut batch) = requests.recv() {
                     let result = rows.lock().map_err(|_| invalid()).and_then(|mut rows| {
                         rows.batch(&batch.indices, batch.scale, &mut batch.emb)
@@ -217,6 +229,8 @@ impl Drop for FitqPle {
 }
 
 struct Lookup {
+    #[cfg(all(test, target_os = "linux"))]
+    worker_cpus: Vec<usize>,
     tables: Vec<Table>,
     row_bytes: usize,
     #[cfg(target_os = "linux")]
@@ -261,6 +275,8 @@ impl FitqPle {
         // Includes Clock metadata and hash buckets, not just payload bytes.
         let capacity = budget / 384;
         let rows = Lookup {
+            #[cfg(all(test, target_os = "linux"))]
+            worker_cpus: Vec::new(),
             tables,
             row_bytes,
             #[cfg(target_os = "linux")]
@@ -288,6 +304,7 @@ impl FitqPle {
     }
     pub(crate) fn gather_during(
         &mut self,
+        pool: Option<&sched::Pool>,
         indices: &[[u64; 16]],
         scale: f32,
         emb: &mut Vec<f32>,
@@ -310,7 +327,7 @@ impl FitqPle {
             }
         }
         if self.worker.is_none() {
-            self.worker = Some(Worker::start(self.rows.clone())?);
+            self.worker = Some(Worker::start(self.rows.clone(), pool)?);
         }
         let worker = self.worker.as_ref().unwrap();
         self.indices.clear();
@@ -564,6 +581,28 @@ fn fp8_all_codes_across_files_and_pages() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn fitq_ple_worker_escapes_leader_pin() {
+    let allowed = sched::online_allowed_cpus();
+    if allowed.len() < 2 {
+        return;
+    }
+    let leader = &allowed[..1];
+    let pool = sched::Pool::new(leader, std::time::Duration::ZERO).unwrap();
+    assert_eq!(sched::online_allowed_cpus(), leader);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows");
+    std::fs::write(&path, [0; 4096]).unwrap();
+    let mut ple = FitqPle::open(&[(&path, 0, 16)], 1024).unwrap();
+    ple.gather_during(Some(&pool), &[[0; 16]], 1., &mut Vec::new(), || Ok(()))
+        .unwrap();
+    let rows = ple.rows.lock().unwrap();
+    assert_eq!(rows.worker_cpus.len(), 1);
+    assert!(allowed[1..].contains(&rows.worker_cpus[0]));
+    assert_eq!(sched::online_allowed_cpus(), leader);
+}
+
 #[test]
 fn overlapped_gather_matches_serial_with_evictions() {
     let dir = tempfile::tempdir().unwrap();
@@ -588,17 +627,17 @@ fn overlapped_gather_matches_serial_with_evictions() {
     }
     let mut actual = Vec::new();
     concurrent
-        .gather_during(&indices, 0.25, &mut actual, || Ok(()))
+        .gather_during(None, &indices, 0.25, &mut actual, || Ok(()))
         .unwrap();
     assert_eq!(actual, expected);
     assert_eq!(concurrent.reads(), 19);
     assert!(concurrent.reads() < serial.reads());
     let worker = concurrent.worker.as_ref().unwrap().handle.thread().id();
     assert!(concurrent
-        .gather_during(&indices, 1., &mut actual, || Err(invalid()))
+        .gather_during(None, &indices, 1., &mut actual, || Err(invalid()))
         .is_err());
     concurrent
-        .gather_during(&indices, 0.25, &mut actual, || Ok(()))
+        .gather_during(None, &indices, 0.25, &mut actual, || Ok(()))
         .unwrap();
     assert_eq!(actual, expected);
     assert_eq!(
@@ -613,7 +652,7 @@ fn overlapped_gather_matches_serial_with_evictions() {
     let ptr = actual.as_ptr();
     for t in [1, 4] {
         concurrent
-            .gather_during(&[cached; 4][..t], 0.25, &mut actual, || Ok(()))
+            .gather_during(None, &[cached; 4][..t], 0.25, &mut actual, || Ok(()))
             .unwrap();
         assert_eq!(actual.as_ptr(), ptr);
         assert_eq!(concurrent.reads(), reads);

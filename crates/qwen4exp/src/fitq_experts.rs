@@ -463,7 +463,7 @@ pub enum Executor<'s, 'b> {
     #[cfg(feature = "npu-prefill")]
     Hexagon(&'s mut oxn::fitq::Staging<'b>),
 }
-impl Executor<'_, '_> {
+impl<'s, 'b> Executor<'s, 'b> {
     #[cfg(feature = "npu-prefill")]
     pub(super) fn prefill_stream(&mut self, active: bool) {
         if let Self::Hybrid(_, stage) | Self::HybridQFloat(_, stage, _) = self {
@@ -471,7 +471,7 @@ impl Executor<'_, '_> {
         }
     }
 
-    pub(super) fn team(&self) -> Option<&CpuTeam<'_>> {
+    pub(super) fn team(&self) -> Option<&'s CpuTeam<'b>> {
         match self {
             Self::CpuTeam(t) => Some(t),
             #[cfg(feature = "npu-prefill")]
@@ -1405,6 +1405,10 @@ thread_local! {static WORK:std::cell::RefCell<Scratch>=std::cell::RefCell::defau
 fn can_pair(gate: &Matrix<'_>, up: &Matrix<'_>, count: usize) -> bool {
     count <= 8
         && gate.plan.n.is_multiple_of(128)
+        && gate.plan.k == up.plan.k
+        && gate.plan.n == up.plan.n
+        && gate.plan.order == up.plan.order
+        && gate.desc.rot_in == up.desc.rot_in
         && gate.plan.code == up.plan.code
         && CodeId::RCO.contains(&gate.plan.code)
         && gate.signs == up.signs
@@ -1855,6 +1859,27 @@ impl MatrixFixture {
             out_signs: Some(&signs[..n / 8]),
         }
     }
+}
+
+#[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]
+#[test]
+fn paired_projections_require_matching_layout_and_rotation() {
+    let fixture = MatrixFixture::new();
+    let matrix = || fixture.matrix(CodeId::Fq2, 128, 128);
+    let gate = matrix();
+    let mut up = matrix();
+    assert!(can_pair(&gate, &up, 1));
+    up.desc.rot_in = 0;
+    assert!(!can_pair(&gate, &up, 1));
+    up = matrix();
+    up.plan.order = fitq::descriptor::TileOrder::OutputMajor;
+    assert!(!can_pair(&gate, &up, 1));
+    up = matrix();
+    up.plan.k *= 2;
+    assert!(!can_pair(&gate, &up, 1));
+    up = matrix();
+    up.plan.n *= 2;
+    assert!(!can_pair(&gate, &up, 1));
 }
 
 #[cfg(all(test, target_arch = "aarch64", target_os = "linux"))]

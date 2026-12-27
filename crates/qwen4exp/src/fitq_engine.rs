@@ -430,7 +430,7 @@ fn project_group(
                             unreachable!()
                         };
                         y.resize(l.n * tokens, 0.);
-                        let input = if first.signs == m.signs && m.plan.k == first.plan.k {
+                        let input = if same_rotation(first, m) {
                             a.as_slice()
                         } else {
                             crate::fitq_experts::prepare_team(Some(team), m, x, other)?;
@@ -2470,6 +2470,7 @@ impl<'a> FitqQwen4Engine<'a> {
             // injection, including on failure, so DMA never outlives the reader.
             let indices = self.ple.indices(tokens);
             self.ple.io.gather_during(
+                trunk.team().map(|team| team.pool),
                 &indices,
                 self.ple.scale,
                 &mut self.ple.scratch[0],
