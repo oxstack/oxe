@@ -307,6 +307,59 @@ fn check_rotation(code: CodeId, k: usize, n: usize, widths: &[usize], reps: usiz
 
 #[test]
 #[ignore = "requires Apple GPU"]
+fn metal_fitq_quad_extremes() {
+    use fitq::{cpu::Backend, descriptor::MatrixPlan};
+    let code = CodeId::Fq3p5;
+    for blocks in [1, 3, 4, 5, 64] {
+        let plan = MatrixPlan {
+            code,
+            order: TileOrder::InputMajor,
+            k: 128 * blocks,
+            n: 256,
+            unit: code.spec().unit,
+        };
+        let mut weights = memmap2::MmapMut::map_anon(plan.bytes().unwrap()).unwrap();
+        for (i, w) in weights.iter_mut().enumerate() {
+            *w = (i * 59 + i / 13) as u8;
+        }
+        let p = Projection {
+            plan,
+            weights: &weights,
+            scales: &[0.75; 256],
+            out_signs: Some(&[0x36; 32]),
+        };
+        let mut head = Head::new(&weights, &p).unwrap();
+        // Alternate the expanded quad and ordinary A8 layouts on one binding.
+        for rows in [4, 1, 8, 4] {
+            let acts: Vec<_> = (0..blocks * rows)
+                .map(|r| {
+                    let q = std::array::from_fn(|i| match r % 4 {
+                        0 => i8::MIN,
+                        1 => i8::MAX,
+                        2 if i % 2 == 0 => i8::MIN,
+                        2 => i8::MAX,
+                        _ => 0,
+                    });
+                    Activation128 {
+                        q,
+                        scale: 1. / (r + 1) as f32,
+                        sum: q.iter().map(|&v| i32::from(v)).sum(),
+                    }
+                })
+                .collect();
+            let mut cpu = vec![0.; rows * plan.n];
+            p.project(&acts, &mut cpu, Backend::Auto).unwrap();
+            let bits = head.submit(&acts, false).unwrap();
+            assert!(cpu
+                .iter()
+                .zip(bits)
+                .all(|(a, b)| a.is_finite() && a.to_bits() == b));
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple GPU"]
 fn metal_fitq_session() {
     use super::{testkit, Executor};
     let dir = tempfile::tempdir().unwrap();

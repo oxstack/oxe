@@ -119,20 +119,37 @@ extern "C" Head *oxe_fitq_create(const char *source, const uint32_t *dims, const
 }
 extern "C" void oxe_fitq_destroy(Head *h) { delete h; }
 
+// The quad shader reuses the same activations across all output tiles.
+// Move the byte-to-word conversion out of that loop. This panel fits in
+// the 16-row scratch used by both the readout and resident shards.
+static void expandQuad(void *dest,const void *src,unsigned blocks) {
+    constexpr size_t words=4*128;
+    static_assert((words+4)*sizeof(uint32_t)<=16*136);
+    auto bytes=static_cast<const unsigned char *>(src);
+    auto dst=static_cast<uint32_t *>(dest);
+    for(unsigned row=0;row<4*blocks;row++) {
+        auto q=reinterpret_cast<const int8_t *>(bytes+row*136);
+        for(unsigned i=0;i<128;i++) dst[row*128+i]=uint32_t(q[i]);
+        memcpy(dst+blocks*words+row,bytes+row*136+128,sizeof(float));
+    }
+}
+
 extern "C" bool oxe_fitq_head(Head *h, const void *acts, uint32_t rows, bool greedy, void *dest, double *benchmark) {
     @autoreleasepool {
         if (!h || !acts || !dest || !rows || rows>16) return false;
         auto &gpu=*h->gpu;
         uint32_t dims[]={h->n,h->blocks,rows,h->unit,uint32_t(greedy),h->format,h->rotate};
-        memcpy(h->a.contents,acts,136*h->blocks*rows);
+        const bool dense35=!greedy && h->n%128==0 && h->format==1;
+        if(dense35 && rows==4) expandQuad(h->a.contents,acts,h->blocks);
+        else memcpy(h->a.contents,acts,136*h->blocks*rows);
         auto cmd=[gpu.queue commandBuffer];
         auto enc=[cmd computeCommandEncoder];
         if (!enc) return false;
         auto fast=rows==1 ? gpu.dense : rows==4 ? gpu.quad : rows==8 ? gpu.panel : gpu.wide;
-        bool shared=!greedy && h->n%128==0 && h->format==1 && (rows==1 || rows==4 || rows>=8);
+        bool shared=dense35 && (rows==1 || rows==4 || rows>=8);
         // Compile-time row widths retain a single decode of each packed
         // weight. The greedy top-two reduction uses its own head path.
-        const bool narrow=gpu.dense8 && !greedy && h->n%128==0 && h->format==1 && rows>=2 && rows<8 && rows!=4;
+        const bool narrow=gpu.dense8 && dense35 && rows>=2 && rows<8 && rows!=4;
         if (narrow) {
             shared=true;
             fast=gpu.narrow[rows];

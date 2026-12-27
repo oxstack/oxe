@@ -62,7 +62,9 @@ inline float4 fitq_finish4(float4 z, device const float4 *scales, device const u
 // Each SIMD group decodes a different K block for all four rows.
 // Exchange scaled partials, then let each group fold one row in exact
 // CPU block order. Never reassociate the FP32 sum across blocks.
-kernel void fq35_dense4(device const uint *w, device const A8Block *acts,
+// The host sign-extends the four rows once. Each block holds 128 uint4s
+// followed (after all blocks) by one float4 of original A8 scales per block.
+kernel void fq35_dense4(device const uint *w, device const uint4 *expanded,
                         device const float4 *scales, device const uchar *signs,
                         device float4 *out, constant uint *dims,
                         uint2 pos [[threadgroup_position_in_grid]],
@@ -97,11 +99,10 @@ kernel void fq35_dense4(device const uint *w, device const A8Block *acts,
                         packed[c][i]=uint4(as_type<uchar4>(x[i]))+(uint4(as_type<uchar4>(y[i]))<<16)-0x150015u;
                 }
                 for(uint t=0;t<4;t++) {
-                    uint4 a=*((device const packed_uint4 *)(acts[b*4+t].q+4*j));
                     for (uint c=0;c<2;++c) {
                         uint4 acc=0;
                         for (uint i=0;i<4;++i)
-                            acc+=packed[c][i]*uint4(int4(as_type<char4>(a[i])));
+                            acc+=packed[c][i]*expanded[(b*4+t)*32+j*4+i];
                         uint2 z=acc.xy+acc.zw+32768u;
                         sums[t][2*c]+=int(z.x&65535u)+int(z.y&65535u)-65536;
                         sums[t][2*c+1]+=(int(z.x)>>16)+(int(z.y)>>16);
@@ -109,7 +110,7 @@ kernel void fq35_dense4(device const uint *w, device const A8Block *acts,
                 }
             }
             for(uint t=0;t<4;t++)
-                partial[sg][t][lane]=float4(sums[t])*acts[b*4+t].scale;
+                partial[sg][t][lane]=float4(sums[t])*as_type<float4>(expanded[blocks*128+b])[t];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for(uint j=0;j<min(4u,blocks-first);j++)
