@@ -136,6 +136,50 @@ fn model_pools(
     }
 }
 
+/// The NPU uses the spare core for RPC during prefill. During CPU decode
+/// and verification that core can instead work on the target. Keep the
+/// same leader and order in both pools, and never widen a restricted team.
+#[cfg(any(feature = "npu-device", test))]
+pub fn mini_device_pools(
+    pools: crate::tune::Pools,
+    allowed: &[usize],
+    parallelism: usize,
+) -> crate::tune::Pools {
+    let (mut decode, prefill) = pools;
+    if prefill.is_none()
+        && parallelism >= 8
+        && allowed.len() == 8
+        && allowed.contains(&0)
+        && decode.len() == 7
+        && !decode.contains(&0)
+        && decode.iter().all(|id| allowed.contains(id))
+    {
+        let quiet = decode.clone();
+        decode.push(0);
+        (decode, Some(quiet))
+    } else {
+        (decode, prefill)
+    }
+}
+
+#[test]
+fn mini_device_preserves_the_rpc_core_during_prefill() {
+    let all: Vec<_> = (0..8).collect();
+    let quiet = vec![7, 1, 5, 2, 6, 3, 4];
+    let pools = (quiet.clone(), None);
+    let (decode, prefill) = mini_device_pools(pools.clone(), &all, 8);
+    assert_eq!(decode, [7, 1, 5, 2, 6, 3, 4, 0]);
+    assert_eq!(prefill, Some(quiet.clone()));
+    assert_eq!(mini_device_pools(pools.clone(), &all, 7), pools);
+    assert_eq!(mini_device_pools(pools.clone(), &all[1..], 8), pools);
+    assert_eq!(
+        mini_device_pools(pools.clone(), &(0..12).collect::<Vec<_>>(), 12),
+        pools
+    );
+    let separate = (quiet, Some(all.clone()));
+    assert_eq!(mini_device_pools(separate.clone(), &all, 8), separate);
+}
+
 #[test]
 fn mini_uses_all_quiet_cores_only_on_the_split_profile() {
     use model::desc::Arch;

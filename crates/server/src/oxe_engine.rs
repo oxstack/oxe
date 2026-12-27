@@ -3800,6 +3800,7 @@ impl OxeEngine {
     fn project_spec<T>(
         &mut self,
         token: u32,
+        greedy_only: bool,
         project: impl Fn(&[f32], u32) -> T,
     ) -> Result<Option<(Vec<u32>, Vec<T>)>> {
         if let Some(mut g) = self.try_triforce(token, false)? {
@@ -3840,7 +3841,9 @@ impl OxeEngine {
                 .model
                 .kv_len()
                 .saturating_sub(d.model.materialized_kv_len());
-            if pending > 8 && !d.defer_greedy_projection(&self.eng) {
+            // Full logits can feed the non-tree sampling fallback. Only
+            // argmax and compact top-1 requests guarantee greedy selection.
+            if pending > 8 && (!greedy_only || !d.defer_greedy_projection(&self.eng)) {
                 let team = team_for(&self.prefill_pool, &self.pool, pending);
                 d.flush_pending(team);
             }
@@ -5090,13 +5093,13 @@ impl Engine for OxeEngine {
     }
 
     fn decode_spec(&mut self, token: u32) -> Result<Option<(Vec<u32>, Vec<Vec<f32>>)>> {
-        self.project_spec(token, |row, _| row.to_vec())
+        self.project_spec(token, false, |row, _| row.to_vec())
     }
     fn decode_spec_top1(
         &mut self,
         token: u32,
     ) -> Result<Option<(Vec<u32>, Vec<crate::engine::Top1>)>> {
-        self.project_spec(token, |row, token| crate::engine::Top1 {
+        self.project_spec(token, true, |row, token| crate::engine::Top1 {
             token,
             score: row[token as usize],
         })

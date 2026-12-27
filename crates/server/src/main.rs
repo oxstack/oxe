@@ -1964,11 +1964,31 @@ fn main() {
                     }
                     (cpus, pcpus)
                 }
-                (None, None, None) => server::tune::automatic_for(
-                    std::path::Path::new(&model),
-                    &mut tuned_width,
-                    model_arch,
-                ),
+                (None, None, None) => {
+                    let pools = server::tune::automatic_for(
+                        std::path::Path::new(&model),
+                        &mut tuned_width,
+                        model_arch,
+                    );
+                    #[cfg(feature = "npu-device")]
+                    let pools = if mini_npu
+                        && sched::calibrated_x_plus()
+                        && oxe_npu_prefill.is_some_and(|m| matches!(m, "auto" | "device"))
+                        && tuned_width.is_none()
+                        && oxe_prefill_cpus.is_none()
+                        && std::env::var_os("OXE_CPU_AVOID_IRQ0").is_none()
+                        && std::env::var_os("OXE_ALLOW_CPU0").is_none()
+                    {
+                        server::cpu_pools::mini_device_pools(
+                            pools,
+                            &sched::online_allowed_cpus(),
+                            std::thread::available_parallelism().map_or(0, usize::from),
+                        )
+                    } else {
+                        pools
+                    };
+                    pools
+                }
             };
             // Reuse the quiet eight-core decode team on 12-core W4A8 MiniCPM5
             // hosts. Explicit prefill placement below still takes priority.
@@ -2012,6 +2032,7 @@ fn main() {
             // on the first short request. Leave K and the CPU weights alone.
             #[cfg(feature = "npu-device")]
             if mini_npu
+                && oxe_npu_prefill.is_some_and(|m| matches!(m, "auto" | "device"))
                 && sched::is_snapdragon()
                 && n_ctx > 16_384
                 && std::env::var_os("OXE_KV_V_THP").is_none()

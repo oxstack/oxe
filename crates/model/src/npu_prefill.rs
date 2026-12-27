@@ -1700,6 +1700,60 @@ pub fn pack_hot_slabs_into_bufs(
     (0, Vec::new())
 }
 
+/// Reserve a layer-shared window without overlapping any persistent slice.
+/// Return the remaining prefix of each slab and the (slab, offset) of each
+/// transient expert. Keep the shared expert resident in every layer.
+fn layer_window_plan(
+    pool: &[usize],
+    layers: &[usize],
+    experts: usize,
+    compact: bool,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let mut hot = pool.to_vec();
+    let mut window = Vec::new();
+    let Some(&stride) = layers.iter().max().filter(|&&b| b != 0) else {
+        return (hot, window);
+    };
+    let Some(first) =
+        (1..pool.len()).find(|&k| pack_hot_slabs_multi_slice(layers, 1, &pool[..k]).0 != 0)
+    else {
+        return (hot, window);
+    };
+    let available: usize = pool[first..].iter().map(|b| b / stride).sum();
+    if available < 8 {
+        return (hot, window);
+    }
+    let mut count = available.min(experts).min(128);
+    let uniform = compact && layers.len() > 1 && layers.iter().all(|&b| b == stride);
+    if uniform {
+        // L layers sharing W temporary slots need L*(E+1-W)+W slots
+        // including their shared experts. Any larger W wastes persistent
+        // capacity and packs more cold experts on every pass.
+        let total: usize = pool.iter().map(|b| b / stride).sum();
+        let missing = layers
+            .len()
+            .saturating_mul(experts.saturating_add(1))
+            .saturating_sub(total);
+        count = count.min(missing.div_ceil(layers.len() - 1));
+    }
+    for (i, bytes) in hot.iter_mut().enumerate().skip(first) {
+        if window.len() == count {
+            break;
+        }
+        let cap = *bytes / stride;
+        let take = cap.min(count - window.len());
+        if take == 0 {
+            continue;
+        }
+        // On uniform MiniCPM5 W4A8 slabs take the tail, so the other
+        // slots in a 512 MiB mapping stay hot. Other formats retain the
+        // original whole-slab partition and descriptor offsets.
+        *bytes = if uniform { (cap - take) * stride } else { 0 };
+        window.extend((0..take).map(|slot| (i, *bytes + slot * stride)));
+    }
+    (hot, window)
+}
+
 /// Preserve successful mappings on allocation failure. Both budget and slot
 /// count already exclude staging and command headroom. Keep small pools compact.
 fn allocate_hot_pool<B>(
@@ -6828,12 +6882,12 @@ impl Prefill {
         let snap_mini_w4a8 =
             plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus() && moe_w4a8_active;
         #[cfg(feature = "npu-device")]
-        let mirror_budget = || {
+        let mirror_budget = |target| {
             if guarded_dma {
                 multipd::available_after_weights(margins)
                     .and_then(|free| {
                         if snap_mini_w4a8 {
-                            multipd::surplus_decode(free, cfg.kv_reserve)
+                            Some(multipd::w4a8_mirror_budget(free, cfg.kv_reserve, target))
                         } else {
                             multipd::surplus(free, cfg.kv_reserve)
                         }
@@ -6844,12 +6898,21 @@ impl Prefill {
             }
         };
         #[cfg(not(feature = "npu-device"))]
-        let mirror_budget = || usize::MAX;
-        let initial_spare = mirror_budget();
+        let mirror_budget = |_| usize::MAX;
+        // Assess coverage once, before charging any hot slabs. Later
+        // allocations still check the live limits through remaining().
+        let target = if moe_w4a8_active && plan.n_kv > 16_384 {
+            estimate_moe_w4a8_weight_bytes(plan)
+                .saturating_mul(95)
+                .div_ceil(100)
+        } else {
+            0
+        };
+        let initial_spare = mirror_budget(target);
         let initial_dma = pd_usage.total_reserved_bytes();
         // The cgroup charge can lag FastRPC. Count actual mappings even if
         // packing stopped early, without charging any unused PD allowance.
-        let remaining = || pd_usage.mirror_remaining(initial_dma, initial_spare, mirror_budget());
+        let remaining = || pd_usage.mirror_remaining(initial_dma, initial_spare, mirror_budget(0));
         let allocate_mirror = |session, bytes| {
             if bytes > remaining() {
                 return Err(String::from(
@@ -6990,108 +7053,48 @@ impl Prefill {
                     if !pool_bufs.is_empty() {
                         let full_hot_n =
                             pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &pool_lens).0;
-                        // Wave 9 / v0.5.18: When all experts across this session's layers cannot
-                        // reside in hot slabs (`full_hot_n < max_slots`), carve a compact 1-bank
-                        // (`1 × <=128` slots, reclaiming +320 MiB = +8 hot slots/layer vs 2×160!)
-                        // single-copy layer-shared window (skipping the window entirely when
-                        // `full_hot_n * 100 >= max_slots * 95` so near-full resident sessions keep
-                        // 100% of their slabs in the persistent hot tier!).
-                        let mut hot_bufs: Vec<oxn::Buf> = Vec::new();
-                        let mut hot_lens: Vec<usize> = Vec::new();
                         let near_full_resident =
                             full_hot_n.saturating_mul(100) >= max_slots.saturating_mul(95);
-                        if full_hot_n < max_slots
+                        let (hot_lens, window) = if full_hot_n < max_slots
                             && !(ns >= 4 && plan.desc.arch == "minicpm5_moe" && full_hot_n >= 140)
                             && !near_full_resident
-                            && max_layer_slot > 0
-                            && n_exp > 0
                         {
-                            // Find minimal prefix of slabs needed to give every layer slot 0 (`shexp`).
-                            let mut shexp_end = 0usize;
-                            for k in 1..=pool_bufs.len() {
-                                if pack_hot_slabs_multi_slice(&slot_bytes_vec, 1, &pool_lens[..k]).0
-                                    >= 1
-                                {
-                                    shexp_end = k;
-                                    break;
-                                }
+                            layer_window_plan(
+                                &pool_lens,
+                                &slot_bytes_vec,
+                                n_exp,
+                                moe_w4a8_active
+                                    && native_multi_pd_eligible(&plan.desc)
+                                    && multipd::calibrated_x_plus(),
+                            )
+                        } else {
+                            (pool_lens, Vec::new())
+                        };
+                        if !window.is_empty() {
+                            let mut slots = Vec::with_capacity(window.len());
+                            for (i, off) in window {
+                                let b = pool_bufs[i];
+                                debug_assert!(off >= hot_lens[i] && off + max_layer_slot <= b.len);
+                                // SAFETY: each planned offset addresses a distinct complete
+                                // slot past the hot prefix and inside this live mapping.
+                                slots.push((b.slot, off as u32, unsafe { b.ptr.add(off) }));
                             }
-                            if shexp_end > 0 && shexp_end < pool_bufs.len() {
-                                let rem_bufs = &pool_bufs[shexp_end..];
-                                let total_win_slots: usize =
-                                    rem_bufs.iter().map(|b| b.len / max_layer_slot).sum();
-                                if total_win_slots >= 8 {
-                                    // v0.5.18: 1 bank × min(128, n_exp) (~192 MiB vs 512 MiB for 2×160);
-                                    // any cold experts beyond 128 cleanly fall back to `MoeStaging`!
-                                    let want_banks = 1usize;
-                                    let want_slots_per_bank = total_win_slots.min(n_exp).min(128);
-                                    let total_want = want_banks * want_slots_per_bank;
-                                    let mut win_slots: Vec<(u32, u32, *mut u8)> =
-                                        Vec::with_capacity(total_want);
-                                    let mut used_rem = 0usize;
-                                    for b in rem_bufs {
-                                        if win_slots.len() >= total_want {
-                                            break;
-                                        }
-                                        let cap = b.len / max_layer_slot;
-                                        if cap == 0 {
-                                            continue;
-                                        }
-                                        for sl in 0..cap {
-                                            if win_slots.len() >= total_want {
-                                                break;
-                                            }
-                                            let off = sl * max_layer_slot;
-                                            // SAFETY: `off + max_layer_slot <= b.len`.
-                                            let ptr = unsafe { b.ptr.add(off) };
-                                            win_slots.push((b.slot, off as u32, ptr));
-                                        }
-                                        used_rem += 1;
-                                    }
-                                    let mut banks_vec = Vec::with_capacity(want_banks);
-                                    for bi in 0..want_banks {
-                                        let lo = bi * want_slots_per_bank;
-                                        let hi = (lo + want_slots_per_bank).min(win_slots.len());
-                                        if lo < hi {
-                                            banks_vec.push(LayerWindowBank::new(
-                                                win_slots[lo..hi].to_vec(),
-                                                max_layer_slot,
-                                                n_exp,
-                                            ));
-                                        }
-                                    }
-                                    if !banks_vec.is_empty() {
-                                        moe_window_banks += banks_vec.len();
-                                        moe_window_slots =
-                                            moe_window_slots.max(banks_vec[0].capacity());
-                                        layer_windows[s] =
-                                            Some(UnsafeCell::new(LayerWindowCache::new(banks_vec)));
-                                        hot_bufs.extend_from_slice(&pool_bufs[..shexp_end]);
-                                        hot_lens.extend_from_slice(&pool_lens[..shexp_end]);
-                                        // Any unused slabs after filling the window go to hot tier!
-                                        let leftover = shexp_end + used_rem;
-                                        if leftover < pool_bufs.len() {
-                                            hot_bufs.extend_from_slice(&pool_bufs[leftover..]);
-                                            hot_lens.extend_from_slice(&pool_lens[leftover..]);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if hot_bufs.is_empty() {
-                            hot_bufs = pool_bufs;
-                            hot_lens = pool_lens;
+                            let bank = LayerWindowBank::new(slots, max_layer_slot, n_exp);
+                            moe_window_banks += 1;
+                            moe_window_slots = moe_window_slots.max(bank.capacity());
+                            layer_windows[s] =
+                                Some(UnsafeCell::new(LayerWindowCache::new(vec![bank])));
                         }
                         let (fit_n, per_layer_segs) =
                             pack_hot_slabs_multi_slice(&slot_bytes_vec, max_slots, &hot_lens);
                         if fit_n > 0 {
-                            moe_hot_slabs += hot_bufs.len();
+                            moe_hot_slabs += hot_lens.iter().filter(|&&b| b > 0).count();
                             moe_hot_bytes += pool_bytes;
                             for (ei, segs) in per_layer_segs.into_iter().enumerate() {
                                 let (il, sb) = eligible[ei];
                                 let mut slices = Vec::with_capacity(segs.len());
                                 for (bi, off, count) in segs {
-                                    let buf = hot_bufs[bi];
+                                    let buf = pool_bufs[bi];
                                     // SAFETY: `off + count * sb <= buf.len`.
                                     let ptr = unsafe { buf.ptr.add(off) };
                                     slices.push(MoeHotSlice {
@@ -7118,7 +7121,7 @@ impl Prefill {
                                 {
                                     let off = used[bi];
                                     used[bi] += sb;
-                                    let buf = hot_bufs[bi];
+                                    let buf = pool_bufs[bi];
                                     // SAFETY: `off + sb <= buf.len`.
                                     let ptr = unsafe { buf.ptr.add(off) };
                                     allocated_slices.push((
@@ -7135,7 +7138,7 @@ impl Prefill {
                                 }
                             }
                             if any_greedy {
-                                moe_hot_slabs += hot_bufs.len();
+                                moe_hot_slabs += hot_lens.iter().filter(|&&b| b > 0).count();
                                 moe_hot_bytes += pool_bytes;
                             }
                         }
@@ -7467,6 +7470,16 @@ impl Prefill {
             };
             let mut identity =
                 format!("{attn_identity}-pd{ns}-hot{moe_hot_slots_per_layer}-dual{dual}");
+            // A partial W4A8 tier can pack different cold windows even
+            // at the same minimum number of hot slots across layers.
+            if moe_w4a8_active && layer_windows.iter().any(Option::is_some) {
+                for window in &mut layer_windows {
+                    let slots = window
+                        .as_mut()
+                        .map_or(0, |w| w.get_mut().bank_for_layer(0).capacity());
+                    identity.push_str(&format!("-w{slots}"));
+                }
+            }
             // A wider output bank groups routed contributions differently.
             // Include the realized per-session geometry after allocation.
             if moe.iter().flatten().any(|bank| bank.w.len == 0) {
@@ -10416,6 +10429,39 @@ mod tests {
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
     };
+
+    #[test]
+    fn partial_w4a8_window_keeps_slab_prefixes_disjoint() {
+        let slot = 1_597_440;
+        let layers = [slot; 10];
+        let pool = [336, 336, 336, 262].map(|count| count * slot);
+        let (old, legacy) = layer_window_plan(&pool, &layers, 160, false);
+        assert_eq!(legacy.len(), 128);
+        assert_eq!(old[1], 0);
+        let (hot, window) = layer_window_plan(&pool, &layers, 160, true);
+        assert_eq!(window.len(), 38);
+        assert_eq!(hot[1], 298 * slot);
+        assert_eq!(pack_hot_slabs_multi_slice(&layers, 161, &hot).0, 123);
+        assert_eq!(
+            hot.iter().sum::<usize>() + window.len() * slot,
+            pool.iter().sum::<usize>()
+        );
+        for (i, off) in window {
+            assert!(off >= hot[i] && off + slot <= pool[i]);
+        }
+        for count in [2, 7, 10] {
+            for capacity in 1..=161 {
+                let pool = vec![capacity * slot; count];
+                let (hot, window) = layer_window_plan(&pool, &layers[..count], 160, true);
+                let mut seen = std::collections::HashSet::new();
+                for (i, off) in window {
+                    assert!(seen.insert((i, off)));
+                    assert!(off >= hot[i] && off + slot <= pool[i]);
+                }
+                assert!(pack_hot_slabs_multi_slice(&layers[..count], 161, &hot).0 >= 1);
+            }
+        }
+    }
 
     #[test]
     fn long_moe_attn_wire_layout_and_budget() {
@@ -19231,15 +19277,26 @@ pub fn decode_under_pressure(
     w4a8: bool,
 ) -> bool {
     let xplus_mini = snap_mini && multipd::calibrated_x_plus();
-    multipd::available_after_weights(multipd::weight_margins(weights))
-        .and_then(|free| {
-            if xplus_mini && w4a8 {
-                multipd::surplus_decode_w4a8(free, kv)
-            } else if xplus_mini {
-                multipd::surplus_decode(free, kv)
-            } else {
-                multipd::surplus(free, kv)
-            }
-        })
-        .is_none()
+    let fits = |margins| {
+        multipd::available_after_weights(margins)
+            .and_then(|free| {
+                if xplus_mini && w4a8 {
+                    multipd::surplus_decode_w4a8(free, kv)
+                } else if xplus_mini {
+                    multipd::surplus_decode(free, kv)
+                } else {
+                    multipd::surplus(free, kv)
+                }
+            })
+            .is_some()
+    };
+    // Reading smaps walks every PTE of the mapped weight cache on every
+    // prompt, even a one-token edit. If both the host and every cgroup can
+    // cover a completely cold mapping, its precise RSS cannot change the
+    // decision. Under tighter limits keep the live mapping check.
+    let bytes = weights.arena.len();
+    if weights.info.backing == "file" && fits((bytes, bytes)) {
+        return false;
+    }
+    !fits(multipd::weight_margins(weights))
 }

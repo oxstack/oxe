@@ -224,6 +224,31 @@ pub(super) fn surplus_decode_w4a8(free: usize, working: usize) -> Option<usize> 
         .checked_sub(W4A8_DECODE_PRESSURE_RESERVE)
 }
 
+/// Only spend the smaller X Plus W4A8 admission reserve when the hot
+/// tier can avoid the host bank. With cold experts, keep another half
+/// of the 1 GiB admission-to-eviction margin for large prompt scratch.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn w4a8_mirror_budget(free: usize, kv: usize, target: usize) -> usize {
+    let spare = surplus_decode(free, kv).unwrap_or_default();
+    if spare < target {
+        spare.saturating_sub((DECODE_PRESSURE_RESERVE - W4A8_DECODE_PRESSURE_RESERVE) / 2)
+    } else {
+        spare
+    }
+}
+
+#[test]
+fn partial_w4a8_retains_scratch_headroom() {
+    let g = 1usize << 30;
+    assert_eq!(w4a8_mirror_budget(10 * g, 2 * g, 6 * g), 6 * g);
+    assert_eq!(
+        w4a8_mirror_budget(10 * g - 1, 2 * g, 6 * g),
+        5 * g + g / 2 - 1
+    );
+    assert_eq!(w4a8_mirror_budget(4 * g, 2 * g, 6 * g), 0);
+    assert_eq!(w4a8_mirror_budget(10 * g, 2 * g, 0), 6 * g);
+}
+
 #[cfg(test)]
 #[test]
 fn pressure_admission_and_decode_release() {
