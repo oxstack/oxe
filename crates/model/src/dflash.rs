@@ -3156,6 +3156,19 @@ impl DsparkModel {
         self.pending_count += count;
     }
 
+    /// Use the draft model's actual attention window to bound the target tap
+    /// buffer. This does not limit the target KV, SAM history or absolute positions.
+    pub fn prefill_target<P: Team + ?Sized>(
+        &self,
+        eng: &Engine,
+        pool: &P,
+        tokens: &[u32],
+        ubatch: usize,
+        state_only: bool,
+    ) -> Option<u32> {
+        eng.prefill_tap_suffix(pool, tokens, ubatch, state_only, self.attention_window)
+    }
+
     /// Retain only the prompt window across prefill chunks. Rows that fall out of
     /// the window while still queued never go through the draft KV projections.
     pub fn queue_prefill_features<P: Team + ?Sized>(
@@ -3169,8 +3182,11 @@ impl DsparkModel {
             return;
         }
         let dim = self.fc.k();
-        assert_eq!(taps.len(), count * dim);
+        // Metal and external callers may still supply every prompt row.
+        let captured = count.min(self.attention_window);
+        assert!(taps.len() == count * dim || taps.len() == captured * dim);
         let end = pos + count;
+        let taps_start = end - taps.len() / dim;
         let start = end.saturating_sub(self.attention_window);
         let append = pos.max(start);
         if self.kv_len() != pos || start >= pos {
@@ -3195,7 +3211,7 @@ impl DsparkModel {
                 self.flush_pending(pool);
             }
             let take = (end - append).min(MAX_DEFERRED_ROWS.saturating_sub(self.pending_count));
-            let off = (append - pos) * dim;
+            let off = (append - taps_start) * dim;
             self.queue_target_features(&taps[off..off + take * dim], append, take);
             append += take;
         }
@@ -11347,20 +11363,62 @@ pub struct DsparkDriver {
 pub mod horizon;
 mod sampled_tree;
 
+// Projecting the default 2K deferred prompt costs hundreds of milliseconds
+// on Snapdragon. Keep exact SAM opportunities independent of this gate.
+const LONG_DRAFT_BACKLOG: usize = 512;
+
+fn long_draft_width(limit: usize, committed: usize) -> usize {
+    limit.min(if committed >= 3 { 8 } else { 4 })
+}
+
+// Four lanes cost about four single-lane attention passes at 20K. After
+// a low-yield step, let plain decode run to the next 32-token boundary.
+// Re-probe there without carrying a cooldown across rewinds or requests.
+fn long_draft_pause(pos: usize, last: Option<(usize, usize)>) -> bool {
+    !pos.is_multiple_of(32)
+        && last.is_some_and(|(start, n)| n < 3 && start.checked_add(n) == Some(pos))
+}
+
+#[test]
+fn long_draft_pause_reprobes_and_ignores_stale_steps() {
+    assert!(long_draft_pause(21001, Some((21000, 1))));
+    assert!(long_draft_pause(21002, Some((21000, 2))));
+    assert!(!long_draft_pause(21003, Some((21000, 3))));
+    assert!(!long_draft_pause(21024, Some((21023, 1))));
+    assert!(!long_draft_pause(21001, Some((21005, 1))));
+    assert!(!long_draft_pause(21001, None));
+}
+
+#[test]
+fn long_draft_probes_respect_the_verify_limit() {
+    for (last, expected) in [(0, 4), (1, 4), (2, 4), (3, 8), (32, 8)] {
+        assert_eq!(long_draft_width(MAX_LANES, last), expected);
+        assert_eq!(long_draft_width(2, last), 2);
+    }
+}
+
 impl DsparkDriver {
     // Wide neural bursts often load many new experts for rejected lanes.
     // Keep exact copy opportunities independent of the last neural result.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     fn neural_width(&self, eng: &Engine, limit: usize) -> usize {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         if eng.mini_metal_active() {
-            limit.min(if matches!(self.last, Some((_, 1))) {
+            return limit.min(if matches!(self.last, Some((_, 1))) {
                 4
             } else {
                 8
-            })
-        } else {
-            limit
+            });
         }
+        if Self::long_attention(eng) {
+            // A rejected row still scans the entire prefix. Probe narrowly
+            // until the last step committed several rows, then allow a block.
+            return long_draft_width(limit, self.last.map_or(0, |(_, n)| n));
+        }
+        limit
+    }
+
+    fn long_attention(eng: &Engine) -> bool {
+        eng.pos() >= 16_384 && eng.plan.desc.arch == "minicpm5_moe" && sched::is_snapdragon()
     }
 
     pub fn new(eng: &mut Engine, model: DsparkModel, depth: usize) -> Result<Self, String> {
@@ -11710,8 +11768,9 @@ impl DsparkDriver {
         }
         let p0 = eng.pos();
         let t0 = Instant::now();
-        let g = eng
-            .prefill(team, toks, ubatch)
+        let g = self
+            .model
+            .prefill_target(eng, team, toks, ubatch, false)
             .expect("non-empty DSpark prefill");
         let t1 = Instant::now();
         let tapped = eng.tapped_prefill();
@@ -11746,7 +11805,13 @@ impl DsparkDriver {
         self.cost_model
             .observe_verify(1, (t1 - t0).as_secs_f64() * 1e3);
         let tapped = eng.tapped_lane(0);
-        if self.model.kv_len() == p {
+        if self.model.pending_count >= DEFAULT_DSPARK_MAX_CTX + LONG_DRAFT_BACKLOG
+            && Self::long_attention(eng)
+        {
+            // Long plain runs can outlive the draft window. Reuse the prompt
+            // queue's bounded compaction in batches, avoiding a drain per token.
+            self.model.queue_prefill_features(pool, tapped, p, 1);
+        } else if self.model.kv_len() == p {
             self.model.queue_target_features(tapped, p, 1);
         } else {
             self.model.push_target_features(pool, tapped, p, 1);
@@ -11784,7 +11849,20 @@ impl DsparkDriver {
         }
     }
 
-    fn skip_expensive_draft(&mut self) -> bool {
+    /// The greedy controller can verify an exact copy or take a plain step
+    /// without materializing the draft KV. Callers doing eager projections
+    /// must check this before flushing. Sampling and snapshots still flush.
+    pub fn defer_greedy_projection(&self, eng: &Engine) -> bool {
+        self.sam_enabled
+            && Self::long_attention(eng)
+            && (self.model.pending_count >= LONG_DRAFT_BACKLOG
+                || long_draft_pause(eng.pos(), self.last))
+    }
+
+    fn skip_expensive_draft(&mut self, eng: &Engine) -> bool {
+        if self.defer_greedy_projection(eng) {
+            return true;
+        }
         self.sam_enabled
             && self
                 .draft_budget
@@ -12020,6 +12098,15 @@ impl DsparkDriver {
         out: &mut Vec<u32>,
     ) {
         self.guard.reset_plain_backoff_for_match(match_len);
+        let exact = self
+            .copy_survivals
+            .is_high_confidence_exact(source, match_len);
+        if !exact && Self::long_attention(eng) {
+            // A short or re-anchored match can bypass the neural tree entirely.
+            // Apply the same probe budget here, leaving reliable copies wide.
+            self.sam_draft_buf
+                .truncate(self.neural_width(eng, MAX_LANES) - 1);
+        }
         let k = self.sam_draft_buf.len();
         let n = k + 1;
         let t1 = Instant::now();
@@ -12027,10 +12114,7 @@ impl DsparkDriver {
         let mut surv = [1.0f32; MAX_LANES];
         vt[0] = x;
         vt[1..=k].copy_from_slice(&self.sam_draft_buf[..k]);
-        if !self
-            .copy_survivals
-            .is_high_confidence_exact(source, match_len)
-        {
+        if !exact {
             self.copy_survivals
                 .fill_survivals(source, match_len, k, &mut surv[..n]);
         }
@@ -12296,7 +12380,7 @@ impl DsparkDriver {
             && self.spec_tree.enabled(self.horizon);
         let copy = self.prepare_copy(x, p, sam_k_max, workspace);
         if copy.is_none_or(|(_, ml)| ml < 8 && !self.guard.plain_cooldown)
-            && self.skip_expensive_draft()
+            && self.skip_expensive_draft(eng)
         {
             self.step_plain(eng, pool, x, out);
             return;
@@ -12308,9 +12392,7 @@ impl DsparkDriver {
             return;
         }
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let max_verify = self.neural_width(eng, max_verify);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let k_max = k_max.min(max_verify - 1);
         let tree_max_verify = max_verify.min(SPEC_TREE_MAX_VERIFY);
         let budget = if self.depth >= single_cap {
@@ -12854,7 +12936,7 @@ impl DsparkDriver {
         };
         let copy = self.prepare_copy(x, p, sam_max, workspace);
         if copy.is_none_or(|(_, ml)| ml < 8 && !self.guard.plain_cooldown)
-            && self.skip_expensive_draft()
+            && self.skip_expensive_draft(eng)
         {
             self.step_plain(eng, pool, x, out);
             return;
@@ -12866,7 +12948,6 @@ impl DsparkDriver {
             return;
         }
 
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let k_max = self.neural_width(eng, k_max + 1) - 1;
 
         // Guard decision + linear Arm 2 (`CheapTree`) vs Arm 4 (`Plain`).
@@ -26299,6 +26380,14 @@ mod tests {
         let mut deferred = Vec::new();
         driver.write_kv_rows(1605, 2117, &mut deferred).unwrap();
         assert_eq!(eager, deferred);
+        driver.restore_snapshot(&snap_bos);
+        driver
+            .model
+            .queue_prefill_features(&pool, &long_taps, 1, 2116);
+        driver.flush_pending(&pool);
+        let mut compact = Vec::new();
+        driver.write_kv_rows(1605, 2117, &mut compact).unwrap();
+        assert_eq!(eager, compact);
         let mut state = Vec::new();
         driver.save_kv(&mut state).unwrap();
         driver.reset();

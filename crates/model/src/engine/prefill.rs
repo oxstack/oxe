@@ -2715,7 +2715,7 @@ impl<'a> Engine<'a> {
         ubatch: usize,
         hidden: Option<&mut Vec<f32>>,
     ) -> Option<u32> {
-        self.prefill_impl(pool, tokens, ubatch, hidden, false, false)
+        self.prefill_impl(pool, tokens, ubatch, hidden, false, false, tokens.len())
     }
 
     /// M3.1 (MTP seeding): `hidden` as [`Engine::prefill_ext`], but the last token's logits
@@ -2730,7 +2730,15 @@ impl<'a> Engine<'a> {
         ubatch: usize,
         hidden: &mut Vec<f32>,
     ) -> Option<u32> {
-        self.prefill_impl(pool, tokens, ubatch, Some(hidden), true, false)
+        self.prefill_impl(
+            pool,
+            tokens,
+            ubatch,
+            Some(hidden),
+            true,
+            false,
+            tokens.len(),
+        )
     }
 
     /// Per-phase prefill profile (`cfg.profile`), summed over the threads and the prefills since
@@ -2784,6 +2792,21 @@ impl<'a> Engine<'a> {
             .filter_map(|slot| slot.lock().unwrap().as_ref().map(|p| p.ub))
             .max()
             .unwrap_or(0)
+    }
+
+    /// At a turn boundary, discard idle large MoE workspaces before evicting
+    /// accelerator weights. The next pass rebuilds scratch to its actual size.
+    #[cfg(feature = "npu-device")]
+    pub fn trim_prefill_scratch(&mut self) -> bool {
+        let mut trimmed = false;
+        for slot in &mut self.pf {
+            let scratch = slot.get_mut().unwrap();
+            if scratch.as_ref().is_some_and(|pf| pf.ub >= 1024) {
+                *scratch = None;
+                trimmed = true;
+            }
+        }
+        trimmed
     }
 
     /// PREFILL-LONG: whether batched prefill builds its scratch for fa2 ([`pfattn`]): the
@@ -2865,10 +2888,24 @@ impl<'a> Engine<'a> {
     /// row, the output norm and the vocabulary head (one 0.3 G multiply-accumulate GEMV per call)
     /// are skipped, and [`Engine::logits`] is left as it was.
     pub fn prefill_state_only<P: Team + ?Sized>(&self, pool: &P, tokens: &[u32], ubatch: usize) {
-        self.prefill_impl(pool, tokens, ubatch, None, false, true);
+        self.prefill_impl(pool, tokens, ubatch, None, false, true, tokens.len());
+    }
+
+    /// Capture only the suffix the drafter will consume. All target rows still
+    /// run with the same ubatch boundaries, layer schedule and full KV history.
+    pub(crate) fn prefill_tap_suffix<P: Team + ?Sized>(
+        &self,
+        pool: &P,
+        tokens: &[u32],
+        ubatch: usize,
+        state_only: bool,
+        window: usize,
+    ) -> Option<u32> {
+        self.prefill_impl(pool, tokens, ubatch, None, false, state_only, window)
     }
 
     #[expect(clippy::manual_is_multiple_of)]
+    #[allow(clippy::too_many_arguments)]
     fn prefill_impl<P: Team + ?Sized>(
         &self,
         pool: &P,
@@ -2877,6 +2914,7 @@ impl<'a> Engine<'a> {
         mut hidden: Option<&mut Vec<f32>>,
         redo_last: bool,
         state_only: bool,
+        tap_window: usize,
     ) -> Option<u32> {
         if tokens.is_empty() {
             return None;
@@ -3020,17 +3058,33 @@ impl<'a> Engine<'a> {
             h.resize(tokens.len() * de, 0.0);
         }
         let all_rows = hidden.is_some();
+        let tap_start = pos0 + tokens.len().saturating_sub(tap_window);
         if self.hidden_tap.is_active() {
             // SAFETY: pf mutex is held and no run is in flight.
-            unsafe { self.hidden_tap.resize_prefill(tokens.len()) };
+            unsafe { self.hidden_tap.resize_prefill(tokens.len().min(tap_window)) };
         }
         let mut best = None;
         let mut p = pos0;
-        for (i, chunk) in tokens.chunks(gsz).enumerate() {
+        // Split at the last representable causal prefix. At exactly 64K only
+        // the final query needs the host path. It must see all 65,536 keys.
+        #[cfg(feature = "npu-prefill")]
+        let split = self.npu_prefill.as_ref().map_or(tokens.len(), |npu| {
+            let d = &self.plan.desc;
+            npu.attn_prefix_len(
+                pos0,
+                tokens.len(),
+                d.n_head_kv,
+                d.head_dim,
+                self.npu_attn_kv_q8(npu),
+            )
+        });
+        #[cfg(not(feature = "npu-prefill"))]
+        let split = tokens.len();
+        let (prefix, tail) = tokens.split_at(split);
+        for chunk in prefix.chunks(gsz).chain(tail.chunks(gsz)) {
             // state_only: no output row at all (as a non-final ubatch)
-            let last = (i + 1) * gsz >= tokens.len() && !state_only;
-            let tap_off = p - pos0;
-            best = self.prefill_ubatch(pool, pf, chunk, p, tap_off, last, all_rows, redo_last);
+            let last = p + chunk.len() == pos0 + tokens.len() && !state_only;
+            best = self.prefill_ubatch(pool, pf, chunk, p, tap_start, last, all_rows, redo_last);
             if let Some(h) = hidden.as_mut() {
                 let o = (p - pos0) * de;
                 // SAFETY: run finished; hid rows 0..chunk.len() complete.
@@ -3052,7 +3106,7 @@ impl<'a> Engine<'a> {
         pf: &Pf,
         toks: &[u32],
         p0: usize,
-        tap_off: usize,
+        tap_start: usize,
         last: bool,
         all_rows: bool,
         redo_last: bool,
@@ -3116,7 +3170,7 @@ impl<'a> Engine<'a> {
             .as_ref()
             .map(|p| p.begin_prefill_lease(&d.arch, n));
         pool.run_job(&|ctx: &mut Ctx| {
-            self.pf_thread(ctx, pf, toks, p0, tap_off, last, all_rows, redo_last)
+            self.pf_thread(ctx, pf, toks, p0, tap_start, last, all_rows, redo_last)
         });
         #[cfg(feature = "npu-prefill")]
         drop(_hmx_lease);
@@ -3151,7 +3205,7 @@ impl<'a> Engine<'a> {
         pf: &Pf,
         toks: &[u32],
         p0: usize,
-        tap_off: usize,
+        tap_start: usize,
         last: bool,
         all_rows: bool,
         redo_last: bool,
@@ -3317,8 +3371,9 @@ impl<'a> Engine<'a> {
                     // is zero data race and zero extra barrier.
                     unsafe {
                         let src = pf.x.s(t * de..(t + 1) * de);
-                        if let Some(slot) = tap_slot {
-                            self.hidden_tap.write_prefill_tok(tap_off + t, slot, src);
+                        if let Some(slot) = tap_slot.filter(|_| p0 + t >= tap_start) {
+                            self.hidden_tap
+                                .write_prefill_tok(p0 + t - tap_start, slot, src);
                         }
                         let tmp = pf.xn.s(t * de..(t + 1) * de);
                         ops::rms_norm_mul(src, w, tmp, d.rms_eps);
@@ -3327,7 +3382,7 @@ impl<'a> Engine<'a> {
                 }
                 self.bar(ctx, pf, PH_HID_NORM);
             } else if let Some(slot) = self.hidden_tap.slot(l) {
-                let t0 = tid * n / pf.nth;
+                let t0 = (tid * n / pf.nth).max(tap_start.saturating_sub(p0));
                 let t1 = (tid + 1) * n / pf.nth;
                 for t in t0..t1 {
                     // SAFETY: pf_ffn ended with PH_MOE_SUM_RESIDUAL barrier; pf.x is read-only
@@ -3335,7 +3390,8 @@ impl<'a> Engine<'a> {
                     // thread writes disjoint token rows [t0..t1).
                     unsafe {
                         let x = pf.x.s(t * de..(t + 1) * de);
-                        self.hidden_tap.write_prefill_tok(tap_off + t, slot, x);
+                        self.hidden_tap
+                            .write_prefill_tok(p0 + t - tap_start, slot, x);
                     }
                 }
             }
@@ -11531,7 +11587,7 @@ impl<'a> Engine<'a> {
         let n_b = n - n_a;
         if !npu.attn_enabled()
             || !npu.attn_head_dim_ok(hd)
-            || p0 + n > 0xffff
+            || p0 + n > crate::npu_prefill::ATTN_MAX_KV
             || n_a < 32
             || n_b < 32
             || !matches!(self.kv, KvType::F16 | KvType::KV8)
@@ -11582,7 +11638,14 @@ impl<'a> Engine<'a> {
             crate::npu_prefill::NpuAttnMode::Only => false,
             crate::npu_prefill::NpuAttnMode::Hybrid => vk_dual,
             crate::npu_prefill::NpuAttnMode::Auto => {
-                let hmx_only = npu.minicpm5_w4a8 && only_fits && (1024..=4096).contains(&(p0 + n));
+                // Avoid splitting long GQA-16 prefixes across three devices on
+                // X Plus. Preserve explicit hybrid and the X Elite split.
+                let hmx_only = only_fits
+                    && ((npu.minicpm5_w4a8 && (1024..=4096).contains(&(p0 + n)))
+                        || (p0 + n > 4096
+                            && nh / nkv == 16
+                            && d.arch == "minicpm5_moe"
+                            && sched::calibrated_x_plus()));
                 if !vk_dual || hmx_only {
                     false
                 } else if dual_attn_auto_prefers_legacy_gpu(

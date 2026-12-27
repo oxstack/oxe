@@ -901,6 +901,22 @@ fn hidden_tap_matches_trace_step_verify_and_prefill() {
         }
     }
 
+    // A suffix may start inside a microbatch and after a cached prefix.
+    // Use the production path without Trace's fixed per-pass row capacity.
+    let mut eng_pf = Engine::new(&plan, &ws, cfg(false)).unwrap();
+    eng_pf.set_hidden_tap(&tap_layers);
+    for state_only in [false, true] {
+        eng_pf.reset();
+        eng_pf.prefill_state_only(&pool, &prompt[..1], 2);
+        eng_pf.prefill_tap_suffix(&pool, &prompt[1..], 2, state_only, 2);
+        let suffix = eng_pf.tapped_prefill().to_vec();
+        assert_eq!(eng_pf.pos(), prompt.len());
+        eng_pf.reset();
+        eng_pf.prefill_state_only(&pool, &prompt[..1], 2);
+        eng_pf.prefill(&pool, &prompt[1..], 2);
+        assert_eq!(suffix, eng_pf.tapped_prefill()[3 * tap_layers.len() * de..]);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

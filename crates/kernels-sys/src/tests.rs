@@ -710,10 +710,9 @@ fn tile_x(nact: usize, k: usize, rng: &mut Rng) -> Vec<f32> {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[test]
 fn m2_softmax_row_matches_masked_reference() {
-    if !sched::is_linux_m2() {
-        return;
-    }
-    for len in [1usize, 2, 3, 4, 5, 15, 16, 31, 64, 257, 4095, 4096] {
+    for len in [
+        1usize, 2, 3, 4, 5, 15, 16, 31, 64, 257, 4095, 4096, 16384, 21000, 65535, 65536,
+    ] {
         for pos in len.saturating_sub(5)..len {
             // Poison masked scores to catch any dependence on future positions.
             let mut scores = vec![f32::NAN; len];
