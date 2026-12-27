@@ -108,7 +108,6 @@ fn fitq_shaders() {
         ("fq2p5", 10, 0, 3, 45),
         ("fq3", 8, 1, 2, 38),
         ("fq3p5", 6, 2, 2, 42),
-        ("fq3p5_m2", 6, 2, 2, 42),
         ("fq4", 8, 2, 3, 57),
         ("fq6", 8, 4, 4, 240),
     ] {
@@ -124,15 +123,32 @@ fn fitq_shaders() {
             ("_head14", 14),
             ("_head15", 15),
             ("_head16", 16),
+            ("_m2", 4),
+            ("_m2_six", 6),
+            ("_m2_eight", 8),
+            ("_m2_nine", 9),
+            ("_m2_twelve", 12),
+            ("_m2_sixteen", 16),
+            ("_coop", 8),
         ] {
             let head = suffix.starts_with("_head");
-            if (head && id != "fq6") || (rows == 1 && id == "fq3p5_m2") {
+            let m2 = suffix.starts_with("_m2");
+            let coop = suffix == "_coop";
+            let packed = matches!(id, "fq3" | "fq3p5" | "fq4" | "fq6");
+            if (head && id != "fq6")
+                || (coop && !packed)
+                || (m2 && id != "fq3p5" && !(packed && matches!(rows, 4 | 8)))
+            {
                 continue;
             }
             let path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
                 .join(format!("{id}{suffix}.spv"));
             // Use glslang's integrated SPIRV-Tools on headless builders too.
-            let result = Command::new("glslangValidator")
+            let mut compiler = Command::new("glslangValidator");
+            if coop {
+                compiler.arg("-DCOOP");
+            }
+            let result = compiler
                 .args([
                     "-V",
                     "--target-env",
@@ -147,26 +163,38 @@ fn fitq_shaders() {
                     &format!("-DQ={q}"),
                     &format!("-DCENTER2={c}"),
                     &format!("-DROWS={rows}"),
-                    &format!("-DM2={}", u8::from(id == "fq3p5_m2")),
+                    &format!("-DM2={}", u8::from(m2)),
                     &format!("-DHEAD={}", u8::from(head)),
                     "src/fitq2.comp",
                     "-o",
                 ])
-                .arg(path)
+                .arg(&path)
                 .output()
                 .expect("install glslang with SPIRV-Tools to build FITQ");
             let dis = String::from_utf8_lossy(&result.stdout);
+            let err = String::from_utf8_lossy(&result.stderr);
+            // Older Adreno builders may have integer dot but no KHR matrix frontend.
+            if coop
+                && (err.contains("extension not supported")
+                    || dis.contains("extension not supported"))
+            {
+                println!("cargo:warning={id} cooperative matrices unavailable with this glslang");
+                std::fs::write(path, []).unwrap();
+                continue;
+            }
             assert!(
                 result.status.success()
-                    && (if id == "fq3p5_m2" && rows > 1 {
+                    && (if coop {
+                        dis.contains("OpCooperativeMatrixMulAddKHR ")
+                            && dis.contains("NoContraction")
+                    } else if m2 {
                         dis.contains("OpDot ")
                     } else {
                         dis.lines().any(|l| {
                             l.contains("OpSUDot ") && l.contains("PackedVectorFormat4x8Bit")
                         })
                     }),
-                "{id}{suffix} unexpected projection instructions: {}\n{dis}",
-                String::from_utf8_lossy(&result.stderr)
+                "{id}{suffix} unexpected projection instructions: {err}\n{dis}"
             );
         }
     }

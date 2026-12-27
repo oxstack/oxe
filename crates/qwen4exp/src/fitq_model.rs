@@ -752,6 +752,12 @@ impl Matrix<'_> {
 
 #[test]
 fn resident_rco_views_and_admission() -> std::io::Result<()> {
+    check_resident_rco(3.5)?;
+    check_resident_rco(3.49)
+}
+
+#[cfg(test)]
+fn check_resident_rco(bpw: f64) -> std::io::Result<()> {
     use crate::fitq_admission::{FitqAdmissionEstimate, FitqExpertResidency};
     use fitq::{code::CodeId, pack::Writer, rco::Budget};
     let tmp = tempfile::tempdir()?;
@@ -762,7 +768,7 @@ fn resident_rco_views_and_admission() -> std::io::Result<()> {
     )?;
     let mut writer = Writer::new(&out)?;
     writer.checkpoint(&tmp.path().join("model.safetensors"), None)?;
-    let budget = Budget::Resident(3.5);
+    let budget = Budget::Resident(bpw);
     let names = [
         "model.language_model.layers.0.mlp.experts.0.gate_proj.weight",
         "model.language_model.layers.0.mlp.experts.0.up_proj.weight",
@@ -794,10 +800,18 @@ fn resident_rco_views_and_admission() -> std::io::Result<()> {
     let admission =
         FitqAdmissionEstimate::new(active, FitqExpertResidency::Resident, 2048, 1 << 20, true)?;
     assert_eq!(audit["payload_bytes"], admission.resident);
-    let expert_bytes = active.experts + 3 * (128 * 4 + 16) + 16;
+    let metadata = 3 * (128 * 4 + 16) + 16;
+    let expert_bytes = active.experts + metadata;
     assert_eq!(audit["budgeted_bytes"], expert_bytes);
     assert!(expert_bytes <= audit["limit_bytes"].as_u64().unwrap());
-    assert_eq!(audit["limit_bytes"], 3 * 128 * 128 * 7 / 16);
+    // The 3.5 preset guarantees Fq3p5, plus scales and signs. An
+    // explicit rate still caps the entire routed payload.
+    let limit = if bpw == 3.5 {
+        3 * 128 * 128 * 7 / 16 + metadata
+    } else {
+        3 * 128 * 128 * 349 / 800
+    };
+    assert_eq!(audit["limit_bytes"], limit);
     for name in names {
         assert_eq!(audit["tensors"][name]["output_rotation"], true);
         assert_eq!(views.descriptor(name)?.rot_out, 128);
@@ -810,7 +824,11 @@ fn resident_rco_views_and_admission() -> std::io::Result<()> {
         views.matrix(names[1])?,
         views.matrix(names[2])?,
     ];
-    assert!(row[0].plan.code.spec().tile_bytes < row[2].plan.code.spec().tile_bytes);
+    if bpw == 3.5 {
+        assert!(row.iter().all(|m| m.plan.code == CodeId::Fq3p5));
+    } else {
+        assert!(row[0].plan.code.spec().tile_bytes < row[2].plan.code.spec().tile_bytes);
+    }
     #[cfg(feature = "npu-prefill")]
     crate::fitq_npu_prefill::expert(&row, &[0; 128 * 64], &[1.; 64])?;
     Ok(())

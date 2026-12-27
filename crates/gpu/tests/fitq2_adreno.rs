@@ -469,24 +469,7 @@ fn inverse_greedy_six_rows() {
     };
     let winners = run(&batch);
     for (row, actual) in reference.chunks_exact_mut(shape.n).zip(winners) {
-        for step in [1, 2, 4, 8, 16, 32, 64] {
-            for pair in row.chunks_exact_mut(step * 2) {
-                let (a, b) = pair.split_at_mut(step);
-                for (x, y) in a.iter_mut().zip(b) {
-                    (*x, *y) = (*x + *y, *x - *y);
-                }
-            }
-        }
-        for (i, v) in row.iter_mut().enumerate() {
-            *v *= if signs[i / 8] >> (i % 8) & 1 != 0 {
-                -0.088388346
-            } else {
-                0.088388346
-            };
-        }
-        let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
-        let (value, token) = actual.unwrap();
-        assert_eq!((value.to_bits(), token), (row[id].to_bits(), id as u32));
+        check_inverse(row, &signs, actual);
     }
     batch.alpha.fill(0.);
     assert!(run(&batch).iter().all(|v| v.unwrap().1 == 0));
@@ -643,4 +626,130 @@ fn greedy_across_panels() {
             }
         }
     }
+}
+
+fn check_inverse(row: &mut [f32], signs: &[u8], actual: Option<(f32, u32)>) {
+    for step in [1, 2, 4, 8, 16, 32, 64] {
+        for pair in row.chunks_exact_mut(step * 2) {
+            let (a, b) = pair.split_at_mut(step);
+            for (x, y) in a.iter_mut().zip(b) {
+                (*x, *y) = (*x + *y, *x - *y);
+            }
+        }
+    }
+    for (i, v) in row.iter_mut().enumerate() {
+        *v *= if signs[i / 8] >> (i % 8) & 1 != 0 {
+            -0.088388346
+        } else {
+            0.088388346
+        };
+    }
+    let id = (1..row.len()).fold(0, |i, j| if row[j] > row[i] { j } else { i });
+    let (value, token) = actual.unwrap();
+    assert_eq!((value.to_bits(), token), (row[id].to_bits(), id as u32));
+}
+
+// A small prime period keeps the independent bit-by-bit oracle bounded
+// while exercising circular histories across every panel and block edge.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "live KHR cooperative matrix and ARM64 FWHT-128, run in release"]
+fn fitq_cooperative_parity() {
+    use fitq::{activation::Activation128, code::CodeId as Cpu};
+    let mut checked = 0;
+    for (code, cpu) in [
+        (Fq3p5, Cpu::Fq3p5),
+        (Fq3, Cpu::Fq3),
+        (Fq4, Cpu::Fq4),
+        (Fq6, Cpu::Fq6),
+    ] {
+        let tw = code.tile_words();
+        let words: Vec<_> = (0..1021 * tw).map(random).collect();
+        let tiles: Vec<_> = words.chunks_exact(tw).map(|w| decode(code, w)).collect();
+        let unit = cpu.spec().unit;
+        for (k, n) in [(2048, 512), (512, 2048), (2048, 2048), (2048, 16384)] {
+            let scales: Vec<_> = (0..n).map(|i| (1 + i % 19) as f32 / 97.).collect();
+            let signs: Vec<_> = (0..k / 8).map(|i| random(i + 83) as u8).collect();
+            let inverse: Vec<_> = (0..n / 8).map(|i| random(i + 11) as u8).collect();
+            for m in [1, 4, 8] {
+                let shape = Shape { code, m, k, n };
+                for rotate in [false, true] {
+                    let plan = Plan::load_partitioned(shape, Mode::Scaled, rotate, |start, dst| {
+                        for (i, v) in dst.iter_mut().enumerate() {
+                            *v = words[(start + i) % words.len()];
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                    assert_eq!(plan.weight_bytes(), shape.stream_words().unwrap() * 4);
+                    let coop = plan.uses_cooperative(m);
+                    assert_eq!(coop, m == 8 || (m == 4 && n <= 2048), "{shape:?}");
+                    let mut plan = OwnedResidentPlan::new(plan, &scales).unwrap();
+                    if rotate {
+                        plan = plan.with_inverse(&inverse).unwrap();
+                    }
+                    let mut batch = Batch::new(shape);
+                    for (mb, a) in batch.a.as_chunks_mut::<128>().0.iter_mut().enumerate() {
+                        let x = std::array::from_fn(|i| {
+                            (random(mb * 128 + i + 1) as i16) as f32 / 17003.
+                        });
+                        let start = mb % (k / 128) * 16;
+                        let block = Activation128::prepare(
+                            &x,
+                            rotate.then(|| signs[start..start + 16].try_into().unwrap()),
+                        )
+                        .unwrap();
+                        *a = block.q;
+                        batch.alpha[mb] = block.scale;
+                        batch.s[mb] = block.sum;
+                    }
+                    let mut out = vec![f32::NAN; m * n];
+                    plan.submit_async(m, &batch.a, &batch.s, &batch.alpha, unit, false)
+                        .unwrap()
+                        .finish(Output::Scaled(&mut out))
+                        .unwrap();
+                    for (i, &v) in out.iter().enumerate() {
+                        let col = i % n;
+                        let mut z = 0.;
+                        for b in 0..k / 128 {
+                            let mb = i / n * (k / 128) + b;
+                            let mut dot = 0;
+                            for j in 0..8 {
+                                let w = &tiles[((8 * b + j) * (n / 16) + col / 16) % tiles.len()];
+                                for l in 0..16 {
+                                    dot += i32::from(batch.a[mb * 128 + j * 16 + l])
+                                        * w[col % 16 * 16 + l];
+                                }
+                            }
+                            z += (batch.alpha[mb] * 0.5) * dot as f32;
+                        }
+                        let expected = scales[col] * unit * z;
+                        assert!(v.is_finite());
+                        assert_eq!(
+                            v.to_bits(),
+                            expected.to_bits(),
+                            "{shape:?} rotated={rotate} i={i}"
+                        );
+                    }
+                    if rotate {
+                        let winners = plan
+                            .submit_greedy(m, &batch.a, &batch.s, &batch.alpha, unit, false)
+                            .unwrap()
+                            .finish_greedy()
+                            .unwrap();
+                        assert_eq!(winners.len(), m);
+                        for (row, winner) in out.chunks_exact_mut(n).zip(winners) {
+                            check_inverse(row, &inverse, winner);
+                        }
+                    }
+                    checked += out.len();
+                    eprintln!(
+                        "{shape:?} rotated={rotate} cooperative={coop} exact={}",
+                        out.len()
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(checked, 4 * 2 * (1 + 4 + 8) * (512 + 2048 + 2048 + 16384));
 }

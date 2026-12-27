@@ -1,4 +1,6 @@
-//! FITQ 2.0 input-major U32 streams on Adreno and Apple Silicon Linux (Fq3p5 copies only, feature `hyperdrive`).
+//! FITQ 2.0 input-major U32 streams on Vulkan (feature `hyperdrive`).
+//! Copied Fq3, Fq3p5, Fq4 and Fq6 panels support subgroup cooperative
+//! matrices with scalar fallback. Adreno retains its packed dot kernels.
 //! Each plan owns its coherent weight panels and serializes submissions.
 //! Use [`Plan::load`] for direct file reads, [`Plan::upload`] for an explicit
 //! copy, or [`Plan::import`] to transfer a compatible host allocation. There
@@ -10,6 +12,95 @@
 //! per (row, column). Neither mode materializes a decoded weight tensor.
 use super::{External, Kernel, Queue, R};
 use ash::vk;
+
+fn matrix_shape(s: &vk::CooperativeMatrixPropertiesKHR<'_>) -> bool {
+    use vk::ComponentTypeKHR as T;
+    (s.m_size, s.n_size, s.k_size) == (8, 8, 8)
+        && s.scope == vk::ScopeKHR::SUBGROUP
+        && s.saturating_accumulation == 0
+        && (s.a_type, s.b_type, s.c_type, s.result_type)
+            == (T::FLOAT16, T::FLOAT16, T::FLOAT32, T::FLOAT32)
+}
+
+// SAFETY: pd belongs to the live Vulkan 1.3 context. The base device
+// request retains its integer-dot feature and queue through both attempts.
+pub(super) unsafe fn cooperative_device(
+    ctx: &super::Context,
+    pd: vk::PhysicalDevice,
+    info: vk::DeviceCreateInfo<'_>,
+) -> Option<ash::Device> {
+    use ash::khr::cooperative_matrix as cm;
+    let i = &ctx.instance;
+    if !i
+        .enumerate_device_extension_properties(pd)
+        .ok()?
+        .iter()
+        .any(|e| e.extension_name_as_c_str() == Ok(cm::NAME))
+    {
+        return None;
+    }
+    let mut stages = vk::PhysicalDeviceCooperativeMatrixPropertiesKHR::default();
+    let mut sub = vk::PhysicalDeviceSubgroupProperties::default();
+    let mut props = vk::PhysicalDeviceProperties2::default()
+        .push_next(&mut stages)
+        .push_next(&mut sub);
+    i.get_physical_device_properties2(pd, &mut props);
+    let limits = props.properties.limits;
+    let compute = vk::ShaderStageFlags::COMPUTE;
+    if !stages.cooperative_matrix_supported_stages.contains(compute)
+        || !sub.supported_stages.contains(compute)
+        || !sub
+            .supported_operations
+            .contains(vk::SubgroupFeatureFlags::BASIC)
+        || sub.subgroup_size == 0
+        || !128u32.is_multiple_of(sub.subgroup_size)
+        || limits.max_compute_shared_memory_size < 8192
+        || limits.max_compute_work_group_invocations < 128
+        || limits.max_compute_work_group_size[0] < 128
+    {
+        return None;
+    }
+    let mut matrix = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+    let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default();
+    let mut memory = vk::PhysicalDeviceVulkanMemoryModelFeatures::default();
+    let mut full = vk::PhysicalDeviceSubgroupSizeControlFeatures::default();
+    i.get_physical_device_features2(
+        pd,
+        &mut vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut matrix)
+            .push_next(&mut half)
+            .push_next(&mut memory)
+            .push_next(&mut full),
+    );
+    if matrix.cooperative_matrix == 0
+        || half.shader_float16 == 0
+        || memory.vulkan_memory_model == 0
+        || full.compute_full_subgroups == 0
+        || !cm::Instance::new(&ctx._entry, i)
+            .get_physical_device_cooperative_matrix_properties(pd)
+            .ok()?
+            .iter()
+            .any(matrix_shape)
+    {
+        return None;
+    }
+    // Rebuild the chain to enable only the features consumed by the shader.
+    let mut matrix =
+        vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+    let mut half = vk::PhysicalDeviceShaderFloat16Int8Features::default().shader_float16(true);
+    let mut memory =
+        vk::PhysicalDeviceVulkanMemoryModelFeatures::default().vulkan_memory_model(true);
+    let mut full =
+        vk::PhysicalDeviceSubgroupSizeControlFeatures::default().compute_full_subgroups(true);
+    let names = [cm::NAME.as_ptr()];
+    let info = info
+        .enabled_extension_names(&names)
+        .push_next(&mut matrix)
+        .push_next(&mut half)
+        .push_next(&mut memory)
+        .push_next(&mut full);
+    i.create_device(pd, &info, None).ok()
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum CodeId {
@@ -34,6 +125,15 @@ impl CodeId {
         }
     }
     fn shader(self, m: usize, m2: bool) -> &'static [u8] {
+        macro_rules! scalar {
+            ($id:literal) => {
+                if m == 4 {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_m2.spv"))
+                } else {
+                    include_bytes!(concat!(env!("OUT_DIR"), "/", $id, "_m2_eight.spv"))
+                }
+            };
+        }
         macro_rules! shader {
             ($id:literal) => {
                 shader!($id, $id)
@@ -60,10 +160,13 @@ impl CodeId {
             Self::T1p5 => shader!("t1p5"),
             Self::Fq2 => shader!("fq2"),
             Self::Fq2p5 => shader!("fq2p5"),
+            Self::Fq3 if m2 && matches!(m, 4 | 8) => scalar!("fq3"),
             Self::Fq3 => shader!("fq3"),
             Self::Fq3p5 if m2 => shader!("fq3p5_m2", "fq3p5"),
             Self::Fq3p5 => shader!("fq3p5"),
+            Self::Fq4 if m2 && matches!(m, 4 | 8) => scalar!("fq4"),
             Self::Fq4 => shader!("fq4"),
+            Self::Fq6 if m2 && matches!(m, 4 | 8) => scalar!("fq6"),
             Self::Fq6 => shader!("fq6"),
         }
     }
@@ -77,6 +180,35 @@ pub struct Shape {
     pub n: usize,
 }
 impl Shape {
+    fn measured(self) -> bool {
+        matches!(
+            (self.k, self.n),
+            (2048, 512) | (512, 2048) | (2048, 2048) | (2048, 16384)
+        )
+    }
+    // The ABBA sweep favors scalar GEMV and scalar M=4 at N=16384.
+    // Admission uses active rows, never the padded dispatch bucket.
+    fn cooperative_rows(self, rows: usize) -> bool {
+        self.measured() && rows <= self.m && (rows == 8 || (rows == 4 && self.n <= 2048))
+    }
+
+    fn cooperative_shader(self, mode: Mode, cols: usize) -> Option<&'static [u8]> {
+        if mode != Mode::Scaled
+            || !cols.is_multiple_of(64)
+            || !(self.cooperative_rows(4) || self.cooperative_rows(8))
+        {
+            return None;
+        }
+        let code: &[u8] = match self.code {
+            CodeId::Fq3 => include_bytes!(concat!(env!("OUT_DIR"), "/fq3_coop.spv")),
+            CodeId::Fq3p5 => include_bytes!(concat!(env!("OUT_DIR"), "/fq3p5_coop.spv")),
+            CodeId::Fq4 => include_bytes!(concat!(env!("OUT_DIR"), "/fq4_coop.spv")),
+            CodeId::Fq6 => include_bytes!(concat!(env!("OUT_DIR"), "/fq6_coop.spv")),
+            _ => return None,
+        };
+        (!code.is_empty()).then_some(code)
+    }
+
     // Only the full scaled FQ6 head pays for the extra pipelines. The same
     // table indexes both full-logit and inverse/greedy command buffers.
     fn full_head(self, mode: Mode) -> bool {
@@ -167,6 +299,7 @@ pub enum Output<'a> {
 }
 struct Panel {
     queue: Queue,
+    cooperative: Option<usize>,
     greedy: Vec<vk::CommandBuffer>,
     cols: usize,
 }
@@ -189,7 +322,8 @@ impl Panel {
             let d = &q.device;
             for active in 1..=shape.m {
                 let (index, batch) = shape.bucket(active, Mode::Scaled);
-                let pipeline = q.variants[index].0;
+                let cooperative = self.cooperative.filter(|_| shape.cooperative_rows(active));
+                let pipeline = q.variants[cooperative.unwrap_or(index)].0;
                 let cmd = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(q.pool)
@@ -205,8 +339,15 @@ impl Panel {
                     &q.panel_start.to_ne_bytes(),
                 );
                 d.cmd_bind_pipeline(cmd, bind, pipeline);
-                let rows = projection_rows(batch, shape, q.owner.m2_fitq);
-                d.cmd_dispatch(cmd, self.cols as u32 / 128, batch.div_ceil(rows) as u32, 1);
+                let (cols, groups) = if cooperative.is_some() {
+                    (64, 1)
+                } else {
+                    (
+                        128,
+                        batch.div_ceil(projection_rows(batch, shape, q.owner.m2_fitq)),
+                    )
+                };
+                d.cmd_dispatch(cmd, (self.cols / cols) as u32, groups as u32, 1);
                 let barrier = |stage, access| {
                     d.cmd_pipeline_barrier(
                         cmd,
@@ -485,6 +626,10 @@ impl OwnedResidentPlan {
 }
 
 impl Plan {
+    /// Whether a full projection with this exact row count uses matrix instructions.
+    pub fn uses_cooperative(&self, rows: usize) -> bool {
+        self.shape.cooperative_rows(rows) && self.panels.iter().all(|p| p.cooperative.is_some())
+    }
     /// Native compute subgroup width of the device owning this plan.
     pub fn subgroup_size(&self) -> u32 {
         self.subgroup_properties().subgroup_size
@@ -614,6 +759,7 @@ impl Plan {
         {
             let end = if start < prefix { prefix } else { n };
             let cols = (end - start).min(max_cols);
+            let matrix = shape.cooperative_shader(mode, cols);
             let kernel_for = |batch: usize, m2: bool| {
                 let rows = projection_rows(batch, shape, m2);
                 Kernel {
@@ -651,8 +797,14 @@ impl Plan {
                         ((start / 16) | ((cols / 16) << 16)) as u32,
                     )
                 } else {
-                    let source = if matches!(code, CodeId::Fq3p5) && host.is_none() {
-                        External::Fq3p5
+                    let source = if matches!(
+                        code,
+                        CodeId::Fq3 | CodeId::Fq3p5 | CodeId::Fq4 | CodeId::Fq6
+                    ) && host.is_none()
+                    {
+                        External::PackedFitq {
+                            request_coop: matrix.is_some(),
+                        }
                     } else {
                         External::Fitq(host.take())
                     };
@@ -674,8 +826,8 @@ impl Plan {
             .map_err(|e| {
                 format!(
                     "FITQ requires Adreno Vulkan 1.3 with accelerated packed mixed \
-                    shaderIntegerDotProduct or Apple M2 Linux Vulkan 1.4 with integer dot \
-                    (copied Fq3p5 only), and HOST_CACHED coherent memory \
+                    shaderIntegerDotProduct or Vulkan 1.3 with integer dot for copied \
+                    Fq3/Fq3p5/Fq4/Fq6, and HOST_CACHED coherent memory \
                     (import requires VK_EXT_external_memory_host): {e:?}"
                 )
             })?;
@@ -689,8 +841,30 @@ impl Plan {
                 unsafe { queue.record(kernel_for(batch, queue.owner.m2_fitq)) }
                     .map_err(|e| format!("FITQ pipeline: {e:?}"))?;
             }
+            // Keep scalar variants intact. The extra command shares all
+            // bindings and is recorded only for complete 64-column tiles.
+            let mut cooperative = None;
+            if let Some(shader) = matrix.filter(|_| queue.owner.coop_fitq) {
+                let flags = vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
+                // SAFETY: the device enabled full subgroups. Each group
+                // covers a complete tile in the same validated buffers.
+                unsafe {
+                    if let Ok(pipeline) = queue.create_pipeline(shader, flags) {
+                        let kernel = Kernel {
+                            code: shader,
+                            groups: Some([(cols / 64) as u32, 1]),
+                            ..kernel_for(8, false)
+                        };
+                        queue
+                            .record_pipeline(kernel, pipeline)
+                            .map_err(|e| format!("FITQ command: {e:?}"))?;
+                        cooperative = Some(queue.variants.len());
+                    }
+                }
+            }
             panels.push(Panel {
                 queue,
+                cooperative,
                 cols,
                 greedy: Vec::new(),
             });
@@ -898,13 +1072,16 @@ impl Plan {
         } else {
             &self.panels[..]
         };
+        let cooperative = self.shape.cooperative_rows(rows);
         self.commands.clear();
         self.commands.extend(panels.iter().map(|p| {
             let q = &p.queue;
             if greedy {
                 p.greedy[rows - 1]
             } else {
-                q.variants.get(index).map_or(q.cmd, |slot| slot.1)
+                q.variants
+                    .get(p.cooperative.filter(|_| cooperative).unwrap_or(index))
+                    .map_or(q.cmd, |slot| slot.1)
             }
         }));
         let q = &mut self.panels[0].queue;
@@ -932,8 +1109,7 @@ impl Plan {
 // The stack trial has a different workload. Only admit standalone
 // widths with an isolated win. Never round an unmeasured M up to a bucket.
 fn m2_projection_qualified(shape: Shape, rows: usize) -> bool {
-    !matches!(shape.code, CodeId::Fq3p5)
-        || (shape.k == 2048 && shape.n == 16384 && matches!(rows, 1 | 4))
+    !matches!(shape.code, CodeId::Fq3p5) || (shape.measured() && matches!(rows, 1 | 4 | 8))
 }
 
 #[test]
@@ -945,7 +1121,7 @@ fn m2_admission_uses_actual_width() {
         n: 16384,
     };
     for m in 1..=16 {
-        assert_eq!(m2_projection_qualified(shape, m), matches!(m, 1 | 4));
+        assert_eq!(m2_projection_qualified(shape, m), matches!(m, 1 | 4 | 8));
     }
     assert!(!m2_projection_qualified(Shape { n: 8192, ..shape }, 1));
 }
@@ -954,7 +1130,7 @@ fn projection_rows(batch: usize, shape: Shape, m2: bool) -> usize {
     let n = shape.n;
     // Two eight-row workgroups reduce register pressure at M=16. Four-row
     // groups repeat too much weight decoding on Apple M2.
-    if m2 && matches!(shape.code, CodeId::Fq3p5) && matches!(batch, 8 | 16) {
+    if m2 && (batch == 8 || (matches!(shape.code, CodeId::Fq3p5) && batch == 16)) {
         return 8;
     }
     if batch == 1 {
@@ -1208,3 +1384,7 @@ fn fq3p5_m2_splits_sixteen_into_two_eights() {
         assert!(Shape { n: 248320, ..shape }.stream_words().is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "fitq2_tests.rs"]
+mod tests;

@@ -219,6 +219,8 @@ pub(super) fn open_compute(
                 cache_readback: true,
                 ffn: groups.is_none(),
             },
+            #[cfg(feature = "hyperdrive")]
+            false,
         )
         .ok()
     }
