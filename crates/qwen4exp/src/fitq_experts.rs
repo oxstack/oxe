@@ -655,6 +655,33 @@ struct Pager {
 }
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 impl Pager {
+    fn ensure_workers(
+        &self,
+        workers: &mut Vec<std::sync::Mutex<Pager>>,
+        count: usize,
+    ) -> Result<()> {
+        // A private bounded DMA buffer/ring per worker. Immutable hot
+        // weights and file descriptors are shared across the team.
+        while workers.len() < count {
+            let (stride, budget) = self.worker_reserve;
+            let suspended = self.slabs.as_ref().is_some_and(|s| s.resident() == 0);
+            let slabs = if !suspended && workers.len() < 16 && budget != 0 {
+                crate::slru::Slabs::allocate(stride, budget)?
+            } else {
+                None
+            };
+            workers.push(std::sync::Mutex::new(Pager {
+                slabs,
+                worker_reserve: (0, 0),
+                files: self.files.clone(),
+                hot: self.hot.clone(),
+                reader: Reader::new()?,
+                reads: 0,
+            }));
+        }
+        Ok(())
+    }
+
     // FITQ2 interleaves scales and streams. Fetch adjacent scales with
     // the first direct read to avoid faulting neighboring weights into RSS.
     fn load<'r>(reader: &'r mut Reader, file: &std::fs::File, m: &Matrix<'_>) -> Result<&'r [u8]> {
@@ -1110,30 +1137,6 @@ impl<'a> Experts<'a> {
                 contributions[slot * k..][..k].copy_from_slice(v);
             }
         };
-        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        if let (Some(team), Some(pager)) = (exec.team(), &self.pager) {
-            // A private bounded DMA buffer/ring per worker; immutable hot
-            // weights and file descriptors are shared across the team.
-            while self.workers.len() < team.pool.nthreads() {
-                let (stride, budget) = pager.worker_reserve;
-                let suspended = pager.slabs.as_ref().is_some_and(|s| s.resident() == 0);
-                let slabs = if !suspended && self.workers.len() < 16 && budget != 0 {
-                    crate::slru::Slabs::allocate(stride, budget)?
-                } else {
-                    None
-                };
-                self.workers.push(std::sync::Mutex::new(Pager {
-                    slabs,
-                    worker_reserve: (0, 0),
-                    files: pager.files.clone(),
-                    hot: pager.hot.clone(),
-                    reader: Reader::new()?,
-                    reads: 0,
-                }));
-            }
-        }
-        #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-        let workers = &self.workers;
         #[cfg(feature = "npu-prefill")]
         let limit = if t >= 64 && matches!(exec, Executor::Hybrid(..) | Executor::HybridQFloat(..))
         {
@@ -1195,6 +1198,12 @@ impl<'a> Experts<'a> {
                 order.sort_unstable_by_key(|&e| {
                     std::cmp::Reverse(cost(&rows[e][0]) * buckets[e].len() as u64)
                 });
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+                if let Some(pager) = &self.pager {
+                    pager.ensure_workers(&mut self.workers, team.pool.nthreads())?;
+                }
+                #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+                let workers = &self.workers;
                 let pending = std::sync::Mutex::new(order.iter());
                 let cpu = |_tid: usize| {
                     #[cfg(any(
@@ -1353,6 +1362,12 @@ impl<'a> Experts<'a> {
             }
         }
         if let Some(team) = exec.team() {
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+            if let Some(pager) = &self.pager {
+                pager.ensure_workers(&mut self.workers, team.pool.nthreads())?;
+            }
+            #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+            let workers = &self.workers;
             let tasks = &mut self.tasks;
             if shard && !order.is_empty() {
                 // Start with the heaviest (usually shared) expert.

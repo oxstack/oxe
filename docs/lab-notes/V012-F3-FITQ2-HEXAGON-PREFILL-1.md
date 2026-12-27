@@ -6,7 +6,7 @@ Preview measurements on the eight-core X Plus, Linux aarch64, Hexagon v73, 32 Gi
 
 ## Reproduction
 
-Build the base (`57dc4979`) and this branch with Rust 1.100.1, the repo Oryon CPU flags, `CARGO_PROFILE_RELEASE_LTO=off`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` and the external FastRPC headers. Use `cargo build --locked --release -p server --features flash-npu-device --bin oxe-server`. Use one local server at a time with the attended device enabled, `OXE_NPU_STRICT=1` and `OXE_BATCH_MAX_SEQS=1`.
+Build the base (`57dc4979`) and the measured strict candidate (`331f28b8`) with Rust 1.100.1, the repo Oryon CPU flags, `CARGO_PROFILE_RELEASE_LTO=off`, `CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8` and the external FastRPC headers. Use `cargo build --locked --release -p server --features flash-npu-device --bin oxe-server`. Use one local server at a time with the attended device enabled, `OXE_NPU_STRICT=1` and `OXE_BATCH_MAX_SEQS=1`.
 
 ```sh
 oxe-server --engine fitq2 --model "$MODEL" --ctx-size 6144 --ubatch-size 2048 \
@@ -226,8 +226,10 @@ The repeat B runs reported the following host times in ms across both microbatch
 
 At 200 tok/s the entire 4,096-token prompt would need to finish within 20.48 s. Packed projections and BF16 alone occupied 26.72 and 25.23 s. Eliminating all remaining exposed MoE staging time would leave that bottleneck in place. The strict path retains the original BF16 arithmetic and attention. The faster QFloat path remains experimental.
 
-## Final streamed check
+## Streamed checks
 
 With the same 6 GiB hot cache and 15,800 MiB cgroup limit as the initial streamed run, a single cold pass was slower at both lengths. The 1,024-token prompt took 37,766.92 ms (27.11 tok/s, initially 34.78). The 4,096-token prompt took 62,990.14 ms (65.03 tok/s, initially 69.23). Both matched all 12 CPU IDs. Cgroup peak was 10,621,833,216 bytes, swap peak was 0 B, SIGTERM exited 0 and available CMA was 490,336 pages before and after. These two streamed observations were separated by other runs and do not isolate a causal change.
 
 The producer reported 15,130 ms exposed and 1,243 ms concurrent with dispatch over both prompts. Packed projections took 16,871 ms at 1,024 and 25,298 ms at 4,096. The sampling monitor saw about 13.4 and 21.2 GiB of reads over the two request windows including decode. Generating the 12 IDs took another 46.18 and 51.75 seconds respectively, excluded from prefill throughput. Use the resident comparison for this machine when memory allows. The streamed result warrants further investigation.
+
+After the resident ABBA measurements, a follow-up refactored the setup of per-worker readers into a shared helper to accommodate concurrent CPU work on main. The reader change only affects streamed execution. A release rerun with the same streamed settings returned 45.25 tok/s at 1,024 (22,628.35 ms) and 60.97 tok/s at 4,096 (67,184.16 ms). Both cold requests matched 12/12 CPU IDs. The two-PD run reported 457 fused commands, 1,265 expert instances and 660,390 logical rows, with 10,142 ms exposed and 1,168 ms concurrent staging. Cgroup memory peaked at its 16,567,500,800-byte limit with no OOM or swap. SIGTERM exited 0 and the available CMA count was 490,336 pages before and after. The spread across streamed launches precludes a reliable short-prompt speedup claim. Both streamed candidate passes were slower than the original long-prompt control.
