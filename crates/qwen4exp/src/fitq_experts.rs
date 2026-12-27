@@ -127,6 +127,8 @@ pub(super) fn overlap(
 pub struct CpuTeam<'a> {
     pub(super) pool: &'a sched::Pool,
     domains: Vec<Vec<usize>>,
+    #[cfg(feature = "npu-prefill")]
+    pub(super) hybrid_decode: bool,
 }
 pub fn quiet_pool(threads: usize) -> Result<sched::Pool> {
     quiet_pool_with_spin(threads, std::time::Duration::from_millis(2))
@@ -207,11 +209,21 @@ fn reserve_expert(
     true
 }
 impl<'a> CpuTeam<'a> {
+    /// Bind this CPU-only decode pool to strict Hexagon-prefilled KV.
+    /// The pool never borrows staging or submits work to Hexagon.
+    #[cfg(feature = "npu-prefill")]
+    pub fn for_hybrid_decode(mut self) -> Self {
+        self.hybrid_decode = true;
+        self
+    }
+
     #[cfg(all(test, target_arch = "aarch64"))]
     pub(crate) fn for_test(pool: &'a sched::Pool) -> Self {
         Self {
             pool,
             domains: vec![(0..pool.nthreads()).collect()],
+            #[cfg(feature = "npu-prefill")]
+            hybrid_decode: false,
         }
     }
 
@@ -222,6 +234,8 @@ impl<'a> CpuTeam<'a> {
         Ok(Self {
             pool,
             domains: vec![(0..pool.nthreads()).collect()],
+            #[cfg(feature = "npu-prefill")]
+            hybrid_decode: false,
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -239,6 +253,8 @@ impl<'a> CpuTeam<'a> {
         Ok(Self {
             pool,
             domains: groups.into_values().collect(),
+            #[cfg(feature = "npu-prefill")]
+            hybrid_decode: false,
         })
     }
     fn shard(
@@ -471,6 +487,37 @@ impl<'s, 'b> Executor<'s, 'b> {
         }
     }
 
+    /// Strict host FQ6 uses Hexagon scaling order even for tiles in a
+    /// shared CPU group. A shorter host range leaves a tail for the DSP.
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    pub(super) fn ordered_host_columns(&self, p: &Projection<'_>, tokens: usize) -> Option<usize> {
+        let Self::Hybrid(team, _) = self else {
+            return None;
+        };
+        if tokens < 64 || !host_fq6() || !wide_fq6(p, None) {
+            return None;
+        }
+        let n = p.plan.n;
+        // On the eight-core X Plus, offload eight of 64 column tiles
+        // so the remaining 56 partition evenly among Oryon workers.
+        static SPLIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let split = SPLIT.get_or_init(|| match std::env::var("OXE_FITQ_SPLIT_FQ6") {
+            Ok(s) => Some(s == "1"),
+            Err(_) => std::env::var_os("OXE_FITQ_HOST_FQ6").map(|_| false),
+        });
+        let end = match split {
+            Some(true) => n - (n / 4 / 128) * 128,
+            None if tokens == 2048
+                && (p.plan.k, n) == (2048, 8192)
+                && team.pool.nthreads() == 8 =>
+            {
+                n - n / 8
+            }
+            _ => n,
+        };
+        Some(end)
+    }
+
     pub(super) fn team(&self) -> Option<&'s CpuTeam<'b>> {
         match self {
             Self::CpuTeam(t) => Some(t),
@@ -520,9 +567,6 @@ impl<'s, 'b> Executor<'s, 'b> {
             }
         }
         let unit = if p.out_signs.is_some() { 128 } else { 16 };
-        #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
-        let ordered =
-            tokens >= 64 && matches!(self, Self::Hybrid(..)) && host_fq6() && wide_fq6(&p, None);
         let n = p.plan.n;
         let project = |start, rows: &[Activation128], dst: &mut [f32], t| {
             let be = backend(p.plan.code, t);
@@ -534,26 +578,9 @@ impl<'s, 'b> Executor<'s, 'b> {
         };
         if tokens > 16 && n >= 4096 {
             #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
-            if ordered {
+            if let Some(end) = self.ordered_host_columns(&p, tokens) {
                 let Self::Hybrid(team, stage) = self else {
                     unreachable!()
-                };
-                // On the eight-core X Plus, offload eight of 64 column tiles
-                // so the remaining 56 partition evenly among Oryon workers.
-                static SPLIT: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-                let split = SPLIT.get_or_init(|| match std::env::var("OXE_FITQ_SPLIT_FQ6") {
-                    Ok(s) => Some(s == "1"),
-                    Err(_) => std::env::var_os("OXE_FITQ_HOST_FQ6").map(|_| false),
-                });
-                let end = match split {
-                    Some(true) => n - (n / 4 / 128) * 128,
-                    None if tokens == 2048
-                        && (p.plan.k, n) == (2048, 8192)
-                        && team.pool.nthreads() == 8 =>
-                    {
-                        n - n / 8
-                    }
-                    _ => n,
                 };
                 let split = end < n;
                 let team = Some(*team);
@@ -2092,6 +2119,8 @@ fn sharded_experts_preserve_sparse_slots() {
     let team = CpuTeam {
         pool: &pool,
         domains: vec![],
+        #[cfg(feature = "npu-prefill")]
+        hybrid_decode: false,
     };
     for t in [1, 2, 4, 5, 8, 9] {
         let x: Vec<_> = (0..t * 2048)

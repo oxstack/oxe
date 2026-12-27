@@ -97,6 +97,32 @@ enum Op {
     Trim(usize, Vec<u32>),
     Sample(f64, [f64; 3]),
 }
+impl Op {
+    fn is_prefill(&self) -> bool {
+        matches!(self, Self::Prompt | Self::Peer(_))
+    }
+}
+
+#[test]
+fn fitq_only_prompts_use_the_prefill_pool() {
+    assert!(Op::Prompt.is_prefill());
+    assert!(Op::Peer(None).is_prefill());
+    for op in [
+        Op::Decode,
+        Op::Sample(1., [0.; 3]),
+        Op::Greedy(3, 4, vec![]),
+        Op::Linear(vec![1, 2]),
+        Op::Score(3),
+        Op::Verify(vec![]),
+        Op::Trim(0, vec![]),
+        Op::Rewind(0, vec![]),
+        Op::Save,
+        Op::Load(Arc::default()),
+    ] {
+        assert!(!op.is_prefill());
+    }
+}
+
 enum Output {
     Slabs(usize),
     Chats(Vec<FitqChain>),
@@ -652,24 +678,12 @@ impl Native {
             };
             #[cfg(feature = "npu-device")]
             let (sessions, requested) = if matches!(backend, Some("auto" | "device")) {
-                let plan = |n| {
-                    let bytes = oxn::fitq::Staging::pipeline_bytes(n).map_err(io::Error::other)?;
-                    estimate(true, bytes as u64)
-                };
-                if let Ok(value) = std::env::var("OXN_DEVICE_SESSIONS") {
-                    let n = value
-                        .parse()
-                        .map_err(|_| io::Error::other("FITQ expects 1..=4 device sessions"))?;
-                    (n, plan(n)?)
-                } else {
-                    // Keep the single-PD pipeline available under memory pressure.
-                    let pair = plan(2)?;
-                    if pair.total <= budget {
-                        (2, pair)
-                    } else {
-                        (1, plan(1)?)
-                    }
-                }
+                let (sessions, bytes) = oxn::fitq::Staging::pipeline_plan(
+                    std::env::var("OXN_DEVICE_SESSIONS").ok().as_deref(),
+                    budget.saturating_sub(estimate(true, 0)?.total),
+                )
+                .map_err(io::Error::other)?;
+                (sessions, estimate(true, bytes)?)
             } else {
                 (1, estimate(backend.is_some(), 0)?)
             };
@@ -755,7 +769,7 @@ impl Native {
             let room = budget - if gpu || metal { 512 << 20 } else { 0 };
             let head = depth > 0
                 && room - plan.total >= 176 << 20
-                && discover_head(&path, |p| match session.load_discovered_head(p) {
+                && discover_head(&path, metal, |p| match session.load_discovered_head(p) {
                     Ok(()) => true,
                     Err(e) => {
                         eprintln!("FITQ skipping draft head: {e}");
@@ -790,7 +804,6 @@ impl Native {
             let pp = sched::Pool::new(&prefill, spin)?;
             let dt = CpuTeam::new(&dp)?;
             let pt = CpuTeam::new(&pp)?;
-            let cpu = Executor::CpuTeam(&dt);
             let prompt = Executor::CpuTeam(&pt);
             #[cfg(feature = "npu-prefill")]
             if let Some(kind) = backend {
@@ -834,11 +847,12 @@ impl Native {
                             stage
                         };
                         eprintln!("FITQ active prefill backend {kind}");
+                        let dt = dt.for_hybrid_decode();
                         run(
                             requests,
                             replies,
                             &mut session,
-                            cpu,
+                            Executor::CpuTeam(&dt),
                             prompt,
                             Some((&pt, stage)),
                         );
@@ -852,7 +866,7 @@ impl Native {
                 requests,
                 replies,
                 &mut session,
-                cpu,
+                Executor::CpuTeam(&dt),
                 prompt,
                 #[cfg(feature = "npu-prefill")]
                 None,
@@ -957,7 +971,11 @@ impl Native {
 
 // The engine validates the length, magic, payload SHA-256 and lm_head
 // digest before installing any candidate. Bound work in shared directories.
-fn discover_head(dir: &Path, mut load: impl FnMut(&Path) -> bool) -> bool {
+fn discover_head(dir: &Path, metal: bool, mut load: impl FnMut(&Path) -> bool) -> bool {
+    // A CPU sidecar would take precedence over Metal in greedy_proposal.
+    if metal {
+        return false;
+    }
     let regular = |path: &Path| path.symlink_metadata().is_ok_and(|m| m.is_file());
     let canonical = dir.join("lm_head.svd256.fqsv");
     let draft = dir.join("draft.fqsv");
@@ -996,10 +1014,15 @@ fn fitq_head_discovery_stays_in_checkpoint_and_skips_links() {
     fs::write(&outside, []).unwrap();
     symlink(&outside, dir.join("lm_head.svd256.fqsv")).unwrap();
     symlink(&outside, dir.join("other.fqsv")).unwrap();
-    assert!(!discover_head(&dir, |_| panic!("unexpected candidate")));
+    assert!(!discover_head(&dir, false, |_| panic!(
+        "unexpected candidate"
+    )));
     let local = dir.join("draft.fqsv");
     fs::write(&local, []).unwrap();
-    assert!(discover_head(&dir, |p| p == local));
+    assert!(discover_head(&dir, false, |p| p == local));
+    assert!(!discover_head(root.path(), true, |_| panic!(
+        "Metal already supplies proposals"
+    )));
 }
 
 fn run<#[cfg(feature = "npu-prefill")] 'a>(
@@ -1066,8 +1089,7 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                 }
                 retained.clear();
             }
-            let decode = matches!(batch.op, Op::Decode | Op::Sample(..));
-            let prefill = matches!(batch.op, Op::Prompt | Op::Peer(_));
+            let prefill = batch.op.is_prefill();
             let mut execute = |exec: &mut Executor<'_, '_>| -> io::Result<Output> {
                 Ok(match batch.op {
                     Op::Save => {
@@ -1131,12 +1153,12 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                     }
                 })
             };
-            if decode {
+            if !prefill {
                 return execute(&mut cpu);
             }
             #[cfg(feature = "npu-prefill")]
             if let Some(exec) = &mut hybrid {
-                if profile && prefill && tokens.len() >= 64 {
+                if profile && tokens.len() >= 64 {
                     qwen4exp::fitq_engine::take_profile();
                     let result = execute(exec);
                     let ms = qwen4exp::fitq_engine::take_profile().map(|ns| ns / 1_000_000);
@@ -1148,11 +1170,7 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                 }
                 return execute(exec);
             }
-            if prefill {
-                execute(&mut prompt)
-            } else {
-                execute(&mut cpu)
-            }
+            execute(&mut prompt)
         })();
         if replies.send(result).is_err() {
             break;
@@ -2024,6 +2042,74 @@ mod tests {
     };
     use tokenizer::gguf_meta::Meta;
 
+    #[cfg(all(feature = "npu-prefill", target_arch = "aarch64"))]
+    #[test]
+    fn fitq_hybrid_speculation_and_chat_verify_join_the_decode_pool() {
+        use oxn::fitq::{Code, Shape, Staging};
+        let dir = tempfile::tempdir().unwrap();
+        testkit::write(dir.path());
+        for batched in [false, true] {
+            let path = dir.path().to_owned();
+            let (counts, observed) = sync_channel(1);
+            let mut native = Native::launch(64, 128, move |requests, replies| {
+                let model = FitqModel::open(&path, false)?;
+                let views = model.load()?;
+                let mut session = testkit::mtp_session(&views)?;
+                let cpus = sched::online_allowed_cpus();
+                let cores = &cpus[..cpus.len().min(2)];
+                let dp = sched::Pool::new(cores, Duration::ZERO)?;
+                let pp = sched::Pool::new(cores, Duration::ZERO)?;
+                let dt = CpuTeam::new(&dp)?.for_hybrid_decode();
+                let pt = CpuTeam::new(&pp)?;
+                let mut emu = oxn::emu::Emu::new(1 << 20, 1);
+                let stage = Staging::new(
+                    &mut emu,
+                    Shape {
+                        m: 64,
+                        k: 128,
+                        n: 128,
+                        code: Code::Fq6,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                run(
+                    requests,
+                    replies,
+                    &mut session,
+                    Executor::CpuTeam(&dt),
+                    Executor::CpuTeam(&pt),
+                    Some((&pt, stage)),
+                );
+                counts
+                    .send((pp.barrier_episodes(), dp.barrier_episodes()))
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
+            native.prefill(&[1, 2, 3]).unwrap();
+            let state = native.snapshot().unwrap();
+            native.restore(&state).unwrap();
+            // No plain decode in either case, so only the operation under
+            // test can account for joins on the quiet pool.
+            if batched {
+                let mut peer = native.new_chat().unwrap();
+                native.chat_prefill(&mut peer, &[3, 2, 1], true).unwrap();
+                native
+                    .chat_decode(Some(4), [(&mut peer, 5)].into_iter())
+                    .unwrap();
+            } else {
+                native.request(Op::Greedy(3, 4, vec![]), &[4]).unwrap();
+                native.request(Op::Rewind(3, vec![]), &[]).unwrap();
+            }
+            native.stop();
+            let (prompt, decode) = observed.recv().unwrap();
+            assert!(
+                prompt > 0 && decode > 0,
+                "batched={batched} prompt={prompt} decode={decode}"
+            );
+        }
+    }
+
     #[test]
     fn discovered_fqsv_proposes_for_mtp_and_dflash_only() -> io::Result<()> {
         use qwen4exp::fitq_draft::greedy;
@@ -2064,7 +2150,7 @@ mod tests {
                 testkit::mtp_session(&views)?
             };
             let mut tried = 0;
-            assert!(discover_head(root, |p| {
+            assert!(discover_head(root, false, |p| {
                 tried += 1;
                 target.load_discovered_head(p).is_ok()
             }));
@@ -2086,7 +2172,7 @@ mod tests {
         *file.last_mut().unwrap() ^= 1;
         std::fs::write(&alternate, file)?;
         let mut fallback = testkit::mtp_session(&views)?;
-        assert!(!discover_head(root, |p| fallback
+        assert!(!discover_head(root, false, |p| fallback
             .load_discovered_head(p)
             .is_ok()));
         fallback.step(3)?;

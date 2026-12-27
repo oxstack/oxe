@@ -1035,6 +1035,19 @@ impl Staging<'_> {
         }
     }
 
+    /// Select the pipeline after accounting for dense staging and the rest
+    /// of the graph. Only an unset session count may shrink to one PD.
+    pub fn pipeline_plan(requested: Option<&str>, headroom: u64) -> Result<(usize, u64), String> {
+        let sessions = match requested {
+            Some(value) => value
+                .parse()
+                .map_err(|_| "FITQ expects 1..=4 device sessions")?,
+            None if Self::pipeline_bytes(2)? as u64 <= headroom => 2,
+            None => 1,
+        };
+        Ok((sessions, Self::pipeline_bytes(sessions)? as u64))
+    }
+
     /// Borrow two disjoint preparation banks when provisioned. Basic staging
     /// still supports one bank, for small shapes and slot-constrained callers.
     pub fn moe_banks(

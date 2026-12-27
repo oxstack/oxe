@@ -83,6 +83,24 @@ pub(super) fn report(
     total: Option<u64>,
     available: Option<u64>,
 ) -> Result<Value, String> {
+    report_with_sessions(
+        path,
+        target,
+        p,
+        total,
+        available,
+        std::env::var("OXN_DEVICE_SESSIONS").ok().as_deref(),
+    )
+}
+
+fn report_with_sessions(
+    path: &Path,
+    target: &Checkpoint,
+    p: &Parsed,
+    total: Option<u64>,
+    available: Option<u64>,
+    sessions: Option<&str>,
+) -> Result<Value, String> {
     if target.dflash2 {
         return Err("DFlash2 is a companion, not a target".into());
     }
@@ -165,7 +183,9 @@ pub(super) fn report(
         }
         0
     };
-    let ple_cache = target.ple_bytes.min(256 << 20);
+    let ple_cache = target
+        .ple_bytes
+        .min(if p.streamed { 64 << 20 } else { 256 << 20 });
     let draft_bytes = draft.as_ref().map_or(0, |d| d.1);
     let resident = active
         .checked_sub(if p.streamed { target.experts_bytes } else { 0 })
@@ -227,18 +247,9 @@ pub(super) fn report(
                 0
             };
             let teacher = if mtp { 896 * padded + (68 << 20) } else { 0 };
-            let npu = if staging {
-                (209 << 20) + 40960 + if p.streamed { 128 << 20 } else { 0 }
-            } else {
-                0
-            };
             (
                 kv,
-                (2 << 30)
-                    + journal
-                    + teacher
-                    + npu
-                    + (padded - (ctx as u64).next_multiple_of(256)) * kv,
+                (2 << 30) + journal + teacher + (padded - (ctx as u64).next_multiple_of(256)) * kv,
                 "q4_0",
             )
         }
@@ -259,25 +270,40 @@ pub(super) fn report(
         .checked_add(draft_workspace)
         .and_then(|v| v.checked_add(session))
         .ok_or("FITQ workspace overflow")?;
-    let budget = json!({
+    let mut budget = json!({
         "kv_bytes_per_position": kv,
         "scratch_bytes": scratch,
         "mtp_state_bytes": 0,
         "margin_bytes": p.margin.unwrap_or(1 << 30),
     });
-    let required = oxe_supervisor::admission::required(&budget, ctx as u32, resident)
+    let mut required = oxe_supervisor::admission::required(&budget, ctx as u32, resident)
         .map_err(|e| e.to_string())?;
+    let limit = total.into_iter().chain(available).min();
+    if native && family == Qwen && staging {
+        let dense = (209u64 << 20) + 40960 + if p.streamed { 128 << 20 } else { 0 };
+        let headroom = limit.unwrap_or(u64::MAX).saturating_sub(required);
+        let backend = p.npu_prefill.as_deref().unwrap_or("auto");
+        let pipeline = if cfg!(target_os = "linux") && matches!(backend, "device" | "auto") {
+            oxn::fitq::Staging::pipeline_plan(sessions, headroom.saturating_sub(dense))?.1
+        } else {
+            0
+        };
+        // Like the server, streamed auto can fall back to CPU if even the
+        // selected pipeline does not fit. Explicit backends must fit in full.
+        let extra = dense + pipeline;
+        if !(p.streamed && backend == "auto" && extra > headroom) {
+            required = required
+                .checked_add(extra)
+                .ok_or("FITQ workspace overflow")?;
+            budget["scratch_bytes"] = json!(scratch + extra);
+        }
+    }
     let mode = if p.streamed {
         "streamed-experts"
     } else {
         "resident"
     };
-    if let Some(limit) = total
-        .into_iter()
-        .chain(available)
-        .min()
-        .filter(|limit| *limit < required)
-    {
+    if let Some(limit) = limit.filter(|limit| *limit < required) {
         return Err(format!("FITQ {mode} requires {required} bytes, only {limit} available; use --streamed-experts with a bounded --hot-experts-bytes or reduce context"));
     }
     let engine = if native {
@@ -424,7 +450,9 @@ fn recursive_and_hybrid_budgets() {
             npu_prefill: Some(backend.into()),
             ..Default::default()
         };
-        let run = |p: &Parsed| report(Path::new("model"), &target, p, None, None).unwrap();
+        let run = |p: &Parsed| {
+            report_with_sessions(Path::new("model"), &target, p, None, None, Some("2")).unwrap()
+        };
         if cfg!(target_os = "macos") && backend == "device" {
             continue;
         }
@@ -433,7 +461,13 @@ fn recursive_and_hybrid_budgets() {
         {
             0
         } else {
-            (209u64 << 20) + 40960
+            (209u64 << 20)
+                + 40960
+                + if cfg!(target_os = "linux") && backend != "emu" {
+                    oxn::fitq::Staging::pipeline_bytes(2).unwrap() as u64
+                } else {
+                    0
+                }
         };
         let r = run(&p);
         assert_eq!(r["speculative"], true);
@@ -450,7 +484,15 @@ fn recursive_and_hybrid_budgets() {
                 base + journal(depth)
             );
             let required = r["required_bytes"].as_u64().unwrap();
-            assert!(report(Path::new("model"), &target, &p, None, Some(required - 1)).is_err());
+            assert!(report_with_sessions(
+                Path::new("model"),
+                &target,
+                &p,
+                None,
+                Some(required - 1),
+                Some("2")
+            )
+            .is_err());
         }
         p.draft_n_max = None;
         p.spec_mtp = Some(false);
@@ -462,6 +504,71 @@ fn recursive_and_hybrid_budgets() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fitq2_pipeline_admission() {
+    use oxn::fitq::Staging;
+    let target = Checkpoint {
+        architecture: "qwen4_moe".into(),
+        format: "fitq2".into(),
+        disk_bytes: 12 << 30,
+        experts_bytes: 8 << 30,
+        ple_bytes: 1 << 30,
+        ..Default::default()
+    };
+    for streamed in [false, true] {
+        let run = |backend: &str, sessions: Option<&str>, available| {
+            let p = Parsed {
+                streamed,
+                ctx: Some(4096),
+                session_ram: Some(0),
+                npu_prefill: Some(backend.into()),
+                ..Default::default()
+            };
+            report_with_sessions(Path::new("model"), &target, &p, None, available, sessions)
+        };
+        let cpu = run("off", Some("invalid"), None).unwrap();
+        let emu = run("emu", Some("invalid"), None).unwrap();
+        let base = emu["required_bytes"].as_u64().unwrap();
+        let scratch = (2u64 << 30) + (209 << 20) + 40960 + if streamed { 128 << 20 } else { 0 };
+        assert_eq!(emu["limits"]["allocation_budget"]["scratch_bytes"], scratch);
+        assert_eq!(
+            emu["model"]["ple_cache_bytes"],
+            if streamed { 64 << 20 } else { 256 << 20 }
+        );
+        let required = |n| base + Staging::pipeline_bytes(n).unwrap() as u64;
+        for backend in ["auto", "device"] {
+            for n in [1, 2, 4] {
+                let plan = run(backend, Some(&n.to_string()), Some(required(n))).unwrap();
+                assert_eq!(plan["required_bytes"], required(n));
+                assert_eq!(
+                    plan["limits"]["allocation_budget"]["scratch_bytes"],
+                    scratch + Staging::pipeline_bytes(n).unwrap() as u64
+                );
+            }
+            for invalid in ["0", "5", "bogus"] {
+                assert!(run(backend, Some(invalid), None).is_err());
+            }
+            assert_eq!(
+                run(backend, None, Some(required(2))).unwrap()["required_bytes"],
+                required(2)
+            );
+            assert_eq!(
+                run(backend, None, Some(required(2) - 1)).unwrap()["required_bytes"],
+                required(1)
+            );
+            let short = run(backend, None, Some(required(1) - 1));
+            if streamed && backend == "auto" {
+                assert_eq!(short.unwrap()["required_bytes"], cpu["required_bytes"]);
+            } else {
+                assert!(short.is_err());
+            }
+        }
+        assert!(run("device", Some("4"), Some(required(4) - 1)).is_err());
+    }
+}
+
 #[test]
 fn resident_and_streamed_tiers() {
     let gib = 1u64 << 30;
@@ -489,14 +596,15 @@ fn resident_and_streamed_tiers() {
         assert!(run(&p, 16).unwrap_err().contains("--streamed-experts"));
         p.streamed = true;
         let streamed = run(&p, 16).unwrap();
+        assert_eq!(streamed["model"]["ple_cache_bytes"], 64 << 20);
         assert_eq!(
             streamed["model"]["resident_weight_bytes"],
-            active - 8 * gib + (256 << 20)
+            active - 8 * gib + (64 << 20)
         );
         let required = streamed["required_bytes"].as_u64().unwrap();
         assert_eq!(
             required,
-            active - 8 * gib + (256 << 20) + (256 << 20) + 3 * gib + ctx as u64 * (2048 + 11520)
+            active - 8 * gib + (64 << 20) + (256 << 20) + 3 * gib + ctx as u64 * (2048 + 11520)
         );
         assert!(report(
             Path::new("target"),
