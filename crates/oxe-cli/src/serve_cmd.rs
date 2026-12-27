@@ -3284,6 +3284,7 @@ impl Host {
             "platform":std::env::consts::OS,"silicon":silicon(),"available_memory_bytes":available,"total_memory_bytes":total,
             "active_model":audio_active.as_deref().or_else(||resident.filter(|_|sleeping.is_none())),"audio_active":audio_active,"hibernated_models":hibernated,
             "active_requests":active,"max_concurrent":limit,"throughput":engine.throughput,"active_backend":engine.active_backend,
+            "expert_slots_per_layer":engine.expert_slots_per_layer,"experts_per_layer":engine.experts_per_layer,
             "busy":active>0 || self.gate.active()>0 || server::http::admissions()>0,
             "model_limits":limits,"queued_requests":self.cfg.max_waiters - self.waiters.available_permits(),
             "oxe_hints":{"protocol_version":1,"prefill_only":!text.is_empty(),"cache_warming":!text.is_empty(),"hint_clear":!text.is_empty(),
@@ -4160,10 +4161,10 @@ impl Host {
         let reply = serde_json::from_str::<Value>(&text).unwrap_or_default();
         let ok = reply["status"] == "ok";
         let sample = pid.filter(|_| ok).map(|pid| {
-            let mut info = serde_json::from_value::<oxe_control::status::EngineTelemetry>(reply)
-                .unwrap_or_default();
+            let info = child_engine_telemetry(reply);
             #[cfg(target_os = "linux")]
-            {
+            let info = {
+                let mut info = info;
                 // Missing VmSwap is unknown, never a measured zero.
                 info.process_swap_bytes = std::fs::read_to_string(format!("/proc/{pid}/status"))
                     .ok()
@@ -4178,8 +4179,8 @@ impl Host {
                                 .checked_mul(1024)
                         })
                     });
-            }
-            info.active_backend = info.active_backend.filter(|name| !name.trim().is_empty());
+                info
+            };
             (pid, info)
         });
         *self
@@ -6266,6 +6267,41 @@ margin_bytes = 1
             }
         ));
         assert!(!audio_fits(32 * gib, u64::MAX, sample(), u64::MAX, 1));
+    }
+}
+
+fn child_engine_telemetry(reply: Value) -> oxe_control::status::EngineTelemetry {
+    let backend = [
+        &reply["active_backend"],
+        &reply["throughput"]["silicon"]["active_backend"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .map(str::trim)
+    .find(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
+    .map(str::to_owned);
+    let mut info =
+        serde_json::from_value::<oxe_control::status::EngineTelemetry>(reply).unwrap_or_default();
+    info.active_backend = backend;
+    info
+}
+
+#[test]
+fn child_backend_uses_silicon_when_top_level_is_missing() {
+    for (top, expected) in [
+        (Value::Null, "CPU"),
+        (json!(" "), "CPU"),
+        (json!("Metal"), "Metal"),
+    ] {
+        let mut throughput = json!(oxe_control::status::ThroughputTelemetry::default());
+        throughput["silicon"] = json!({"active_backend":"CPU"});
+        let info = child_engine_telemetry(json!({"active_backend":top, "throughput":throughput,
+            "expert_slots_per_layer":4, "experts_per_layer":256}));
+        assert_eq!(info.active_backend.as_deref(), Some(expected));
+        assert_eq!(
+            (info.expert_slots_per_layer, info.experts_per_layer),
+            (Some(4), Some(256))
+        );
     }
 }
 

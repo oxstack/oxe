@@ -3468,6 +3468,43 @@ fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chu
     tokens.chunks(graph_width(npu, strict_w4a8))
 }
 
+// A live DFlash2 history is sufficient even without a recursive MTP head.
+fn live_sam_preempts_tool(
+    sam: &model::dflash::SuffixAutomaton,
+    pos: usize,
+    anchor: u32,
+    cap: usize,
+    out: &mut Vec<u32>,
+) -> bool {
+    cap >= 4 && sam.len() == pos && sam.try_draft(anchor, 8, 4, cap, out)
+}
+
+type ExpertMonitorSlot =
+    std::sync::Arc<arc_swap::ArcSwapOption<qwen4exp::qwen4_experts::ExpertMonitor>>;
+
+fn expert_probe(slot: ExpertMonitorSlot) -> crate::engine::HardwareProbe {
+    use oxe_control::status::{ExpertResidency, MoeCoverage};
+    Box::new(move |runtime| {
+        let Some(monitor) = slot.load_full() else {
+            runtime.experts = None;
+            runtime.moe = None;
+            return;
+        };
+        let (resident, all_warm, layers) = monitor.residency();
+        let w4a8_layers = monitor.w4a8_layers();
+        runtime.experts = Some(ExpertResidency {
+            resident,
+            total: qwen4exp::qwen4_experts::EXPERTS,
+            all_warm,
+            layers,
+        });
+        runtime.moe = Some(MoeCoverage {
+            w4a8_layers,
+            native_cpu_layers: layers.saturating_sub(w4a8_layers),
+        });
+    })
+}
+
 pub struct Qwen4Engine {
     #[cfg(target_os = "linux")]
     _compute: sched::ComputeReservation,
@@ -3480,6 +3517,7 @@ pub struct Qwen4Engine {
     segmented: bool,
     hot: crate::hot_session::HotSessionPool<Qwen4Snapshot>,
     ladder: TurnLadder,
+    expert_monitor: ExpertMonitorSlot,
     _experts: Option<Box<qwen4exp::qwen4_experts::Qwen4Experts>>,
     #[cfg(feature = "flash-npu")]
     _npu: Option<Box<qwen4exp::npu_prefill::Qwen4NpuPrefill>>,
@@ -4588,6 +4626,9 @@ impl Qwen4Engine {
                 budget,
                 ..Default::default()
             },
+            expert_monitor: std::sync::Arc::new(arc_swap::ArcSwapOption::from(
+                experts.as_ref().map(|e| e.monitor()),
+            )),
             _experts: experts,
             #[cfg(feature = "flash-npu")]
             _npu: npu,
@@ -8649,6 +8690,7 @@ impl Qwen4Engine {
         #[cfg(feature = "flash-npu")]
         crate::routing::w4a8_coverage(None);
         // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
+        self.expert_monitor.store(None);
         if let Some(mut exp) = self._experts.take() {
             exp.stop_prewarm();
             // SAFETY: clearing verify drop handles and NPU raw pointer before dropping.
@@ -8678,22 +8720,7 @@ impl Qwen4Engine {
 
 impl Engine for Qwen4Engine {
     fn hardware_probe(&self) -> Option<crate::engine::HardwareProbe> {
-        use oxe_control::status::{ExpertResidency, MoeCoverage};
-        let monitor = self._experts.as_ref()?.monitor();
-        Some(Box::new(move |runtime| {
-            let (resident, all_warm, layers) = monitor.residency();
-            let w4a8_layers = monitor.w4a8_layers();
-            runtime.experts = Some(ExpertResidency {
-                resident,
-                total: qwen4exp::qwen4_experts::EXPERTS,
-                all_warm,
-                layers,
-            });
-            runtime.moe = Some(MoeCoverage {
-                w4a8_layers,
-                native_cpu_layers: layers.saturating_sub(w4a8_layers),
-            });
-        }))
+        Some(expert_probe(self.expert_monitor.clone()))
     }
 
     fn swap_draft_round(&mut self, round: &mut Option<Box<crate::series::Round>>) {
@@ -8981,6 +9008,8 @@ impl Engine for Qwen4Engine {
             // SAFETY: still asleep, no graph users, including after a partial replay.
             unsafe { self._model.discard_dense() };
         })?;
+        self.expert_monitor
+            .store(self._experts.as_ref().map(|e| e.monitor()));
         self.sleeping = false;
         eprintln!(
             "qwen4: wake_ms={:.2} dense_restore_ms={dense_ms:.2}",
@@ -9360,14 +9389,17 @@ impl Engine for Qwen4Engine {
     fn prefer_live_sam(&mut self, anchor: u32, cap: usize) -> bool {
         // Only defer a ToolSam block for a direct, unconditional live bypass.
         // Re-run normal copy selection so all verification and rewind rules apply.
-        if cap < 4 || self.pending_history || !self.mtp.as_ref().is_some_and(|m| m.synced) {
-            return false;
-        }
-        self.dflash2.as_mut().is_some_and(|df| {
-            df.sam_enabled
-                && df.sam.len() == self.ctx.pos()
-                && df.sam.try_draft(anchor, 8, 4, cap, &mut df.sam_draft_buf)
-        })
+        !self.pending_history
+            && self.dflash2.as_mut().is_some_and(|df| {
+                df.sam_enabled
+                    && live_sam_preempts_tool(
+                        &df.sam,
+                        self.ctx.pos(),
+                        anchor,
+                        cap,
+                        &mut df.sam_draft_buf,
+                    )
+            })
     }
     fn linear_draft_limit(&self) -> usize {
         let rows = if self.dflash2.is_some() { 25 } else { 16 };
@@ -10332,6 +10364,44 @@ fn rust_guard_covers_signatures_and_checked_edits() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dflash_live_history_preempts_tools_without_mtp() {
+        let mut sam = model::dflash::SuffixAutomaton::new();
+        let span: Vec<_> = (1..=20).collect();
+        sam.extend_slice(&span);
+        sam.extend_slice(&span[..7]);
+        let mut draft = Vec::new();
+        assert!(!live_sam_preempts_tool(
+            &sam,
+            sam.len() - 1,
+            8,
+            5,
+            &mut draft
+        ));
+        assert!(!live_sam_preempts_tool(&sam, sam.len(), 8, 3, &mut draft));
+        assert!(live_sam_preempts_tool(&sam, sam.len(), 8, 5, &mut draft));
+        assert_eq!(draft, [9, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn expert_probe_follows_hibernate_and_wake() {
+        use std::sync::Arc;
+        let slot = ExpertMonitorSlot::default();
+        let probe = expert_probe(slot.clone());
+        let mut runtime = oxe_control::status::RuntimeTelemetry::default();
+        for _ in 0..2 {
+            let monitor = Arc::default();
+            let previous = Arc::downgrade(&monitor);
+            slot.store(Some(monitor));
+            probe(&mut runtime);
+            assert!(runtime.experts.is_some() && runtime.moe.is_some());
+            slot.store(None);
+            assert!(previous.upgrade().is_none());
+            probe(&mut runtime);
+            assert!(runtime.experts.is_none() && runtime.moe.is_none());
+        }
+    }
 
     #[test]
     fn qwen4_sidecars_for_fast_and_turbo_decode() {

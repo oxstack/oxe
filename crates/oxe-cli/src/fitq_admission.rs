@@ -344,6 +344,7 @@ pub(super) fn report(
         },
         "residency_mode": mode,
         "required_bytes": required,
+        "mtp": mtp,
         "speculative": mtp || draft.is_some(),
         "arguments": arguments,
         "warnings": [],
@@ -491,4 +492,116 @@ fn resident_and_streamed_tiers() {
         p.hot = Some(7 * gib);
         assert!(run(&p, 16).is_err());
     }
+}
+
+#[test]
+fn packed_qwen_resident_admission() -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let input = tmp.path().join("model.safetensors");
+    let out = tmp.path().join("packed");
+    let table = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight";
+    let expert = "model.language_model.layers.0.mlp.experts.0.up_proj.weight";
+    let head = "mtp.fc_hidden.weight";
+    let mtp_expert = "mtp.layers.0.mlp.experts.0.down_proj.weight";
+    let mut metadata = json!({
+        (table): {"dtype":"F8_E4M3","shape":[1,128],"data_offsets":[0,128]}
+    });
+    let mut body = vec![0; 128];
+    for (name, n) in [(expert, 128), (head, 1), (mtp_expert, 128)] {
+        let start = body.len();
+        for i in 0..n * 128 {
+            body.extend(((i % 251) as f32 - 125.).to_le_bytes());
+        }
+        metadata[name] = json!({"dtype":"F32","shape":[n,128],"data_offsets":[start,body.len()]});
+    }
+    let header = serde_json::to_vec(&metadata)?;
+    fs::write(
+        &input,
+        [&(header.len() as u64).to_le_bytes()[..], &header, &body].concat(),
+    )?;
+    fs::write(
+        tmp.path().join("config.json"),
+        br#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048,"num_hidden_layers":40}}"#,
+    )?;
+    let pack = |profile: &str| {
+        crate::fitq_cmd::run(&[
+            input.to_str().unwrap().into(),
+            "--out".into(),
+            out.to_str().unwrap().into(),
+            "--profile".into(),
+            profile.into(),
+        ])
+    };
+    for profile in ["fast", "turbo"] {
+        assert!(pack(profile)
+            .unwrap_err()
+            .to_string()
+            .contains("resident-32g"));
+        assert!(!out.exists());
+    }
+    pack("resident-32g-3.5")?;
+    let folder = fitq::container_v2::Folder::open(&out)?;
+    let root = folder.manifest();
+    for (name, group, role) in [
+        (table, "tables", "table"),
+        (expert, "experts", "expert"),
+        (head, "mtp", "native"),
+        (mtp_expert, "mtp", "expert"),
+    ] {
+        assert_eq!(
+            root["meta"]["shards"][folder.shard_for(name).unwrap()]["group"],
+            group
+        );
+        assert_eq!(root["tensors"][name]["role"], role);
+    }
+    assert_eq!(root["tensors"][expert]["sign_in"], "L0.in.experts.k128");
+    assert_eq!(root["tensors"][mtp_expert]["sign_in"], "L40.in.mtp.k128");
+    assert_eq!(root["tensors"][expert]["rot_out"], 128);
+    let check = || -> Result<Checkpoint, Box<dyn std::error::Error>> {
+        let target = inspect(&out)?.unwrap();
+        assert!(target.ple_bytes > 0 && target.mtp_bytes > 0 && target.experts_bytes > 0);
+        let ram = 32 << 30;
+        let r = report(&out, &target, &Parsed::default(), Some(ram), Some(ram))?;
+        assert_eq!(r["residency_mode"], "resident");
+        assert_eq!(
+            r["model"]["active_bytes"],
+            target.disk_bytes - target.ple_bytes
+        );
+        assert_eq!(r["model"]["mtp_bytes"], target.mtp_bytes);
+        assert!(r["required_bytes"].as_u64().unwrap() <= ram);
+        assert_eq!(r["mtp"], true);
+        assert!(r["arguments"]
+            .as_array()
+            .unwrap()
+            .windows(2)
+            .any(|v| v == ["--spec-type", "mtp"]));
+        Ok(target)
+    };
+    let target = check()?;
+
+    // Re-sign the same payload with legacy groups, including a head in
+    // the expert bank. Its bytes must only be charged to MTP once.
+    let path = out.join(MANIFEST);
+    let legacy = fs::read_to_string(&path)?
+        .replace(r#""group":"tables""#, r#""group":"table""#)
+        .replace(r#""group":"experts""#, r#""group":"expert""#)
+        .replace(r#""group":"mtp""#, r#""group":"expert""#)
+        .replace(root["meta"]["signature"].as_str().unwrap(), &"0".repeat(64));
+    let signature = format!("{:x}", Sha256::digest(&legacy));
+    fs::write(path, legacy.replacen(&"0".repeat(64), &signature, 1))?;
+    let old = check()?;
+    assert_eq!(old.ple_bytes, target.ple_bytes);
+    assert_eq!(
+        old.experts_bytes + old.mtp_bytes,
+        target.experts_bytes + target.mtp_bytes
+    );
+    assert_eq!(
+        old.mtp_bytes,
+        (folder.tensor_bytes(head)?
+            + folder.tensor_bytes(mtp_expert)?
+            + folder.tensor_bytes("L40.in.mtp.k128")?) as u64
+    );
+    Ok(())
 }

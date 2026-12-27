@@ -245,10 +245,21 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
             let _ = first.done_tx.send(result);
             continue;
         }
-        let Ok(Some(slot)) = admit_primary_slot(st, w, first, &mut ForkGroup::default()) else {
+        let Ok(Some(mut slot)) = admit_primary_slot(st, w, first, &mut ForkGroup::default()) else {
             continue;
         };
+        if slot.greedy_spec_ok()
+            && (slot.gp.tool_escape_sam || slot.gp.tool_templates.is_some())
+            && w.engine.spec_max_depth() > 0
+            && w.engine.linear_capable()
+        {
+            let mut tool = crate::tool_sam::ToolSam::new(&st.tok, &slot.prompt, &slot.gp);
+            // Primary admission already emitted the first target winner.
+            tool.commit(&st.tok, slot.tokens[0]);
+            slot.tool_sam = Some(Box::new(tool));
+        }
         let mut primary = Some(slot);
+        let mut solo_greedy = false;
         let pass = w.engine.chat_pass_width();
         let mut reset_primary = false;
         let mut peers: Vec<(ActiveSlot, E::Chat)> = Vec::new();
@@ -392,7 +403,18 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 finish(slot, Err(GenError::Cancelled));
             }
             let _batch = crate::telemetry::batch(peers.len() + usize::from(primary.is_some()));
-            let result = if peers.is_empty() && (!reset_primary || primary.is_none()) {
+            // Strict greedy shortcuts belong only to the solo primary. A
+            // packed tick can include sampled peers requiring complete rows.
+            let solo = peers.is_empty() && (!reset_primary || primary.is_none());
+            let greedy = solo
+                && primary
+                    .as_ref()
+                    .is_some_and(|s| s.gp.sampling.temperature == 0.);
+            if greedy != solo_greedy {
+                w.engine.set_greedy_request(greedy, FastMode::Strict);
+                solo_greedy = greedy;
+            }
+            let result = if solo {
                 let Some(slot) = primary.as_mut() else {
                     continue;
                 };
@@ -590,6 +612,9 @@ pub(super) fn drive<E: BatchEngine>(st: &State<E>, w: &mut Worker<E>) {
                 blocked = false;
             }
         }
+        if solo_greedy {
+            w.engine.set_greedy_request(false, FastMode::Strict);
+        }
     }
 }
 
@@ -665,6 +690,126 @@ mod tests {
                 None => Ok(&[]),
             }
         }
+    }
+
+    impl BatchEngine for crate::tool_sam::tests::Target {
+        type Chat = Peer;
+        fn continuous_cpu(&self) -> bool {
+            true
+        }
+        fn chat_fits(&self, _: usize, _: usize, _: usize) -> bool {
+            true
+        }
+        fn fork_chats(&self, _: usize, _: usize) -> EngineResult<Vec<Peer>> {
+            unreachable!()
+        }
+        fn new_chat(&self) -> EngineResult<Peer> {
+            self.inner.new_chat()
+        }
+        fn chat_prefill(&self, chat: &mut Peer, t: &[u32], last: bool) -> EngineResult<()> {
+            self.inner.chat_prefill(chat, t, last)
+        }
+        fn chat_decode<'a>(
+            &mut self,
+            primary: Option<u32>,
+            peers: impl Iterator<Item = (&'a mut Peer, u32)>,
+        ) -> EngineResult<&[f32]> {
+            assert!(!self.inner.greedy);
+            self.inner.chat_decode(primary, peers)
+        }
+    }
+
+    #[test]
+    fn strict_solo_tool_verification_survives_a_joining_peer() {
+        use crate::tool_sam::tests::{schema, target};
+        let tok = crate::tests_hotfix::synthetic_tokenizer();
+        let script = tok.encode(
+            r#"<tool_call>
+{"name":"Editor","arguments":{"file_path":"foo.rs","old_string":"hi"}}"#,
+            false,
+            false,
+        );
+        let engine = target(StubEngine::new(
+            512,
+            tok.n_vocab(),
+            tok.eos.unwrap(),
+            script.clone(),
+        ));
+        let cfg = Config {
+            model_name: "fixture".into(),
+            fast_alias: None,
+            model_path: String::new(),
+            chat_opts: Default::default(),
+            fingerprint: "fixture".into(),
+            slots: false,
+            idle_reprefill: false,
+            engine_status: None,
+        };
+        let st = Arc::new(State::new(cfg, tok, Worker::new(engine, 8)).unwrap());
+        st.batch.set_max_seqs(2);
+        let mut gp = schema();
+        gp.sampling.repetition_penalty = 1.;
+        let (done_tx, primary) = std::sync::mpsc::sync_channel(1);
+        let (peer_tx, peer) = std::sync::mpsc::sync_channel(1);
+        let mut join = Some(PendingReq {
+            lease: None,
+            hashes: None,
+            prompt: vec![2; 3],
+            gp: GenParams {
+                n_predict: 3,
+                spec_depth: Some(0),
+                ..gp.clone()
+            },
+            queued: Instant::now(),
+            on_partial: Box::new(|_| true),
+            done_tx: peer_tx,
+        });
+        let queue = st.clone();
+        let before = crate::telemetry::snapshot()
+            .runtime
+            .unwrap()
+            .cascade
+            .unwrap_or_default()
+            .tool_sam
+            .unwrap_or_default();
+        st.batch.q.lock().unwrap().pending.push_back(PendingReq {
+            lease: None,
+            hashes: None,
+            prompt: st.tok.encode("edit", false, false),
+            gp,
+            queued: Instant::now(),
+            on_partial: Box::new(move |p| {
+                if p.n_decoded >= 32 {
+                    if let Some(req) = join.take() {
+                        queue.batch.q.lock().unwrap().pending.push_back(req);
+                        queue.batch.pending_count.fetch_add(1, Release);
+                    }
+                }
+                true
+            }),
+            done_tx,
+        });
+        st.batch.pending_count.store(1, Release);
+        let mut w = st.lock_worker();
+        drive(&st, &mut w);
+        let result = primary.try_recv().unwrap().unwrap();
+        assert_eq!(
+            result.tokens.strip_suffix(&[st.tok.eos.unwrap()]),
+            Some(script.as_slice())
+        );
+        assert_eq!(peer.try_recv().unwrap().unwrap().tokens, [8, 9, 10]);
+        assert_eq!(st.batch.peak_active.load(Ordering::Relaxed), 2);
+        assert!(!w.engine.inner.greedy);
+        assert!(w.engine.accepted > 10 && w.engine.rejected > 0);
+        let after = crate::telemetry::snapshot()
+            .runtime
+            .unwrap()
+            .cascade
+            .unwrap()
+            .tool_sam
+            .unwrap();
+        assert_eq!(after.accepted - before.accepted, w.engine.accepted as u64);
+        assert!(after.proposed - before.proposed > after.accepted - before.accepted);
     }
 
     fn hash(row: &[f32]) -> [u8; 32] {

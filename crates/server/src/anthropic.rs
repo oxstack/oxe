@@ -604,6 +604,12 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
         stream,
         history,
     } = prepare_marked(&st, body, session, tenant, mode)?;
+    let timing = gp.request_timing.clone();
+    let note_call = move |msg: &chat::ChatMsg| {
+        if let Some(request) = timing.as_ref().filter(|_| !msg.tool_calls.is_empty()) {
+            request.note_tool_call();
+        }
+    };
     let missing = move |msg: &chat::ChatMsg, stop| {
         (require_call && crate::api::finish_reason(stop, !msg.tool_calls.is_empty()) == "stop")
             || named_tool
@@ -618,7 +624,10 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
         return Some(
             match crate::http::run_structured_blocking(st.clone(), work, prompt, gp, |_| true).await
             {
-                Ok(r) => match parser.feed(&r.text, true) {
+                Ok(r) => match parser
+                    .feed(&r.text, true)
+                    .inspect(|_| note_call(parser.msg()))
+                {
                     Ok(_) if missing(parser.msg(), r.stop) => {
                         Reply::Json(500, error(500, MISSING_CALL))
                     }
@@ -665,6 +674,7 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
     tokio::spawn(async move {
         let state = Arc::new(std::sync::Mutex::new((parser, Stream::default(), 0usize)));
         let partial = state.clone();
+        let note_delta = note_call.clone();
         let sender = tx.clone();
         let mut job = std::pin::pin!(crate::http::run_structured_blocking(
             st.clone(),
@@ -675,7 +685,10 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
                 let mut guard = partial.lock().unwrap();
                 let (parser, stream, fed) = &mut *guard;
                 *fed += p.text.len();
-                match parser.feed(&p.text, false) {
+                match parser
+                    .feed(&p.text, false)
+                    .inspect(|_| note_delta(parser.msg()))
+                {
                     Ok(ds) => ds
                         .iter()
                         .all(|d| crate::service::send_frame(&sender, stream.delta(d), stall)),
@@ -697,7 +710,10 @@ pub(crate) async fn cached<E: crate::engine::Engine>(
             Ok(r) => {
                 let mut guard = state.lock().unwrap();
                 let (parser, stream, fed) = &mut *guard;
-                match parser.feed(r.text.get(*fed..).unwrap_or_default(), true) {
+                match parser
+                    .feed(r.text.get(*fed..).unwrap_or_default(), true)
+                    .inspect(|_| note_call(parser.msg()))
+                {
                     Ok(_) if missing(parser.msg(), r.stop) => stream_error(MISSING_CALL),
                     Ok(ds) => {
                         history.record(&st, &kept, parser.msg(), &r, *fed == r.text.len());
@@ -1040,6 +1056,44 @@ mod tests {
             for key in ["temperature", "top_p", "top_k"] {
                 assert_eq!(c[key], b[key]);
             }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cached_first_tool_call_is_recorded_once() {
+        let script = "<tool_call>\n<function=lookup>\n<parameter=key>\nvalue\n</parameter>\n</function>\n</tool_call>";
+        for stream in [false, true] {
+            let st = srv(false, &[script], None);
+            let body = json!({"model":"synth","temperature":0,"max_tokens":256,"stream":stream,
+                "system":[{"type":"text","text":"static","cache_control":{"type":"ephemeral"}}],
+                "tools":[{"name":"lookup","input_schema":{"type":"object","properties":{"key":{"type":"string"}}}}],
+                "messages":[{"role":"user","content":"hi"}]});
+            let before = crate::telemetry::tool_observations();
+            let response = cached(
+                st,
+                &serde_json::to_vec(&body).unwrap(),
+                None,
+                Tenant::LocalLoopback,
+                None,
+            )
+            .await;
+            match response {
+                Some(Reply::Json(200, message)) if !stream => {
+                    assert_eq!(message["stop_reason"], "tool_use")
+                }
+                Some(Reply::Stream(mut rx)) if stream => {
+                    let mut seen = false;
+                    while let Some(event) = rx.recv().await {
+                        if event.contains("tool_use") {
+                            seen = true;
+                            assert_eq!(crate::telemetry::tool_observations(), before + 1);
+                        }
+                    }
+                    assert!(seen);
+                }
+                _ => panic!("cached tool request failed"),
+            }
+            assert_eq!(crate::telemetry::tool_observations(), before + 1);
         }
     }
 
