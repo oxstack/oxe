@@ -21,11 +21,19 @@ impl Budget {
     pub(crate) fn routed_only(self) -> bool {
         matches!(self, Self::Resident(_))
     }
+    /// The high-quality resident presets have a hard Fq3p5 floor.
+    pub(crate) fn resident_codes(self) -> Option<&'static [CodeId]> {
+        match self {
+            Self::Resident(3.5) => Some(&CodeId::PACK[..2]),
+            Self::Resident(3.75) => Some(&CodeId::PACK),
+            _ => None,
+        }
+    }
     pub(crate) fn limit(self, weights: usize) -> Result<usize> {
         match self {
             Self::Mixed(x) | Self::Resident(x) => mixed_bytes(weights, x),
             Self::Bpw(x) | Self::JointBpw(x, _) => {
-                if (3.0..=3.5).contains(&x) {
+                if (3.0..=4.5).contains(&x) {
                     return mixed_bytes(weights, x);
                 }
                 floor_bytes(x * weights as f64 / 8.)
@@ -41,11 +49,11 @@ fn floor_bytes(bytes: f64) -> Result<usize> {
 }
 
 /// Floor the decimal rate once, without passing the weight count through
-/// f64. In [3, 3.5] the shortest round-trip decimal has at most 17 digits,
+/// f64. In [3, 4.5] the shortest round-trip decimal has at most 17 digits,
 /// so its product with a 64-bit count fits u128.
 pub fn mixed_bytes(weights: usize, bpw: f64) -> Result<usize> {
-    if !(3.0..=3.5).contains(&bpw) {
-        return Err(std::io::Error::other("target bpw must be 3.0..3.5"));
+    if !(3.0..=4.5).contains(&bpw) {
+        return Err(std::io::Error::other("target bpw must be 3.0..4.5"));
     }
     let decimal = bpw.to_string();
     let digits = decimal.split_once('.').map_or(0, |(_, f)| f.len());
@@ -127,7 +135,6 @@ impl Plan {
             _ => 1.,
         };
         let limit = budget.limit(self.weights)?;
-        self.byte_limit = limit;
         self.budget = Some(budget);
         // The resident preset uses layer-local tables for native Qwen4.
         let group = |name: &str, layer| sign_layer(budget, name, layer);
@@ -153,6 +160,22 @@ impl Plan {
                 prev = Some(key);
             }
         }
+        // The 3.5 preset is a nominal stream rate. Even all-Fq3p5 needs
+        // extra bytes for row scales and signs. Narrow test matrices may
+        // also hit this floor at 3.75. Never grant slack for promotions
+        // beyond the requested payload rate. Explicit targets stay strict.
+        let limit = if let Some(codes) = budget.resident_codes() {
+            check(self.ladders.iter().all(|(_, _, _, ladder)| {
+                ladder
+                    .iter()
+                    .all(|(_, _, code)| code.is_some_and(|id| codes.contains(&id)))
+                    && ladder.iter().any(|v| v.2 == Some(CodeId::Fq3p5))
+            }))?;
+            limit.max(minimum)
+        } else {
+            limit
+        };
+        self.byte_limit = limit;
         if minimum > limit {
             return Err(std::io::Error::other(format!(
                 "RCO requires at least {minimum} payload bytes (budget {limit})"
@@ -160,12 +183,7 @@ impl Plan {
         }
         // Thousands of independently routed matrices can exhaust the
         // exact frontier. Bound memory to one pending upgrade per tensor.
-        if self.ladders.len() > 1024
-            && self
-                .ladders
-                .iter()
-                .any(|l| l.3.iter().any(|v| v.2 == Some(CodeId::Fq2)))
-        {
+        if self.ladders.len() > 1024 {
             return self.upgrade(limit - minimum, last, draft_weight);
         }
         // Group by input width so one extra bit tracks shared sign storage.
@@ -297,6 +315,11 @@ impl Plan {
         }
         if let Budget::JointGib(_, w) | Budget::JointBpw(_, w) = budget {
             meta["draft_weight"] = json!(w);
+        }
+        if budget.resident_codes().is_some() {
+            let target = budget.limit(charged)?;
+            meta["nominal_bytes"] = json!(target);
+            meta["floor_overhead_bytes"] = json!(self.byte_limit - target);
         }
         meta["limit_bytes"] = json!(self.byte_limit);
         meta["budgeted_bytes"] = json!(used);
@@ -536,7 +559,7 @@ fn reject_bad_distortion_before_charging_weights() {
 
 #[test]
 fn mixed_overflow_and_full_routed_bank() {
-    for bad in [f64::NAN, f64::INFINITY, -1., 2.999, 3.5001] {
+    for bad in [f64::NAN, f64::INFINITY, -1., 2.999, 4.5001] {
         assert!(mixed_bytes(usize::MAX, bad).is_err());
     }
     assert_eq!(
@@ -556,13 +579,16 @@ fn mixed_overflow_and_full_routed_bank() {
     .unwrap();
     assert!(p.add("b", 0, 128, 1, vec![(1, 0., None)]).is_err());
     assert!(p.solve(Budget::Mixed(3.5)).is_err());
-    for bpw in [3., 3.5] {
+    for bpw in [3., 3.5, 3.75] {
+        let budget = Budget::Resident(bpw);
         let mut p = Plan::default();
         for i in 0..30720 {
             let layer = i / 768;
             let name = format!("model.language_model.layers.{layer}.mlp.experts.{i}");
             let (n, k) = if i % 3 == 0 { (2048, 512) } else { (512, 2048) };
-            let ladder = codes(&name)
+            let ladder = budget
+                .resident_codes()
+                .unwrap_or_else(|| codes(&name))
                 .iter()
                 .map(|&code| {
                     let bytes = packed_bytes(n, k, code, true).unwrap();
@@ -571,7 +597,7 @@ fn mixed_overflow_and_full_routed_bank() {
                 .collect();
             p.add(&name, layer, k, n * k, ladder).unwrap();
         }
-        p.solve(Budget::Resident(bpw)).unwrap();
+        p.solve(budget).unwrap();
         let mut bytes = 40 * (512 + 2048) / 8;
         for (name, code) in &p.selected {
             let i = name.rsplit('.').next().unwrap().parse::<usize>().unwrap();
@@ -579,11 +605,21 @@ fn mixed_overflow_and_full_routed_bank() {
             bytes += packed_bytes(n, k, code.unwrap(), true).unwrap();
         }
         assert_eq!(p.weights, 32_212_254_720);
-        let cap = if bpw == 3. {
-            12_079_595_520
-        } else {
-            14_092_861_440
+        let cap = match bpw {
+            3. => 12_079_595_520,
+            3.5 => 14_092_861_440 + 10240 * (512 + 512 + 2048) * 33 / 8 + 40 * 320,
+            3.75 => 15_099_494_400,
+            _ => unreachable!(),
         };
+        if bpw >= 3.5 {
+            assert!(p
+                .selected
+                .values()
+                .all(|v| matches!(v, Some(CodeId::Fq3p5 | CodeId::Fq4 | CodeId::Fq6))));
+            if bpw == 3.75 {
+                assert!(p.selected.values().any(|v| *v == Some(CodeId::Fq4)));
+            }
+        }
         assert_eq!(p.byte_limit, cap);
         assert!(bytes <= cap && cap - bytes < 65536);
     }
