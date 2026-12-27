@@ -1,8 +1,18 @@
 # oxe · Multi-Silicon Local AI Engine
 
-Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite/Plus Linux** and **Apple Silicon macOS/Linux** with **oxe v0.10.2**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
+Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite and Snapdragon X Plus (Linux)** or **Apple Silicon (macOS and Linux)** with **oxe v0.11.0**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
 
-[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.0/OXE-Arcade-v0.11.0-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+
+## What’s new in v0.11.0
+
+- **Native FITQ 2.0.** Pack large models in tiles with `oxe pack-fitq2`, choose a KL-calibrated **3.0–3.5 bpw** budget and open local models from OXE Arcade. In a Snapdragon X Plus preview, Qwen4 restored a parked 96-token prefix from RAM in **46.5 ms** versus **9,712.1 ms** for replay in v0.10.2 (**209× faster**). All 26 strict output IDs matched plain decoding. [Native parity](docs/lab-notes/V011-W3-FITQ2-NATIVE-PARITY-1.md) · [Mixed bitrate](docs/lab-notes/V011-W3-MIXED-35BPW-KLD-1.md)
+- **Metal on Apple M4 Pro.** With a populated pipeline archive and an intervening shader compile, median preparation fell from **707.3 to 40.0 ms** (17.7× faster). Opt-in Bitonic Top-64 selection (`OXE_METAL_TOPK=1`) ran **3.51–3.52× faster** and QSA took less GPU time at **18/18** tested sizes. The opt-in FITQ 2.0 shader cut four-row `Fq3p5` projection time **27.7%**. The small end-to-end fixture was faster on CPU. [Pipeline measurements](docs/lab-notes/V0110-W1-METAL-PSO-BITONIC-1.md) · [FITQ shader timings](docs/lab-notes/V011-W3-FITQ2-METAL-1.md)
+- **Coding agents and concurrent chats.** Codex, Claude Code and Chat Completions now use target-verified tool drafts. On Snapdragon X Elite, continuous `:strict` Qwen4 batching defaults to four clients (`37.22` shared / `40.40` unrelated aggregate tok/s), and eight clients (`OXE_BATCH_MAX_SEQS=8`) with a shared prompt prefix delivered **50.63 aggregate tok/s** end to end versus **27.06** for one chat. In a separate test, the opt-in DFlash2 ↔ MTP-3 cascade with MTPV1 shortlists gained **9.59%** in pooled decode, while slowing strict warm edits and relaxed code generation. [HTTP batching](docs/lab-notes/V011-W1-CONTINUOUS-BATCHING-1.md) · [Cascade results](docs/lab-notes/V011-W2-SPEC-CASCADE-MTPV1-1.md)
+- **Snapdragon and Apple M2 Linux.** In relaxed `:fast`/`:turbo` modes (`OXN_W4A8_MOE`, off for `:strict`), Qwen4 falls back to CPU per layer when W4A8 experts do not fit. Grouped HMX verification remains opt-in for relaxed modes. On a fanless Apple M2, median cold `:strict` 4K prefill rose **8.06%** for MiniCPM5 and **2.24%** for Nanbeige including thermal pauses. [W4A8 measurements](docs/lab-notes/V011-W2-W4A8-PARTIAL-VERIFY-1.md) · [Apple M2 measurements](docs/lab-notes/V011-W4-M2-LINUX-PREFILL-1.md)
+- **Desktop and updates.** Check expert residency, batch width and time to first tool call in `oxe status` and OXE Arcade. Linux aims to free more memory before loading large models. `oxe update` detects stalls and resumes interrupted downloads. [Full v0.11.0 changelog](CHANGELOG.md#v0110)
+
+[See the v0.11.0 benchmark conditions](#v0110-preview-measurements)
 
 ## What’s new in v0.10.2
 
@@ -71,7 +81,7 @@ Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapd
 - **Snapdragon X Plus — 914.87 tok/s 4-PD W4A8, 225.89 tok/s Warm Edits, 7/7 Quiet Nanbeige & Frontier 1 Audit:** Restored full 4-PD W4A8 residency (`4,347/4,347` resident experts) with decode-pressure hysteresis to reach **914.87** `:turbo` / **898.66** `:fast` 4K prefill (`8.63×` vs archived `llama.cpp`), **225.89** `:turbo` warm edit (`9.18×`), and **134.76** `:fast` cold edit (`4.92×`). Shipped Oryon temporal `_keep` kernels, `7/7` quiet Nanbeige pools (`252.01` 4K, `91.99` `:strict` / `92.57` `:fast` warm edit), Qwen4 `is_high_resident()` 24-row copy bursts (`116.64` `:strict` / `122.99` `:turbo` warm edit; `318.35` DFlash2 `:turbo` 4K), FLUX.2 Klein `512²` at **11.18 s** `:turbo` / **14.34 s** `:fast`, and fixed `BoundedBackend` doorbell stream forwarding while gating `OXE_QWEN4_VERIFY_HMX=auto` off on X Plus based on physical ABBA proof ([#776](https://github.com/oxstack/oxe/pull/776), [#783](https://github.com/oxstack/oxe/pull/783), [#789](https://github.com/oxstack/oxe/pull/789), [X Plus Final](docs/lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md), [Frontier 1 Audit](docs/lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md)).
 - **Apple M4 Pro — Qwen4 89.54 Code / 165.34 Warm Edit, MiniCPM5 231.83 Metal & >110× Lower First-Draft Overhead:** Default-on Metal step tiles & batch QSA lift Qwen4 to **707.18–708.27** 4K (`716.47–727.27` 16K), **75.06–77.52** Prose, **81.14–89.54** Code, **139.68–139.79** Cold edit, and **164.96–165.34** Warm edit (`3.80×` vs `llama.cpp`). Opt-in resident Metal MiniCPM5 reaches **1,005.64** 4K prefill and **231.83 tok/s** `:strict` warm edit while cutting first-draft Metal submit overhead **>110×** (`106.63 ms → 0.96 ms` excluding GPU execution; wall time `117.33 ms → 13.88 ms`, `8.45×`); default CPU/SME2 decode adds adaptive `DsparkGuard` plain-cooldown (`+24%–26%` A/B on prose/code/cold edit); synthetic Klein `1024²` Metal replay hits **28.81 s** with `0 B` growth ([#778](https://github.com/oxstack/oxe/pull/778), [#782](https://github.com/oxstack/oxe/pull/782), [#784](https://github.com/oxstack/oxe/pull/784), [M4 Pro Frontier 2](docs/lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md), [M4 Pro Final](docs/lab-notes/V011-APPLE-M4-PRO-FINAL.md)).
 - **Apple M2 Linux (16 GiB) — Thermal-Protected 109.31 tok/s MiniCPM5 & 52.26 tok/s Nanbeige, 0 Major Faults:** Dense Q6_K scale reuse, fused PV softmax, weighted P/E core work-claiming, and guarded file-cache conditioning lift MiniCPM5 to **107.85–109.31** 4K (`2.80×`), **36.60–43.75** Code (`3.43×`), **46.78–52.68** Cold edit (`6.39×`), and **84.88–97.89** Warm edit (`5.73×`) and Nanbeige to **52.03–52.26** 4K (`2.03×`), **24.65–26.37** Code (`3.63×`), and **45.15–45.51** Warm edit (`6.69×`) under automatic thermal pacing with `0` major faults, `0 B` swap, and `128/128` strict parity ([#779](https://github.com/oxstack/oxe/pull/779), [#786](https://github.com/oxstack/oxe/pull/786), [M2 Linux Final](docs/lab-notes/V011-APPLE-M2-LINUX-FINAL.md)).
-- **Pre-Release Hardening, OXE Arcade & Release Preflight:** Hardened OXE Arcade lifecycle & login handoff, CLI binary resolution, Metal command encoders & archive fallback, NPU cache maintenance, Linux release `npu-device` builds, and tag-vs-manifest release preflight verification ([#787](https://github.com/oxstack/oxe/pull/787), [#788](https://github.com/oxstack/oxe/pull/788), [#790](https://github.com/oxstack/oxe/pull/790)). *(Native FITQ 2.0 model release support is reserved for `v0.11.0`.)*
+- **Pre-release checks.** Hardened OXE Arcade lifecycle & login handoff, CLI binary resolution, Metal command encoders & archive fallback, NPU cache maintenance, Linux release `npu-device` builds, and tag-vs-manifest release preflight verification ([#787](https://github.com/oxstack/oxe/pull/787), [#788](https://github.com/oxstack/oxe/pull/788), [#790](https://github.com/oxstack/oxe/pull/790)).
 
 ## What’s new in v0.9.9
 
@@ -167,9 +177,9 @@ Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#
 
 ## Quick start
 
-**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.10.2/OXE-Arcade-v0.10.2-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
+**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.0/OXE-Arcade-v0.11.0-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
 
-**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.10.2/oxe-arcade-v0.10.2-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
+**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.11.0/oxe-arcade-v0.11.0-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
 
 **Command line**
 
@@ -181,7 +191,7 @@ The installer selects the [latest stable release](https://github.com/oxstack/oxe
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
 ```
 
-**Engine only** · [stable v0.10.2](https://github.com/oxstack/oxe/releases/tag/v0.10.2) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
+**Engine only** · [stable v0.11.0](https://github.com/oxstack/oxe/releases/tag/v0.11.0) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
 
 ```sh
 # Stable
@@ -290,6 +300,22 @@ Both `oxe-server` and `oxe serve` accept [Anthropic Messages](docs/SERVE.md#anth
 ```sh
 ANTHROPIC_BASE_URL=http://127.0.0.1:8090 ANTHROPIC_API_KEY=local-only claude --model lab
 ```
+
+## v0.11.0 preview measurements
+
+These tests cover individual changes merged for v0.11.0. The [four-chip comparison with llama.cpp](#oxe-v0100-vs-llamacpp-v120) uses the original v0.10.0 campaign.
+
+| Hardware and workload | Baseline | Preview | What changed |
+|---|---:|---:|---|
+| Snapdragon X Plus · Qwen4-35B-A3B FITQ2 3 bpw · RAM resume | 9,712.1 ms | 46.5 ms | Restore a snapshot instead of replaying 96 tokens |
+| Snapdragon X Elite · Qwen4-35B-A3B UD-Q4_K_S · shared prefix | 27.06 tok/s | 50.63 tok/s | One → eight clients (`OXE_BATCH_MAX_SEQS=8`, default 4: 37.22 tok/s) |
+| Snapdragon X Elite · same model · unrelated prompts | 28.58 tok/s | 55.97 tok/s | One → eight clients (`OXE_BATCH_MAX_SEQS=8`, default 4: 40.40 tok/s) |
+| Apple M2 · MiniCPM5-15B-A2.5B Q4_K_M · cold 4K prefill | 106.798 tok/s | 115.406 tok/s | +8.06% with SAM-15 |
+| Apple M2 · Nanbeige4.3-3B Q6_K · cold 4K prefill | 38.590 tok/s | 39.455 tok/s | +2.24% with DFlash2 |
+
+- **[Snapdragon X Plus](docs/lab-notes/V011-W3-FITQ2-NATIVE-PARITY-1.md)** used a 4 GiB streamed expert cache, Hexagon prefill and MTP depth two. The first request generated 12 tokens. A one-token edit generated six after another chat parked the session. The timer covers the RAM hit alone. The full warm prompt took 489.8 ms. The v0.10.2 repeat took 9,539.8 ms to resume.
+- **[Snapdragon X Elite](docs/lab-notes/V011-W1-CONTINUOUS-BATCHING-1.md#192-output-tokens-per-client)** ran one trial per width on the same Linux build (`6a334803`), with 240/256 experts per layer, Hexagon prefill, CPU decode, no prompt cache and no speculation. Linux defaults to `OXE_BATCH_MAX_SEQS=auto` (4 clients: `37.22` shared / `40.40` unrelated aggregate tok/s); the 8-client rows used `OXE_BATCH_MAX_SEQS=8`. Each client sent 70–71 shared-prefix or 30–36 unrelated prompt tokens and received 192 tokens. Timing includes queueing, prefill and the last response. All 9,630 completed `:strict` token IDs in the matrix matched solo references.
+- **[Apple M2](docs/lab-notes/V011-W4-M2-LINUX-PREFILL-1.md)** ran two ABBA blocks on a fanless 16 GiB Linux system, comparing `0577b322` with `b2d69a11`. Medians cover all 4,096 prompt tokens with cold KV and thermal pauses. Each request generated two tokens. Nanbeige used a 640% CPU quota in both arms. All 4,128 generated IDs across the wider strict suite matched plain controls. MiniCPM5 four-turn decode fell 3.05%.
 
 ## Multi-silicon benchmarks
 
