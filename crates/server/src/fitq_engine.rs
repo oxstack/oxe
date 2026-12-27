@@ -109,7 +109,6 @@ enum Output {
 }
 type Replies = SyncSender<io::Result<Output>>;
 struct Batch {
-    experimental: bool,
     op: Op,
     reset: bool,
     tokens: Vec<u32>,
@@ -126,8 +125,6 @@ pub struct Native {
     tx: Option<SyncSender<Batch>>,
     owner: Option<std::thread::JoinHandle<()>>,
     accelerated: bool,
-    experimental: bool,
-    experimental_graph: Option<&'static str>,
     emulated: bool,
     experts: ExpertMonitor,
     external: bool,
@@ -575,23 +572,6 @@ impl Native {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         let depth = if external { depth } else { depth.min(3) };
         let mtp = depth > 0 && !external;
-        // Both diagnostics are explicit opt-ins to the experimental graph.
-        // A fast alias alone must never change prompt arithmetic.
-        let experimental = if cfg!(all(
-            feature = "npu-device",
-            target_os = "linux",
-            target_arch = "aarch64"
-        )) && matches!(backend, Some("auto" | "device"))
-            && std::env::var("OXE_FITQ_Q8_ATTN").as_deref() == Ok("1")
-        {
-            match std::env::var("OXE_FITQ_WY").as_deref() {
-                Ok("1") => Some("hybrid-qfloat-wy-q8"),
-                Ok("0") => Some("hybrid-qfloat-q8"),
-                _ => None,
-            }
-        } else {
-            None
-        };
         let mut native = Self::launch(ctx, 248320, move |requests, replies| {
             let model = if preverified {
                 FitqModel::open_preverified(&path, !mtp)?
@@ -805,7 +785,7 @@ impl Native {
                             let banks = mtp
                                 && std::env::var("OXE_FITQ_MTP_KEY_EXACT_NPU").as_deref()
                                     == Ok("1");
-                            if kind != "emu" && (banks || experimental.is_some()) {
+                            if kind != "emu" && banks {
                                 if let Some(ple) = [true, false].into_iter().find(|&ple| {
                                     plan.with_bf16(ple, mtp).is_ok_and(|p| p.total <= room)
                                 }) {
@@ -841,7 +821,6 @@ impl Native {
             );
             Ok(())
         })?;
-        native.experimental_graph = experimental.filter(|_| native.accelerated);
         native.multi = !external;
         native.sampled_mtp = mtp;
         native.max_depth = depth;
@@ -872,8 +851,6 @@ impl Native {
             tx: Some(tx),
             owner: Some(owner),
             accelerated,
-            experimental: false,
-            experimental_graph: None,
             emulated: false,
             experts,
             external: false,
@@ -900,7 +877,6 @@ impl Native {
             .as_ref()
             .ok_or_else(stopped)?
             .send(Batch {
-                experimental: self.experimental,
                 tokens: if matches!(op, Op::Save) {
                     self.tokens.clone()
                 } else {
@@ -1024,25 +1000,15 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
         }
         let tokens = &batch.tokens;
         let result = (|| {
-            debug_assert!(!batch.experimental || active);
-            // Shift whole experts to the CPU team without dropping routes.
-            // Strict uses a fixed budget, including after state restore. Its
-            // placement must not depend on the first chunk of a prior request.
+            // Request aliases affect decode only. Keep every prompt and
+            // restored prefix on the same strict executor and routing budget.
             if active && batch.reset {
-                if batch.experimental {
-                    session.configure_prompt_routing(true, tokens.len().clamp(1, 2048))?;
-                } else {
-                    session.set_routed_stripes(64)?;
-                }
+                session.set_routed_stripes(64)?;
             }
             #[cfg(feature = "npu-prefill")]
-            let mut hybrid = npu.as_mut().map(|(team, stage)| {
-                if batch.experimental {
-                    Executor::HybridQFloat(team, stage, 2048)
-                } else {
-                    Executor::Hybrid(team, stage)
-                }
-            });
+            let mut hybrid = npu
+                .as_mut()
+                .map(|(team, stage)| Executor::Hybrid(team, stage));
             if !retained.is_empty() {
                 for chunk in retained.chunks(32) {
                     #[cfg(feature = "npu-prefill")]
@@ -1131,8 +1097,8 @@ fn run<#[cfg(feature = "npu-prefill")] 'a>(
                     let result = execute(exec);
                     let ms = qwen4exp::fitq_engine::take_profile().map(|ns| ns / 1_000_000);
                     eprintln!(
-                        "FITQ rows={} experimental={} ms(gdn,qsa,bf16,packed,experts,ple,head)={ms:?}",
-                        tokens.len(), batch.experimental
+                        "FITQ rows={} strict hybrid ms(gdn,qsa,bf16,packed,experts,ple,head)={ms:?}",
+                        tokens.len()
                     );
                     return result;
                 }
@@ -1182,7 +1148,6 @@ impl Native {
             .as_ref()
             .ok_or_else(stopped)?
             .send(Batch {
-                experimental: false,
                 op,
                 reset: false,
                 tokens: tokens.to_vec(),
@@ -1350,26 +1315,8 @@ impl Engine for Native {
     }
 
     type Snapshot = Snapshot;
-    fn approximate_prompt(&self, mode: crate::engine::FastMode) -> bool {
-        self.experimental_graph.is_some() && mode.is_fast()
-    }
-
-    fn prepare_request_mode(&mut self, mode: crate::engine::FastMode) -> Result<()> {
-        let experimental = self.approximate_prompt(mode);
-        if experimental != self.experimental {
-            self.reset();
-            self.experimental = experimental;
-        }
-        Ok(())
-    }
-
-    fn prepare_fast_experts(&mut self, mode: crate::engine::FastMode) -> Result<bool> {
-        if self.approximate_prompt(mode) != self.experimental {
-            return Err(EngineError("FITQ prompt graph was not prepared".into()));
-        }
-        Ok(self.experimental)
-    }
-
+    // Native prompts always run the exact graph, including for relaxed
+    // requests. The prefix cache separately fences fast-decoded positions.
     fn release_accelerators(&mut self) -> Result<()> {
         // SIGTERM exits the process without running Drop. Disconnect first,
         // then wait for staging and the device to be destroyed by their owner.
@@ -1385,9 +1332,7 @@ impl Engine for Native {
         remaining.saturating_sub(1)
     }
     fn arith_id(&self) -> String {
-        let backend = if self.experimental {
-            self.experimental_graph.expect("active experimental graph")
-        } else if self.readout == "metal-resident-v1" {
+        let backend = if self.readout == "metal-resident-v1" {
             "metal"
         } else if self.accelerated && self.kv_layout == "q4_0" {
             // Keep the former uncapped Qwen placement out of prefix and disk keys.
@@ -1612,9 +1557,6 @@ impl Engine for Native {
         0
     }
     fn state_id(&self) -> Option<String> {
-        if self.experimental {
-            return None;
-        }
         Some(format!(
             "fitq2-v2-{}-{:x}",
             self.arith_id(),
@@ -1622,18 +1564,11 @@ impl Engine for Native {
         ))
     }
     fn snapshot_size_hint(&self) -> usize {
-        // Decline live checkpoint and parked-state admission before allocation.
-        if self.experimental {
-            return usize::MAX;
-        }
         self.layout
             .bytes(self.tokens.len())
             .saturating_add(4 * self.tokens.len())
     }
     fn state_size_hint(&self) -> usize {
-        if self.experimental {
-            return 0;
-        }
         self.snapshot_size_hint().saturating_add(88)
     }
     fn save_state(&mut self, w: &mut dyn io::Write) -> Result<()> {
@@ -1656,7 +1591,7 @@ impl Engine for Native {
     }
     fn load_state(&mut self, r: &mut dyn io::Read, n: usize) -> Result<()> {
         let bad = || EngineError("invalid FITQ materialized state".into());
-        if self.experimental || n > self.ctx {
+        if n > self.ctx {
             return Err(bad());
         }
         let mut header = [0; 56];
@@ -1705,11 +1640,6 @@ impl Engine for Native {
         })
     }
     fn snapshot(&mut self) -> Result<Snapshot> {
-        if self.experimental {
-            return Err(EngineError(
-                "FITQ experimental state cannot be saved".into(),
-            ));
-        }
         let expected = self.layout.bytes(self.tokens.len());
         self.check_state_memory(expected)?;
         let Output::State(state) = self.request(Op::Save, &[])? else {
@@ -1729,8 +1659,7 @@ impl Engine for Native {
         s.tokens.capacity() * 4 + s.state.capacity()
     }
     fn restore(&mut self, s: &Snapshot) -> Result<()> {
-        if self.experimental
-            || s.key != self.model_key
+        if s.key != self.model_key
             || s.tokens.len() > self.ctx
             || s.state.len() != self.layout.bytes(s.tokens.len())
         {
@@ -1835,6 +1764,7 @@ fn fitq_verified_bonus_and_rewind() {
 
 #[test]
 fn strict_hybrid_reuse_matches_cold_expert_submissions() {
+    use crate::engine::{FastConfig, FastMode};
     let mut native = Native::launch(8192, 8, |requests, replies| {
         replies
             .send(Ok(Output::Ready(
@@ -1857,6 +1787,28 @@ fn strict_hybrid_reuse_matches_cold_expert_submissions() {
     })
     .unwrap();
     assert_eq!(native.active_backend(), "Hexagon NPU prefill");
+    let mut cache = crate::cache::PrefixCache::new(2);
+    let strict = native.arith_id();
+    assert_eq!(strict, "fitq2-hybrid-r64-a8-q4_0-cpu");
+    let key = native.state_id().unwrap();
+    for mode in [
+        FastMode::NearLossless(FastConfig::default_near_lossless()),
+        FastMode::Turbo(FastConfig::default_turbo()),
+        FastMode::Strict,
+    ] {
+        cache.prepare_mode(&mut native, mode).unwrap();
+        assert!(!cache.approximate_prompt());
+        assert!(!native.prepare_fast_experts(mode).unwrap());
+        assert_eq!(native.arith_id(), strict);
+        assert_eq!(native.state_id().as_ref(), Some(&key));
+        native.reset();
+        assert_eq!(native.prefill(&[1; 64]).unwrap(), &[64.]);
+        let snapshot = native.snapshot().unwrap();
+        cache.prepare_mode(&mut native, FastMode::Strict).unwrap();
+        native.restore(&snapshot).unwrap();
+        assert_eq!(native.n_past(), 64);
+    }
+    native.reset();
     native.emulated = true;
     assert_eq!(native.active_backend(), "Hexagon emulator");
     native.prefill(&[1; 64]).unwrap();
@@ -1875,62 +1827,6 @@ fn strict_hybrid_reuse_matches_cold_expert_submissions() {
     native.prefill(&[1; 96]).unwrap();
     assert!(native.can_extend_prefix(2048 + 97));
     assert!(!native.can_extend_prefix(2048 + 128));
-}
-
-#[test]
-fn experimental_hybrid_never_reuses_or_persists_strict_state() {
-    use crate::engine::{FastConfig, FastMode};
-    let mut native = Native::launch(8192, 8, |requests, replies| {
-        replies
-            .send(Ok(Output::Ready(
-                true,
-                Layout::default(),
-                "cpu",
-                ExpertMonitor::default(),
-            )))
-            .unwrap();
-        for b in requests {
-            let out = match b.op {
-                Op::Prompt => Output::Row(vec![f32::from(b.experimental), f32::from(b.reset)]),
-                Op::Save if !b.experimental => Output::State(vec![]),
-                Op::Load(_) if !b.experimental => Output::Tokens(vec![]),
-                _ => panic!("unexpected state transfer"),
-            };
-            replies.send(Ok(out)).unwrap();
-        }
-        Ok(())
-    })
-    .unwrap();
-    let fast = FastMode::NearLossless(FastConfig::default_near_lossless());
-    let turbo = FastMode::Turbo(FastConfig::default_turbo());
-    let mut cache = crate::cache::PrefixCache::new(2);
-    assert!(!native.approximate_prompt(fast));
-    assert!(!native.approximate_prompt(turbo));
-    native.experimental_graph = Some("hybrid-qfloat-wy-q8");
-    let strict = native.arith_id();
-    assert_eq!(strict, "fitq2-hybrid-r64-a8-q4_0-cpu");
-    assert_eq!(native.prefill(&[1; 64]).unwrap(), &[0., 1.]);
-    let snapshot = native.snapshot().unwrap();
-    let saved = native.save_state_vec().unwrap();
-    for mode in [fast, turbo] {
-        cache.prepare_mode(&mut native, mode).unwrap();
-        assert!(cache.approximate_prompt());
-        assert!(native.prepare_fast_experts(mode).unwrap());
-        assert_ne!(native.arith_id(), strict);
-        assert_eq!(native.n_past(), 0);
-        assert!(native.restore(&snapshot).is_err());
-        assert!(native.load_state(&mut &saved[..], 64).is_err());
-        // The tail of the prompt stays in the same isolated graph.
-        assert_eq!(native.prefill(&[1; 68]).unwrap(), &[1., 0.]);
-        assert!(native.state_id().is_none());
-        assert!(native.save_state_vec().is_err());
-        assert!(native.snapshot().is_err());
-        cache.prepare_mode(&mut native, FastMode::Strict).unwrap();
-        assert_eq!(native.n_past(), 0);
-        assert_eq!(native.arith_id(), strict);
-        assert_eq!(native.prefill(&[1; 64]).unwrap(), &[0., 1.]);
-        native.restore(&snapshot).unwrap();
-    }
 }
 
 #[test]

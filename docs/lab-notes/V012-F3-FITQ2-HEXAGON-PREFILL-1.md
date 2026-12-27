@@ -2,7 +2,7 @@
 
 Preview measurements on the eight-core X Plus, Linux aarch64, Hexagon v73, 32 GiB LPDDR5x, 2 GiB CMA. The model was the local BF16-calibrated Qwen4-35B-A3B FITQ 2.0 3 bpw checkpoint. The active tensors occupied 3,375,860,858 fixed bytes and 12,079,595,520 expert bytes. All measurements used the installed v73 skeleton. No DSP binaries were installed or changed.
 
-**The 200–450+ tok/s target was missed.** Using comparable storage reads in the resident strict ABBA repeat, throughput rose from 85.53 to 88.15 tok/s at 1,024 tokens (+3.06%) and from 77.77 to 93.87 tok/s at 4,096 tokens (+20.70%). Each candidate run matched all 24 CPU reference IDs, used 0 B cgroup swap and returned exactly the starting CMA page count after SIGTERM. The fastest experimental passes reached 136.51 and 130.05 tok/s respectively. They used different BF16 bank admission and are separate observations.
+**The 200–450+ tok/s target was missed.** Using comparable storage reads in the resident strict ABBA repeat, throughput rose from 85.53 to 88.15 tok/s at 1,024 tokens (+3.06%) and from 77.77 to 93.87 tok/s at 4,096 tokens (+20.70%). Each candidate run matched all 24 CPU reference IDs, used 0 B cgroup swap and returned exactly the starting CMA page count after SIGTERM. The final server always runs strict prompt arithmetic, including for fast and turbo requests. Earlier experimental runs reached 136.51 and 130.05 tok/s with different BF16 bank admission. Those rates describe a discarded server configuration.
 
 ## Reproduction
 
@@ -15,7 +15,7 @@ oxe-server --engine fitq2 --model "$MODEL" --ctx-size 6144 --ubatch-size 2048 \
   --turbo-alias lab:turbo --oxe-npu-prefill device
 ```
 
-Use full model verification at server start. The server selected eight prompt workers and seven decode workers. For streamed runs append `--streamed-experts --hot-experts-bytes 6442450944` (the 6 GiB admission limit). For the plain CPU reference replace `device` with `off`.
+The timings below were collected before the server policy correction. Use the final branch for the alias regression check. Use full model verification at server start. The server selected eight prompt workers and seven decode workers. For streamed runs append `--streamed-experts --hot-experts-bytes 6442450944` (the 6 GiB admission limit). For the plain CPU reference replace `device` with `off`.
 
 1. Take the contents of `git show 57dc4979:crates/server/src/workspace_sam.rs` including the final newline. SHA-256 is `7ba110c4671f66247bf49f8af0d03748bd4c43aa741f2f96acedaabf4487b93c`.
 2. POST to `/tokenize` with `add_special=false`. The 17,609 integer IDs have SHA-256 `62112abf856696452c51841530359af0f222b91ae5d1ee540ccb06709ed3e141` using Python's default `json.dumps` serialization.
@@ -57,6 +57,31 @@ A second ABBA probe measured a 1,024-column HMX suffix on the 8,192-column proje
 
 Only the full 2,048-row microbatch won consistently on both projections. Automatic placement is limited to that shape on an eight-worker team. Setting `OXE_FITQ_HOST_FQ6=1` forces host execution, `0` forces full HMX for wide projections, and `OXE_FITQ_SPLIT_FQ6=1` retains the quarter split with host execution enabled. The 2,048-column strict output projections retain their original CPU path.
 
+### Half-width follow-up
+
+A standalone strict probe changed only the diagnostic split fraction from one quarter to one half. It used the eight-worker team and the same layer matrices and inputs as above. The table shows the median of six calls after one warmup in ms, alongside the earlier host runs. Each of the six strict output checksums matched both host checksums. The probe used 0 B peak swap and returned 490,336 available CMA pages before and after.
+
+| Projection | Rows | First host pass | Half on HMX | Last host pass |
+|---|---:|---:|---:|---:|
+| in_proj_qkv | 1024 | 25.83 | 78.42 | 42.60 |
+| in_proj_qkv | 2048 | 57.02 | 155.00 | 80.88 |
+| in_proj_z | 1024 | 13.59 | 40.18 | 25.28 |
+| in_proj_z | 2048 | 26.97 | 78.59 | 46.96 |
+| q_proj | 1024 | 26.70 | 78.42 | 29.32 |
+| q_proj | 2048 | 55.78 | 154.90 | 52.83 |
+
+The strict half split lost every comparison. The diagnostic stays at one quarter and the automatic split at one eighth for the qualified full microbatch. The 2,048-column output projections remained on the CPU.
+
+A separate standalone QFloat prototype combined an ordered CPU prefix with a QFloat suffix in the spare weight mapping. This changed checksums on every split shape compared with full QFloat. The following ms are medians of eight calls after warmup at 1,024 / 2,048 rows. The Z projection was an unsplit control. Both runs used 0 B peak swap and returned all 490,336 available CMA pages. This prototype was discarded.
+
+| Projection | Full QFloat | Half split |
+|---|---:|---:|
+| in_proj_qkv | 29.03 / 53.96 | 54.30 / 40.92 |
+| in_proj_z | 14.08 / 26.89 | 13.81 / 26.63 |
+| out_proj | 13.09 / 24.82 | 8.96 / 17.14 |
+| q_proj | 27.06 / 52.81 | 15.89 / 31.53 |
+| o_proj | 13.13 / 24.85 | 8.57 / 17.76 |
+
 ## What actually ran on the DSP
 
 The existing FITQ2 DSP operation interprets flag 8 as nonzero `mid.relaxed`. This selects the smaller QFloat workspace. Strict keeps its history and refinement. No DSP source change was needed. With a measured 8,388,608-byte VTCM grant, four workers and K=2048, FF=512, the non-profiled device response reported the following high-water marks. Both [FQ6, FQ6, FQ6] and [FQ2.5, FQ2.5, FQ3.5] gave the same values. The depth follows the DSP scratch formula in `oxn_fitq_panels.h` and `oxn_moe_fitq.c`.
@@ -96,7 +121,22 @@ The two CPU reference completions, in order, were
 
 These checks measure greedy token agreement for these prompts. Cross-backend logits and general model accuracy were outside the token comparison. In particular a match on these prompts cannot qualify an approximate graph as strict.
 
-Fast and turbo aliases alone retain the strict prompt path. The Linux aarch64 device experiment requires `OXE_FITQ_Q8_ATTN=1` and an explicit choice of `OXE_FITQ_WY=1` or `0`. The former enables chunkwise recurrence for eligible batches, the latter keeps ordinary recurrence. Both enable HybridQFloat, starting at 2,048 columns, with resident turbo BF16 banks when admitted. The trials also used `OXE_FITQ_PACK_HMX=1`. Q8 attention is eligible on the initial aligned batch only. Experimental state is isolated by prompt identity, cleared on graph switches and excluded from checkpoint transfer and persistence.
+PR #815 review identified a strictness violation in the experimental server wiring. Even explicit experimental flags must leave prompt arithmetic strict. The corrected server constructs only `Executor::Hybrid` for device prefill, irrespective of the request alias, Q8 attention or WY flags. It uses the same 64-stripe routing limit and the same `hybrid-r64` identity for new and restored prompts. The existing fast-decode taint boundary still applies. The exact MTP bank opt-in is unchanged.
+
+### Final server alias regression
+
+Two fresh resident servers used the release build after the fix. Both had `OXE_FITQ_Q8_ATTN=1`, `OXE_FITQ_PACK_HMX=1`, `OXE_QWEN4_PROFILE=1`, device prefill and two PDs. Each row below is one process with four sequential requests. Speculation and prompt caching were off. Every request reported a cold start, zero cached tokens and twelve output IDs. Each 4,096-token prompt comprised two 2,048-token chunks.
+
+| `OXE_FITQ_WY` | Alias and prompt length in order | Strict hybrid chunks | CPU IDs matched | Cgroup peak bytes | Available CMA pages before → after | Swap peak | SIGTERM exit |
+|---|---|---:|---:|---:|---|---:|---:|
+| 1 | fast 1024, strict 1024, turbo 4096, strict 4096 | 6/6 | 48/48 | 9,344,118,784 | 490,336 → 490,336 | 0 B | 0 |
+| 0 | turbo 1024, strict 1024, fast 1024, strict 1024 | 4/4 | 48/48 | 3,995,852,800 | 490,336 → 490,336 | 0 B | 0 |
+
+The owner logged strict hybrid execution for every chunk. Neither server installed experimental BF16 banks. The first dispatched 914 fused MoE commands and the second 588. Concurrent builds and tests exclude these runs from throughput comparisons. The server regression test also checks that all three aliases retain the strict arithmetic and state keys and restore the same prompt under strict mode.
+
+### Historical QFloat prototype
+
+The following experiments used an earlier server build. The experiment enabled HybridQFloat at 2,048 columns for fast or turbo requests with `OXE_FITQ_Q8_ATTN=1` and either `OXE_FITQ_WY=1` for chunkwise recurrence or `0` for ordinary recurrence. The trials also used `OXE_FITQ_PACK_HMX=1`. Q8 attention ran only on the initial aligned batch. The final server has no switch for this graph. HybridQFloat remains available to standalone experiments.
 
 In the first resident two-PD experiment, the BF16 trunk fit but the optional PLE bank did not. With caches off and WY enabled, successive requests in a single process were as follows. This was a tuning run before the final controls.
 
@@ -110,9 +150,9 @@ In the first resident two-PD experiment, the BF16 trunk fit but the optional PLE
 
 The 4,096-token run spent 11,012 ms in GDN, 4,447 ms in attention, 2,275 ms in BF16, 9,980 ms in packed projections and 12,554 ms in experts according to the nested host timers. These are wall intervals with overlapped work. The second 2,048-row attention stage took 4,226 ms after the initial Q8 path. Over the five prompts the producer recorded 1,701 ms exposed and 1,264 ms concurrent with dispatch. SIGTERM exited 0, swap peak was 0 B and available CMA was 490,336 pages before and after.
 
-### Reuse check
+### Historical prototype reuse check
 
-Enable prompt caching both on the server and in the request, then send 1,024 tokens to fast, strict, turbo and strict in that order. The resident run and a separate 6 GiB streamed run returned the following sequences. The streamed trial admitted both the BF16 trunk and the PLE bank. Builds were active during these correctness checks, so their times are excluded.
+With prompt caching enabled on the server and in the request, the prototype received 1,024 tokens on fast, strict, turbo and strict in that order. The resident run and a separate 6 GiB streamed run returned the following sequences. The streamed trial admitted both the BF16 trunk and the PLE bank. Builds were active during these correctness checks, so their times are excluded.
 
 | Request | Source | Cached | Evaluated | Matching CPU IDs |
 |---|---|---:|---:|---:|
@@ -123,18 +163,18 @@ Enable prompt caching both on the server and in the request, then send 1,024 tok
 
 The experimental sessions declined parking. The server parked the 1,035-token strict session and restored only its 1,024 prompt tokens on return. An initial harness assertion expected a cold fourth prompt. After checking the logged strict park and resume, the cache-specific rerun required this exact hit and the two strict CPU matches. Both servers exited 0 on SIGTERM with 0 B swap and 490,336 pages before and after.
 
-A final resident rerun with the strict 64-stripe budget and the new prefix key reproduced all four cache counts and all 48 IDs. It exited 0 on SIGTERM, with 0 B peak swap and 490,336 CMA pages available before and after.
+A second prototype resident run with the strict 64-stripe budget and the new prefix key reproduced all four cache counts and all 48 IDs. It exited 0 on SIGTERM, with 0 B peak swap and 490,336 CMA pages available before and after.
 
-### Engineering checks
+## Engineering checks
 
 - Formatting, workspace Clippy on all targets with warnings denied, and feature-enabled Clippy for the server, qwen4exp and oxn passed.
 - `cargo test -p oxn --features npu-device` exited 101 at feature resolution. The package defines `device`. With that feature 185 tests passed and 60 were ignored. The six selected physical tests above ran separately.
-- `cargo test -p qwen4exp --features npu-prefill` passed 428 tests, 17 ignored. The feature-enabled server FITQ suite passed 13 tests including graph switching and checkpoint isolation.
+- `cargo test -p qwen4exp --features npu-prefill` passed 428 tests, 17 ignored. The feature-enabled server FITQ suite passed 12 tests including strict alias identity, checkpoint restoration and fast-decode isolation.
 - `cargo test --locked -p gguf --test env_documented` passed both tests and `python3 -I tools/ci/scan_tree.py` reported no findings.
 
-## Experimental routing measurements
+## Historical QFloat routing measurements
 
-The candidate fixes the routed HMX budget at one M64 stripe per 32 first-chunk rows for an experimental prompt. The shared expert has separate capacity. Whole experts outside that budget run on CPU concurrently. Strict uses its own fixed budget, described below. The table uses two PDs and WY explicitly disabled. All six requests matched 12/12 CPU IDs, had cold prompt state and ran without a compiler during the timed requests. Both the initial capped pass and the uncapped control used turbo. The capped repeat used fast for the short prompt and turbo for the long one. Both aliases selected the same graph.
+The prototype fixed the routed HMX budget at one M64 stripe per 32 first-chunk rows for an experimental prompt. The shared expert has separate capacity. Whole experts outside that budget run on CPU concurrently. Strict uses its own fixed budget, described below. The table uses two PDs and WY explicitly disabled. All six requests matched 12/12 CPU IDs, had cold prompt state and ran without a compiler during the timed requests. Both the initial capped pass and the uncapped control used turbo. The capped repeat used fast for the short prompt and turbo for the long one. Both aliases selected the same graph.
 
 | Routed budget | PLE bank | 1,024 ms | tok/s | 4,096 ms | tok/s | Expert ms, 1,024 / 4,096 | Fused calls / experts / rows |
 |---|---|---:|---:|---:|---:|---:|---|
@@ -224,7 +264,7 @@ The repeat B runs reported the following host times in ms across both microbatch
 | B1 | 3107 | 5504 | 11461 | 15254 | 6014 | 170 | 12 |
 | B2 | 3014 | 5818 | 11216 | 14009 | 5999 | 169 | 12 |
 
-At 200 tok/s the entire 4,096-token prompt would need to finish within 20.48 s. Packed projections and BF16 alone occupied 26.72 and 25.23 s. Eliminating all remaining exposed MoE staging time would leave that bottleneck in place. The strict path retains the original BF16 arithmetic and attention. The faster QFloat path remains experimental.
+At 200 tok/s the entire 4,096-token prompt would need to finish within 20.48 s. Packed projections and BF16 alone occupied 26.72 and 25.23 s. Eliminating all remaining exposed MoE staging time would leave that bottleneck in place. The strict path retains the original BF16 arithmetic and attention. The server excludes the QFloat path.
 
 ## Streamed checks
 
