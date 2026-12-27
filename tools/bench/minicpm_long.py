@@ -143,6 +143,17 @@ def main():
     args = parser.parse_args()
     require(not args.q8 or args.mode == "fast", "use FP16 for strict comparisons")
     swap_limit()
+    if args.mode == "pair":
+        # Replay from equally cold prompt and device caches. In particular
+        # the boundary prompt is identical on both passes.
+        plain = visit(args, "plain")
+        strict = visit(args, "strict")
+        require(plain == strict, "strict token or exactness digest mismatch")
+    else:
+        visit(args, args.mode)
+
+
+def visit(args, mode):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -153,7 +164,7 @@ def main():
            "--fast-alias", "mini:fast", "--model", args.model, "--ctx-size", str(context),
            "--ubatch-size", "2048", "--oxe-npu-prefill", "device", "--spec-type",
            "draft-dspark", "--spec-draft-n-max", "7", "--draft-model", args.draft,
-           "--oxe-w4a8-moe", "on" if args.mode == "fast" else "off",
+           "--oxe-w4a8-moe", "on" if mode == "fast" else "off",
            "--no-idle-reprefill", "--session-ram-bytes", "0"]
     if args.q8:
         cmd.extend(["--oxe-kv-quant", "q8_0"])
@@ -173,18 +184,14 @@ def main():
                     time.sleep(0.5)
                 else:
                     raise RuntimeError("server failed to start")
-                print(json.dumps(dict(name="load", **sample(proc.pid, log))), flush=True)
-                if args.mode == "pair":
-                    plain = replay(args, port, proc.pid, log, "plain")
-                    strict = replay(args, port, proc.pid, log, "strict")
-                    require(plain == strict, "strict token or exactness digest mismatch")
-                else:
-                    replay(args, port, proc.pid, log, args.mode)
+                print(json.dumps(dict(name="load", mode=mode, **sample(proc.pid, log))), flush=True)
+                hashes = replay(args, port, proc.pid, log, mode)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
                 proc.wait()
             require(proc.returncode == 0, "unclean shutdown")
+            return hashes
 
 
 if __name__ == "__main__":

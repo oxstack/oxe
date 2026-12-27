@@ -162,10 +162,13 @@ This changes the target KV precision and remains an explicit choice.
 
 For the automatic fast short-only ABBA add `--short` to the fast loop
 to replay only the first three requests.
-For an in-process parity replay use `--mode pair`. Plain mode leaves the
-same draft model loaded and disables speculation per request. Compare both
-the SHA-256 of the output token array and the server's exactness receipt
-over positions, token IDs and FP32 winning scores.
+For a parity replay use `--mode pair`. The runner starts a fresh loopback
+server for each arm and waits for plain to shut down before starting strict.
+This preserves warm edits within each arm and keeps prompt caches separate.
+Plain loads the same draft model and disables speculation per request.
+The runner compares both the SHA-256 of the output token array and the
+server's exactness receipt over positions, token IDs and FP32 winning scores.
+Use `--mode pair --boundary` to check two cold passes at the wire limit.
 
 ## Measurements
 
@@ -379,6 +382,22 @@ the first group and 56 on each of the next 15 groups. The split unit test
 checks that the 65,536th query keeps its full prefix on the host. A single
 output tests completion at the boundary. RSS was 13,762 MiB and device
 reservations were 2,304 MiB at the end.
+
+A separate `--mode pair --boundary` check outside the CSV ran plain and
+strict in fresh servers under one scope. Both processed all 65,536 tokens
+with zero cache hits, 25 hot slots per layer and 868 device attention calls.
+Plain took 436.35 s and strict took 433.97 s. Both returned token-array SHA-256
+`c16497c97729755a8fd1e05aa5049dd9b6e38abb24c0627a660d72aa1f180b5e`
+and FP32 receipt
+`0429dde5a30e6a0ccf2d2179d4b0e2beda2cb1db8b5fb3d2a170b3e2dd689d11`.
+Peak swap was zero and available CMA pages returned to 490,336 after exit.
+
+An earlier diagnostic disabled prompt caching and reused one server for
+both passes. Both had zero cache hits and returned the same token, but
+the FP32 receipts differed and the comparison failed. The device reported
+79,493 and 79,485 expert evaluations respectively. The cause remains open.
+One output token exercises prefill only. The six-request comparison above
+checks speculative decoding.
 
 ### Explicit Q8_0
 
