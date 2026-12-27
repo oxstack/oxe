@@ -1,4 +1,4 @@
-//! Synchronous Metal projections with borrowed immutable packed weights.
+//! Batched Metal projections with borrowed immutable packed weights.
 use crate::{activation::Activation128, code::CodeId, cpu::Projection, invalid};
 use std::io::{Error, Result};
 
@@ -20,23 +20,24 @@ unsafe extern "C" {
     ) -> usize;
     fn oxe_fitq_shard(source: *const u8, base: *const u8, len: usize) -> usize;
     fn oxe_fitq_allocated(source: *const u8) -> usize;
-    fn oxe_fitq_project(
+    fn oxe_fitq_destroy(handle: usize);
+    fn oxe_fitq_begin(source: *const u8, bytes: usize) -> usize;
+    fn oxe_fitq_encode(
+        batch: usize,
         handle: usize,
         dims: *const u32,
         offsets: *const usize,
-        acts: *const Activation128,
+        input: *const u8,
+        signs: *const u8,
         rows: u32,
-        out: *mut f32,
-    ) -> bool;
-    fn oxe_fitq_destroy(handle: usize);
-    fn oxe_fitq_head(
-        handle: usize,
-        acts: *const Activation128,
-        rows: u32,
+        raw: bool,
         greedy: bool,
-        out: *mut u32,
-        benchmark: *mut f64,
-    ) -> bool;
+        benchmark: bool,
+    ) -> usize;
+    fn oxe_fitq_commit(batch: usize);
+    fn oxe_fitq_wait(batch: usize, seconds: *mut f64) -> *const u8;
+    fn oxe_fitq_end(batch: usize);
+    fn oxe_fitq_counts(out: *mut u64);
 }
 
 pub fn validate(m: &Projection<'_>) -> Result<()> {
@@ -80,8 +81,7 @@ fn region<'a>(mapping: &'a [u8], m: &Projection<'_>) -> Result<(&'a [u8], usize)
     Ok((&mapping[start..end.min(mapping.len())], off - start))
 }
 
-// The page binding cannot outlive the immutable mapping. Each dispatch
-// exclusively borrows this session's activation and reduction scratch.
+// Scratch is owned by the submitting batch, never by the binding.
 pub struct Head<'a> {
     handle: usize,
     _pages: &'a [u8],
@@ -90,7 +90,7 @@ pub struct Head<'a> {
 }
 impl Drop for Head<'_> {
     fn drop(&mut self) {
-        // SAFETY: unique owner, all commands are synchronous.
+        // SAFETY: commands retain their buffers independently.
         unsafe { oxe_fitq_destroy(self.handle) }
     }
 }
@@ -141,24 +141,24 @@ impl<'a> Head<'a> {
         benchmark: Option<&mut f64>,
     ) -> Result<Vec<u32>> {
         let rows = acts.len() / self.blocks;
-        if !(1..=16).contains(&rows) || acts.len() != rows * self.blocks {
+        if !(1..=2048).contains(&rows) || acts.len() != rows * self.blocks {
             return Err(invalid());
         }
-        let mut out = vec![0; rows * if greedy { 12 } else { self.n }];
-        // SAFETY: checked full A8 rows and matching output record count.
-        if !unsafe {
-            oxe_fitq_head(
-                self.handle,
-                acts.as_ptr(),
-                rows as u32,
-                greedy,
-                out.as_mut_ptr(),
-                benchmark.map_or(std::ptr::null_mut(), std::ptr::from_mut),
-            )
-        } {
-            return Err(Error::other("Metal FITQ dispatch failed"));
+        let mut batch = FitqMetalBatch::begin(scratch(self.blocks * 128, self.n, rows, false)?)?;
+        batch.push(
+            self.handle,
+            None,
+            Input::Prepared(acts),
+            rows,
+            self.n,
+            greedy,
+            benchmark.is_some(),
+        )?;
+        let done = batch.commit(|| Ok(()))?;
+        if let Some(seconds) = benchmark {
+            *seconds = done.seconds / 18.;
         }
-        Ok(out)
+        Ok(done.output(0)?.iter().map(|x| x.to_bits()).collect())
     }
 }
 
@@ -187,15 +187,14 @@ pub fn allocated_bytes() -> usize {
     unsafe { oxe_fitq_allocated(SOURCE.as_ptr()) }
 }
 
-/// Borrow a complete page-aligned FITQ2 shard. Scratch is shared between
-/// its tensors, so submit requires exclusive access even for disjoint planes.
+/// Immutable, page-aligned FITQ2 shard.
 pub struct Shard<'a> {
     handle: usize,
     pages: &'a [u8],
 }
 impl Drop for Shard<'_> {
     fn drop(&mut self) {
-        // SAFETY: unique owner, all submissions have completed.
+        // SAFETY: commands retain their buffers independently.
         unsafe { oxe_fitq_destroy(self.handle) }
     }
 }
@@ -242,42 +241,218 @@ impl<'a> Shard<'a> {
         tokens: usize,
         out: &mut [f32],
     ) -> Result<()> {
-        let offsets = self.offsets(m)?;
-        let dims = dimensions(m)?;
-        let n = m.plan.n;
-        if !(1..=2048).contains(&tokens)
-            || a.len() != tokens * (m.plan.k / 128)
-            || out.len() != tokens * n
-        {
+        let (k, n) = (m.plan.k, m.plan.n);
+        let mut batch = FitqMetalBatch::begin(scratch(k, n, tokens, false)?)?;
+        if a.len() != tokens * (k / 128) || out.len() != tokens * n {
             return Err(invalid());
         }
-        let mut panel = Vec::new();
-        for (i, dst) in out.chunks_mut(16 * n).enumerate() {
-            let rows = dst.len() / n;
-            let src = if tokens <= 16 {
-                a
-            } else {
-                panel.clear();
-                for block in a.chunks_exact(tokens) {
-                    panel.extend_from_slice(&block[i * 16..][..rows]);
-                }
-                &panel
-            };
-            // SAFETY: complete block-major panel and output; offsets
-            // checked within the live mapping. Synchronous, no retained I/O.
-            if !unsafe {
-                oxe_fitq_project(
-                    self.handle,
-                    dims.as_ptr(),
-                    offsets.as_ptr(),
-                    src.as_ptr(),
-                    rows as u32,
-                    dst.as_mut_ptr(),
-                )
-            } {
-                return Err(Error::other("Metal FITQ resident projection failed"));
-            }
-        }
+        batch.push(
+            self.handle,
+            Some((dimensions(m)?, self.offsets(m)?)),
+            Input::Prepared(a),
+            tokens,
+            n,
+            false,
+            false,
+        )?;
+        out.copy_from_slice(batch.commit(|| Ok(()))?.output(0)?);
         Ok(())
     }
+}
+
+enum Input<'a> {
+    Prepared(&'a [Activation128]),
+    Raw(&'a [f32], Option<&'a [u8]>),
+}
+
+// Includes top-two scratch, alignment and optional expanded four-row A8.
+fn scratch(k: usize, n: usize, rows: usize, raw: bool) -> Result<usize> {
+    if !(1..=2048).contains(&rows) || !(128..=8192).contains(&k) || !(16..=262144).contains(&n) {
+        return Err(invalid());
+    }
+    let a = if rows == 4 { 2080 } else { 136 * rows };
+    Ok(96
+        + (k / 128) * a
+        + rows * (4 * n + 20 * n.div_ceil(512) + 48)
+        + if raw { 4 * k * rows + k / 8 } else { 0 })
+}
+
+/// Upper bound for a raw projection, including both activation layouts.
+pub fn projection_bytes(k: usize, n: usize, rows: usize) -> Result<usize> {
+    scratch(k, n, rows, true)
+}
+
+/// An exclusive arena lease. Only the immutable backing pages must live
+/// through submission. Inputs and descriptor arrays are copied at encode.
+pub struct FitqMetalBatch<'a> {
+    handle: usize,
+    bytes: usize,
+    outputs: Vec<(usize, usize)>,
+    pages: std::marker::PhantomData<&'a [u8]>,
+}
+impl Drop for FitqMetalBatch<'_> {
+    fn drop(&mut self) {
+        // SAFETY: unique lease. A panic during overlap drains the command.
+        unsafe { oxe_fitq_end(self.handle) }
+    }
+}
+impl<'a> FitqMetalBatch<'a> {
+    pub fn begin(bytes: usize) -> Result<Self> {
+        // SAFETY: static source. Native admission enforces the pool budget.
+        let handle = unsafe { oxe_fitq_begin(SOURCE.as_ptr(), bytes) };
+        if handle == 0 {
+            return Err(Error::other("Metal FITQ scratch unavailable"));
+        }
+        Ok(Self {
+            handle,
+            bytes,
+            outputs: Vec::new(),
+            pages: std::marker::PhantomData,
+        })
+    }
+
+    pub fn encode(
+        &mut self,
+        shard: &Shard<'a>,
+        m: &Projection<'_>,
+        x: &[f32],
+        signs: Option<&[u8]>,
+    ) -> Result<usize> {
+        let offsets = shard.offsets(m)?;
+        let rows = raw_rows(x, m.plan.k, signs)?;
+        self.push(
+            shard.handle,
+            Some((dimensions(m)?, offsets)),
+            Input::Raw(x, signs),
+            rows,
+            m.plan.n,
+            false,
+            false,
+        )
+    }
+
+    pub fn encode_head(
+        &mut self,
+        head: &Head<'a>,
+        x: &[f32],
+        signs: Option<&[u8]>,
+        greedy: bool,
+    ) -> Result<usize> {
+        let rows = raw_rows(x, head.blocks * 128, signs)?;
+        self.push(
+            head.handle,
+            None,
+            Input::Raw(x, signs),
+            rows,
+            head.n,
+            greedy,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push(
+        &mut self,
+        handle: usize,
+        planes: Option<([u32; 4], [usize; 3])>,
+        input: Input<'_>,
+        rows: usize,
+        n: usize,
+        greedy: bool,
+        benchmark: bool,
+    ) -> Result<usize> {
+        let (dims, offsets) = planes
+            .as_ref()
+            .map_or((std::ptr::null(), std::ptr::null()), |(d, o)| {
+                (d.as_ptr(), o.as_ptr())
+            });
+        let (src, signs, raw) = match input {
+            Input::Prepared(a) => (a.as_ptr().cast(), std::ptr::null(), false),
+            Input::Raw(x, s) => (
+                x.as_ptr().cast(),
+                s.map_or(std::ptr::null(), <[u8]>::as_ptr),
+                true,
+            ),
+        };
+        // SAFETY: callers checked complete rows and live binding planes.
+        // No borrowed I/O is retained. Native code checks each arena range.
+        let off = unsafe {
+            oxe_fitq_encode(
+                self.handle,
+                handle,
+                dims,
+                offsets,
+                src,
+                signs,
+                rows as u32,
+                raw,
+                greedy,
+                benchmark,
+            )
+        };
+        let len = rows * if greedy { 12 } else { n };
+        if !off.is_multiple_of(4) || off > self.bytes || len > (self.bytes - off) / 4 {
+            return Err(Error::other("Metal FITQ encode failed"));
+        }
+        let index = self.outputs.len();
+        self.outputs.push((off, len));
+        Ok(index)
+    }
+
+    /// Submit asynchronously, run independent host work, then wait once.
+    /// Keeping the in-flight owner private prevents forgetting a guard from
+    /// releasing borrowed no-copy pages while the GPU is still reading.
+    pub fn commit(self, overlap: impl FnOnce() -> Result<()>) -> Result<CompletedBatch<'a>> {
+        if self.outputs.is_empty() {
+            return Err(invalid());
+        }
+        // SAFETY: consuming self excludes further encoding or a second commit.
+        unsafe { oxe_fitq_commit(self.handle) };
+        overlap()?;
+        let mut seconds = 0.;
+        // SAFETY: command submitted, arena still exclusively leased.
+        let base = unsafe { oxe_fitq_wait(self.handle, &mut seconds) };
+        if base.is_null() {
+            return Err(Error::other("Metal FITQ command failed"));
+        }
+        Ok(CompletedBatch {
+            batch: self,
+            base,
+            seconds,
+        })
+    }
+}
+
+fn raw_rows(x: &[f32], k: usize, signs: Option<&[u8]>) -> Result<usize> {
+    let rows = x.len() / k;
+    if !(1..=2048).contains(&rows)
+        || x.len() != rows * k
+        || signs.is_some_and(|s| s.len() != k / 8)
+        || !x.iter().all(|v| v.abs() <= f32::MAX / 256.)
+    {
+        return Err(invalid());
+    }
+    Ok(rows)
+}
+
+pub struct CompletedBatch<'a> {
+    batch: FitqMetalBatch<'a>,
+    base: *const u8,
+    seconds: f64,
+}
+impl CompletedBatch<'_> {
+    pub fn output(&self, index: usize) -> Result<&[f32]> {
+        let &(offset, len) = self.batch.outputs.get(index).ok_or_else(invalid)?;
+        // SAFETY: checked alignment and bounds at encode. Completed GPU writes
+        // are visible on unified memory and this borrow prevents arena reuse.
+        Ok(unsafe { std::slice::from_raw_parts(self.base.add(offset).cast(), len) })
+    }
+}
+
+/// Per-thread command, blocking wait and equivalent 16-row panel counts.
+pub fn submission_counts() -> [u64; 3] {
+    let mut counts = [0; 3];
+    // SAFETY: fixed three-element native record.
+    unsafe { oxe_fitq_counts(counts.as_mut_ptr()) };
+    counts
 }

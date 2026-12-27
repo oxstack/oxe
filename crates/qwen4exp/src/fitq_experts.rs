@@ -1028,6 +1028,18 @@ impl<'a> Experts<'a> {
         let slots = scatter_routes(routes, buckets, order)?;
         let contributions = &mut self.contributions;
         contributions.resize(slots * k, 0.);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if rows[0][0].on_metal() {
+            return crate::fitq_engine::metal::experts(
+                rows,
+                order,
+                buckets,
+                x,
+                contributions,
+                routes,
+                out,
+            );
+        }
         let groups = &mut self.groups;
         let mut used = 0;
         for &e in order.iter() {
