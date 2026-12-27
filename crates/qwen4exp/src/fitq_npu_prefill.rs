@@ -1,6 +1,6 @@
 //! Explicit Hexagon v73 prefill. Never retry a failed RPC on CPU.
 use fitq::{activation::Activation128, code::CodeId, cpu::Projection, descriptor::TileOrder};
-use oxn::fitq::{Code, PreparedOutput, Shape, Staging, Stats};
+use oxn::fitq::{Code, Shape, Staging, Stats};
 use std::io::{Error, Result};
 pub const UBATCH: usize = 2048;
 /// Allocate once per session, including both 64 MiB weight slots.
@@ -45,9 +45,22 @@ pub(super) fn expert<'a>(
     act: &'a [i8],
     alpha: &'a [f32],
 ) -> Result<oxn::fitq::Expert<'a>> {
+    for m in row {
+        m.checked()?.ok_or_else(unsupported)?;
+    }
+    streamed_expert(row, act, alpha)
+}
+
+/// Only describe the streams. For paged weights, the loader checks scales
+/// after the adjacent direct read and before publishing the command.
+pub(super) fn streamed_expert<'a>(
+    row: &'a [crate::fitq_model::Matrix<'_>; 3],
+    act: &'a [i8],
+    alpha: &'a [f32],
+) -> Result<oxn::fitq::Expert<'a>> {
     let projection = |i: usize| -> Result<oxn::fitq::Projection<'a>> {
         let p = row[i].projection();
-        if p.out_signs.is_none() || row[i].checked()?.is_none() {
+        if p.out_signs.is_none() {
             return Err(unsupported());
         }
         Ok(oxn::fitq::Projection {
@@ -181,21 +194,20 @@ pub(super) fn wait(
     tokens: usize,
     out: &mut [f32],
 ) -> Result<Stats> {
-    let mut padded = vec![];
-    let dst = if tokens.is_multiple_of(64) {
-        &mut *out
-    } else {
-        padded.resize(tokens.next_multiple_of(64) * (out.len() / tokens), 0.);
-        &mut padded
-    };
-    let stats = stage
-        .wait_with(PreparedOutput::Scaled(dst), |src, dst| {
-            copy(team, src, dst, 4 << 20)
-        })
-        .map_err(Error::other)?;
-    if !padded.is_empty() {
-        out.copy_from_slice(&padded[..out.len()])
+    let (stats, padded) = stage.wait_scaled_rows().map_err(Error::other)?;
+    if !(1..=UBATCH).contains(&tokens)
+        || !out.len().is_multiple_of(tokens)
+        || (out.len() / tokens).checked_mul(tokens.next_multiple_of(64)) != Some(padded.len())
+    {
+        return Err(unsupported());
     }
+    copy(
+        team,
+        bytemuck::cast_slice(&padded[..out.len()]),
+        bytemuck::cast_slice_mut(out),
+        4 << 20,
+    )
+    .map_err(Error::other)?;
     Ok(stats)
 }
 /// Input is block-major A8; zero rows pad the last physical HMX stripe.

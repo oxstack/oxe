@@ -270,7 +270,12 @@ impl<'a> Staging<'a> {
         self.banks.backend.prefill_stream(active);
     }
     fn idle(&self) -> Result<(), String> {
-        if self.pending.is_some() || self.banks.busy() || self.banks.backend.session_failed() {
+        if self.pending.is_some()
+            || self.banks.busy()
+            || self.banks.backend.session_failed()
+            || self.held.is_some_and(|s| s != 0)
+            || (self.lanes.len() > 1 && self.held.is_none())
+        {
             Err("FITQ2: busy or failed".into())
         } else {
             Ok(())
@@ -484,8 +489,12 @@ impl<'a> Staging<'a> {
     }
     /// Drain a scaled command and borrow the padded rows in place.
     pub fn wait_scaled_view(&mut self) -> Result<&[f32], String> {
+        self.wait_scaled_rows().map(|(_, rows)| rows)
+    }
+    /// Return the DSP counters and padded row view without copying the padding.
+    pub fn wait_scaled_rows(&mut self) -> Result<(Stats, &[f32]), String> {
         let pending = self.pending.take().ok_or("FITQ2: no submission")?;
-        self.banks.backend.stream_wait_u32_rsp(pending.command)?;
+        let response = self.banks.backend.stream_wait_u32_rsp(pending.command)?;
         self.reusable = pending.dense_input.map(|(m, k)| (m, k, pending.scaled));
         if !pending.scaled {
             return Err("FITQ2: expected scaled output".into());
@@ -493,7 +502,7 @@ impl<'a> Staging<'a> {
         // SAFETY: the completed command initialized exactly this validated
         // extent. The mutable borrow prevents resubmission while it is read.
         let bytes = unsafe { std::slice::from_raw_parts(self.buf[3].ptr, pending.elements * 4) };
-        output_view(bytes)
+        Ok((Stats::from_response(response), output_view(bytes)?))
     }
     pub fn wait_with(
         &mut self,
@@ -535,7 +544,7 @@ struct Pending {
     // Only a dense projection leaves the activation layout intact.
     dense_input: Option<(usize, usize)>,
 }
-/// Four exclusive session-0 mappings, including two weight slots capped at 64 MiB each.
+/// Four dense mappings, optionally followed by disjoint MoE preparation banks.
 /// The backend borrow prevents remapping or releasing a slot during execution.
 pub struct Staging<'a> {
     banks: crate::bf16::Staging<'a>,
@@ -544,11 +553,17 @@ pub struct Staging<'a> {
     prepared: Option<(Shape, bool)>,
     reusable: Option<(usize, usize, bool)>,
     pending: Option<Pending>,
+    lanes: Vec<[Lane; 2]>,
+    held: Option<usize>,
+    cache: u64,
 }
 impl Drop for Staging<'_> {
     fn drop(&mut self) {
         if let Some(pending) = self.pending.take() {
             let _ = self.banks.backend.stream_wait_u32_rsp(pending.command);
+        }
+        if let Some(held) = self.held.take() {
+            let _ = self.banks.backend.set_resmode(held, false);
         }
         self.banks.release();
         while let Some(b) = self.buf.pop() {
@@ -576,6 +591,9 @@ impl<'a> Staging<'a> {
             prepared: None,
             reusable: None,
             pending: None,
+            lanes: Vec::new(),
+            held: None,
+            cache: 0,
         };
         for size in [x, w, w, y] {
             let b = s.banks.backend.alloc(0, size.next_multiple_of(4096))?;
@@ -733,7 +751,7 @@ pub(crate) fn moe_sizes(
     }
     Ok([x, w, y])
 }
-fn layout(k: usize, ff: usize, experts: &[Expert]) -> Result<[usize; 3], String> {
+fn layout(k: usize, ff: usize, experts: &[Expert], streamed: bool) -> Result<[usize; 3], String> {
     if k == 0 || experts.len() > 32 {
         return Err("FITQ2_MOE: dimensions".into());
     }
@@ -754,7 +772,7 @@ fn layout(k: usize, ff: usize, experts: &[Expert]) -> Result<[usize; 3], String>
             if p.weights.len() != k * ff / 16 * p.code as usize
                 || p.row.len() != n
                 || !p.unit.is_finite()
-                || !p.row.iter().all(|x| x.is_finite())
+                || (!streamed && !p.row.iter().all(|x| x.is_finite()))
                 || p.out_signs.is_some_and(|s| s.len() != n / 8)
             {
                 return Err("FITQ2_MOE: invalid projection".into());
@@ -876,7 +894,7 @@ impl<'a> Staging<'a> {
         ff: usize,
         experts: &[Expert],
     ) -> Result<Self, String> {
-        let sizes = layout(k, ff, experts)?;
+        let sizes = layout(k, ff, experts, false)?;
         if (backend.vtcm_bytes() as usize) < moe_qfloat_vtcm(k, ff) {
             return Err("FITQ2_MOE: insufficient VTCM".into());
         }
@@ -930,7 +948,7 @@ impl<'a> Staging<'a> {
         self.idle()?;
         self.prepared = None;
         self.reusable = None;
-        let [xb, wb, yb] = layout(k, ff, experts)?;
+        let [xb, wb, yb] = layout(k, ff, experts, false)?;
         let (x, w, y) = (self.buf[0], self.buf[1 + self.next], self.buf[3]);
         if xb > x.len
             || offset & 3 != 0
@@ -949,38 +967,12 @@ impl<'a> Staging<'a> {
                 std::slice::from_raw_parts_mut(w.ptr.add(offset), wb),
             )
         };
-        let mut upload = std::time::Duration::ZERO;
-        data[..256].fill(0);
-        let (mut pos, mut wp) = (256, 0);
-        for (i, e) in experts.iter().enumerate() {
-            let m = e.act.len() / k;
-            data[i * 8..i * 8 + 4].copy_from_slice(&(m as u32).to_le_bytes());
-            data[i * 8 + 4..i * 8 + 7].copy_from_slice(&[
-                e.gate.code as _,
-                e.up.code as _,
-                e.down.code as _,
-            ]);
-            pack_panels(data, &mut pos, k, e.act, e.alpha);
-            let start = std::time::Instant::now();
-            for p in [e.gate, e.up, e.down] {
-                let stream = &mut weights[wp..wp + p.weights.len()];
-                if packed {
-                    transpose::<false>(p.weights, stream, p.code);
-                } else {
-                    stream.copy_from_slice(p.weights);
-                }
-                wp += p.weights.len();
-                for val in std::iter::once(&p.unit).chain(p.row) {
-                    weights[wp..wp + 4].copy_from_slice(&val.to_le_bytes());
-                    wp += 4;
-                }
-                put_signs(&mut weights[wp..wp + p.row.len() / 8], p.out_signs);
-                wp += p.row.len() / 8;
-            }
-            put_signs(&mut weights[wp..wp + ff / 8], e.down_signs);
-            wp += ff / 8;
-            upload += start.elapsed();
+        let upload = MoePayload {
+            x: data,
+            w: weights,
         }
+        .pack(k, ff, experts, packed, None, false)
+        .map_err(|e| e.to_string())?;
         self.next ^= 1;
         Ok(ResidentMoe {
             backend: self.banks.backend,
@@ -999,6 +991,371 @@ impl<'a> Staging<'a> {
             yb,
             upload,
         })
+    }
+}
+/// A producer can fill one bank while the owner runs the other. Only ordinary
+/// slices cross the thread boundary. The backend and output mappings stay on
+/// the FastRPC owner. No command can be published after a partial read.
+pub struct MoeBank<'a> {
+    x: &'a mut [u8],
+    w: &'a mut [u8],
+    command: Option<([u32; 8], usize)>,
+    cache: Option<(usize, &'a mut u64)>,
+}
+
+/// A pager may lend a single projection at a time, including from a reusable
+/// direct-I/O buffer. Return the adjacent row scales with the stream so that
+/// first touch never faults the file mapping just to load its scales. Both
+/// slices are consumed before requesting the next projection.
+pub trait MoeSource {
+    fn load(&mut self, expert: usize, projection: usize) -> std::io::Result<(&[u8], &[f32])>;
+}
+
+#[derive(Clone, Copy)]
+struct Lane {
+    x: Buf,
+    w: Buf,
+    y: Buf,
+    cmd: Option<Buf>,
+}
+
+pub struct MoeRunner<'a> {
+    backend: &'a mut dyn sealed::Engine,
+    lanes: [Option<Lane>; 2],
+    held: &'a mut Option<usize>,
+}
+
+impl Staging<'_> {
+    /// Additional mapped bytes beyond the ordinary four dense slots. A second
+    /// PD needs its own output, weights and a single OXN_OP_BATCH descriptor.
+    pub fn pipeline_bytes(sessions: usize) -> Result<usize, String> {
+        match sessions {
+            1..=4 => Ok(MOE_X + (sessions - 1) * (2 * (MOE_X + MOE_W) + MOE_Y + 4096)),
+            _ => Err("FITQ2_MOE: expected 1..=4 sessions".into()),
+        }
+    }
+
+    /// Borrow two disjoint preparation banks when provisioned. Basic staging
+    /// still supports one bank, for small shapes and slot-constrained callers.
+    pub fn moe_banks(
+        &mut self,
+        layer: usize,
+    ) -> Result<(MoeRunner<'_>, MoeBank<'_>, Option<MoeBank<'_>>), String> {
+        self.idle()?;
+        self.prepared = None;
+        self.reusable = None;
+        // Each PD owns a complete pair. Move HOLD at most once per MoE
+        // layer in each direction, never between its consecutive commands.
+        let (first, second) = if self.lanes.is_empty() {
+            (
+                Lane {
+                    x: self.buf[0],
+                    w: self.buf[1 + layer % 2],
+                    y: self.buf[3],
+                    cmd: None,
+                },
+                None,
+            )
+        } else {
+            let pair = self.lanes[layer % self.lanes.len()];
+            let side = layer / self.lanes.len() % 2;
+            (pair[side], Some(pair[1 - side]))
+        };
+        fn bank(lane: Lane, cache: Option<(usize, &mut u64)>) -> MoeBank<'_> {
+            // SAFETY: the private lanes above select distinct live mappings.
+            // The borrow of Staging prevents reuse, free or remap until the
+            // scoped producer and all synchronous consumers have returned.
+            unsafe {
+                MoeBank {
+                    x: std::slice::from_raw_parts_mut(lane.x.ptr, lane.x.len),
+                    w: std::slice::from_raw_parts_mut(lane.w.ptr, lane.w.len),
+                    command: None,
+                    cache,
+                }
+            }
+        }
+        Ok((
+            MoeRunner {
+                backend: self.banks.backend,
+                lanes: [Some(first), second],
+                held: &mut self.held,
+            },
+            bank(first, Some((layer, &mut self.cache))),
+            second.map(|lane| bank(lane, None)),
+        ))
+    }
+}
+
+const MOE_X: usize = 2048 * 68 * 2048 / 64 + 4096;
+const MOE_W: usize = 64 << 20;
+const MOE_Y: usize = 2048 * 2048 * 4;
+
+impl<'a> Staging<'a> {
+    /// Reserve all mappings before installing BF16 banks. No mapping changes
+    /// or heap allocation on the dispatch path. Hold VTCM on just one PD.
+    pub fn new_pipelined(
+        backend: &'a mut impl sealed::Engine,
+        shape: Shape,
+    ) -> Result<Self, String> {
+        let sessions = backend.sessions();
+        Self::pipeline_bytes(sessions)?;
+        if sessions > 1 && !backend.supports_batch() {
+            return Err("FITQ2_MOE: multi-PD requires batch support".into());
+        }
+        let mut s = Self::new(backend, shape)?;
+        if s.buf[3].slot as usize >= MAX_SLOTS - 2 {
+            return Err("FITQ2_MOE: preserve batch slot".into());
+        }
+        let x1 = s.banks.backend.alloc(0, MOE_X)?;
+        s.buf.push(x1);
+        let primary = Lane {
+            x: s.buf[0],
+            w: s.buf[1],
+            y: s.buf[3],
+            cmd: None,
+        };
+        s.lanes.push([
+            primary,
+            Lane {
+                x: x1,
+                w: s.buf[2],
+                ..primary
+            },
+        ]);
+        for session in 1..sessions {
+            let mut reserve = |size, commands| {
+                let b = if commands {
+                    s.banks.backend.alloc_commands(session, size)?
+                } else {
+                    s.banks.backend.alloc(session, size)?
+                };
+                s.buf.push(b);
+                if b.slot as usize >= MAX_SLOTS - 1 {
+                    return Err(String::from("FITQ2_MOE: preserve batch slot"));
+                }
+                Ok(b)
+            };
+            let y = reserve(MOE_Y, false)?;
+            let cmd = Some(reserve(4096, true)?);
+            let mut lane = || -> Result<Lane, String> {
+                Ok(Lane {
+                    x: reserve(MOE_X, false)?,
+                    w: reserve(MOE_W, false)?,
+                    y,
+                    cmd,
+                })
+            };
+            s.lanes.push([lane()?, lane()?]);
+        }
+        if sessions > 1 {
+            s.banks.backend.set_resmode(0, true)?;
+            s.held = Some(0);
+        }
+        Ok(s)
+    }
+}
+
+impl MoeRunner<'_> {
+    fn select(&mut self, session: usize) -> Result<(), String> {
+        if self.lanes[1].is_some() && self.backend.sessions() > 1 && *self.held != Some(session) {
+            if let Some(prev) = *self.held {
+                self.backend.set_resmode(prev, false)?;
+                *self.held = None;
+            }
+            self.backend.set_resmode(session, true)?;
+            *self.held = Some(session);
+        }
+        Ok(())
+    }
+
+    /// Restore the dense PD before returning to the trunk, even on a loader error.
+    pub fn finish(mut self) -> Result<(), String> {
+        self.select(0)
+    }
+
+    pub fn run(&mut self, bank: &MoeBank<'_>, qfloat: bool) -> Result<&[f32], String> {
+        let (mut cmd, yb) = bank.command.ok_or("FITQ2_MOE: incomplete bank")?;
+        let lane = self
+            .lanes
+            .iter()
+            .flatten()
+            .find(|lane| {
+                std::ptr::eq(lane.x.ptr, bank.x.as_ptr())
+                    && std::ptr::eq(lane.w.ptr, bank.w.as_ptr())
+            })
+            .copied()
+            .ok_or("FITQ2_MOE: foreign bank")?;
+        let (k, ff) = (cmd[4] as usize, cmd[5] as usize);
+        let need = if qfloat {
+            moe_qfloat_vtcm(k, ff)
+        } else {
+            moe_vtcm(k, ff)
+        };
+        if yb > lane.y.len || (self.backend.vtcm_bytes() as usize) < need {
+            return Err("FITQ2_MOE: output or VTCM capacity".into());
+        }
+        cmd[..3].copy_from_slice(&[lane.x.slot, lane.w.slot, lane.y.slot]);
+        if qfloat {
+            cmd[7] |= 8;
+        }
+        let session = lane.x.session as usize;
+        self.select(session)?;
+        if let Some(slot) = lane.cmd {
+            let mut sub = crate::BatchCmd {
+                op: crate::OP_FITQ2_MOE,
+                ver: crate::OXN_PROTO_VER,
+                a: [0; 14],
+            };
+            sub.a[..8].copy_from_slice(&cmd);
+            // SAFETY: dedicated page-sized mapping, no pending command.
+            // The synchronous batch consumes this single 64-byte descriptor.
+            unsafe { slot.ptr.cast::<crate::BatchCmd>().write(sub) };
+            self.backend.batch(
+                session,
+                &crate::BatchArgs {
+                    cmd_slot: slot.slot,
+                    count: 1,
+                    ..Default::default()
+                },
+            )?;
+        } else {
+            self.backend.execute_moe(cmd)?;
+        }
+        // SAFETY: the synchronous command wrote exactly the validated logical
+        // rows. Only the runner can reuse Y, after this borrow ends.
+        output_view(unsafe { std::slice::from_raw_parts(lane.y.ptr, yb) })
+    }
+}
+
+impl MoeBank<'_> {
+    pub fn prepare(
+        &mut self,
+        k: usize,
+        ff: usize,
+        experts: &[Expert<'_>],
+        packed: bool,
+        source: Option<&mut dyn MoeSource>,
+    ) -> std::io::Result<()> {
+        self.command = None;
+        let [xb, wb, yb] =
+            layout(k, ff, experts, source.is_some()).map_err(std::io::Error::other)?;
+        // Forty FQ6 shared experts fit at fixed offsets in the unused tails of
+        // the two 64 MiB dense weight banks. No pointer identity or route hash
+        // is trusted. Compare each stream byte-for-byte before eliding a write,
+        // including after a larger dense or routed job overwrote that region.
+        let cache = self.cache.as_ref().map(|c| c.0).filter(|&layer| {
+            layer < 40
+                && experts.len() == 1
+                && k == 2048
+                && ff == 512
+                && [experts[0].gate, experts[0].up, experts[0].down]
+                    .iter()
+                    .all(|p| p.code == Code::Fq6)
+                && self.w.len() >= MOE_W
+        });
+        let offset = cache.map_or(0, |layer| MOE_W - (1 + layer / 2) * wb);
+        if xb > self.x.len() || offset + wb > self.w.len() || offset + wb > MOE_W {
+            return Err(std::io::Error::other("FITQ2_MOE: staging capacity"));
+        }
+        let bit = cache.map_or(0, |layer| 1u64 << layer);
+        let mut data = MoePayload {
+            x: &mut self.x[..xb],
+            w: &mut self.w[offset..offset + wb],
+        };
+        data.pack(
+            k,
+            ff,
+            experts,
+            packed,
+            source,
+            self.cache.as_ref().is_some_and(|(_, v)| **v & bit != 0),
+        )?;
+        if let Some((_, mask)) = &mut self.cache {
+            **mask |= bit;
+        }
+        self.command = Some((
+            [
+                0,
+                0,
+                0,
+                experts.len() as _,
+                k as _,
+                ff as _,
+                offset as _,
+                if packed { 4 } else { 0 },
+            ],
+            yb,
+        ));
+        Ok(())
+    }
+}
+
+struct MoePayload<'a> {
+    x: &'a mut [u8],
+    w: &'a mut [u8],
+}
+impl MoePayload<'_> {
+    fn pack(
+        &mut self,
+        k: usize,
+        ff: usize,
+        experts: &[Expert<'_>],
+        packed: bool,
+        mut source: Option<&mut dyn MoeSource>,
+        cached: bool,
+    ) -> std::io::Result<std::time::Duration> {
+        let data = &mut *self.x;
+        let weights = &mut *self.w;
+        let mut upload = std::time::Duration::ZERO;
+        data[..256].fill(0);
+        let (mut pos, mut wp) = (256, 0);
+        for (i, e) in experts.iter().enumerate() {
+            let m = e.act.len() / k;
+            data[i * 8..i * 8 + 4].copy_from_slice(&(m as u32).to_le_bytes());
+            data[i * 8 + 4..i * 8 + 7].copy_from_slice(&[
+                e.gate.code as _,
+                e.up.code as _,
+                e.down.code as _,
+            ]);
+            pack_panels(data, &mut pos, k, e.act, e.alpha);
+            let start = std::time::Instant::now();
+            for (j, p) in [e.gate, e.up, e.down].into_iter().enumerate() {
+                let (src, row) = match &mut source {
+                    Some(reader) => {
+                        let (src, row) = reader.load(i, j)?;
+                        if row.len() != p.row.len() || !row.iter().all(|x| x.is_finite()) {
+                            return Err(std::io::Error::other(
+                                "FITQ2_MOE: invalid streamed scales",
+                            ));
+                        }
+                        (src, row)
+                    }
+                    None => (p.weights, p.row),
+                };
+                if src.len() != p.weights.len() {
+                    return Err(std::io::Error::other("FITQ2_MOE: invalid stream size"));
+                }
+                let stream = &mut weights[wp..wp + p.weights.len()];
+                if !cached || stream != src {
+                    if packed {
+                        transpose::<false>(src, stream, p.code);
+                    } else {
+                        stream.copy_from_slice(src);
+                    }
+                }
+                wp += p.weights.len();
+                for val in std::iter::once(&p.unit).chain(row) {
+                    weights[wp..wp + 4].copy_from_slice(&val.to_le_bytes());
+                    wp += 4;
+                }
+                put_signs(&mut weights[wp..wp + p.row.len() / 8], p.out_signs);
+                wp += p.row.len() / 8;
+            }
+            put_signs(&mut weights[wp..wp + ff / 8], e.down_signs);
+            wp += ff / 8;
+            upload += start.elapsed();
+        }
+        Ok(upload)
     }
 }
 fn pack_panels(data: &mut [u8], pos: &mut usize, k: usize, act: &[i8], alpha: &[f32]) {
@@ -1332,6 +1689,175 @@ mod tests {
     }
 
     #[test]
+    fn producer_banks_are_independent_and_failed_loads_cannot_dispatch() {
+        struct ShortRead;
+        impl MoeSource for ShortRead {
+            fn load(&mut self, _: usize, _: usize) -> std::io::Result<(&[u8], &[f32])> {
+                Ok((&[], &[1.; 128]))
+            }
+        }
+        let mut backend = Emu::new(1 << 20, 1);
+        let shape = Shape {
+            m: 64,
+            k: 256,
+            n: 512,
+            code: Code::Plain8,
+        };
+        let weights: Vec<_> = (0..5120).map(|i| (i * 7 + i / 251) as u8).collect();
+        let p = Projection {
+            code: Code::Fq2p5,
+            weights: &weights,
+            unit: 0.01,
+            row: &[1.; 128],
+            out_signs: None,
+        };
+        let x: Vec<_> = (0..64 * 128).map(|i| (i * 17 + i / 137) as i8).collect();
+        let first = Expert {
+            act: &x,
+            alpha: &[0.001; 64],
+            gate: p,
+            up: p,
+            down: p,
+            down_signs: None,
+        };
+        let second = Expert {
+            act: &x[..17 * 128],
+            alpha: &[0.01; 17],
+            ..first
+        };
+        {
+            let mut stage = Staging::new_pipelined(&mut backend, shape).unwrap();
+            let expected = stage
+                .prepare_moe(128, 128, &[first], 0)
+                .unwrap()
+                .run_view(false)
+                .unwrap()
+                .to_vec();
+            let (mut runner, mut a, b) = stage.moe_banks(0).unwrap();
+            let mut b = b.unwrap();
+            a.prepare(128, 128, &[first], true, None).unwrap();
+            b.prepare(128, 128, &[second], false, None).unwrap();
+            assert_eq!(runner.run(&a, false).unwrap(), expected);
+            assert_eq!(runner.run(&b, true).unwrap().len(), 17 * 128);
+            assert!(b
+                .prepare(128, 128, &[second], true, Some(&mut ShortRead))
+                .is_err());
+            assert!(runner.run(&b, false).is_err());
+            assert_eq!(runner.run(&a, false).unwrap(), expected);
+            runner.finish().unwrap();
+        }
+        assert_eq!(backend.fitq_slots().unwrap(), 0);
+        for n in [0, 5, usize::MAX] {
+            assert!(Staging::pipeline_bytes(n).is_err());
+        }
+    }
+
+    #[test]
+    fn shared_panel_rechecks_after_overwrite_and_refreshes_scales() {
+        let mut x = vec![0; 256 + 68 * 2048];
+        let mut w = vec![0; MOE_W];
+        let mut cache = 0;
+        let mut bank = MoeBank {
+            x: &mut x,
+            w: &mut w,
+            command: None,
+            cache: Some((39, &mut cache)),
+        };
+        let weights = vec![42; 2048 * 512 * 12 / 16];
+        let p = Projection {
+            code: Code::Fq6,
+            weights: &weights,
+            unit: 0.125,
+            row: &[1.; 512],
+            out_signs: None,
+        };
+        let mut e = Expert {
+            act: &[1; 2048],
+            alpha: &[1.; 16],
+            gate: p,
+            up: p,
+            down: Projection {
+                row: &[1.; 2048],
+                ..p
+            },
+            down_signs: None,
+        };
+        bank.prepare(2048, 512, &[e], true, None).unwrap();
+        let offset = bank.command.unwrap().0[6] as usize;
+        assert!(offset >= 16 << 20);
+        bank.w[offset] = 77;
+        e.gate.unit = 0.5;
+        bank.prepare(2048, 512, &[e], true, None).unwrap();
+        assert_eq!(bank.w[offset], 42);
+        let unit = offset + weights.len();
+        assert_eq!(bank.w[unit..unit + 4], 0.5f32.to_le_bytes());
+        assert_eq!(cache, 1 << 39);
+    }
+
+    #[cfg(feature = "device")]
+    #[test]
+    #[ignore = "requires attended Hexagon v73 with four available PDs"]
+    fn live_pipelined_moe_matches_single_pd_per_mode() {
+        let mut dev = crate::device::Device::open(4).unwrap();
+        let data: Vec<_> = (0..2048 * 512 * 7 / 16)
+            .map(|i| (i * 37 + i / 157) as u8)
+            .collect();
+        let act: Vec<_> = (0..193 * 2048).map(|i| (i * 11 + i / 251) as i8).collect();
+        let p = Projection {
+            code: Code::Fq3p5,
+            weights: &data,
+            unit: 1. / 128.,
+            row: &[1.; 512],
+            out_signs: None,
+        };
+        let e = Expert {
+            act: &act,
+            alpha: &[1. / 512.; 193 * 16],
+            gate: p,
+            up: p,
+            down: Projection {
+                row: &[1.; 2048],
+                ..p
+            },
+            down_signs: None,
+        };
+        let shape = Shape {
+            m: 256,
+            k: 2048,
+            n: 2048,
+            code: Code::Plain8,
+        };
+        {
+            let mut stage = Staging::new_pipelined(&mut dev, shape).unwrap();
+            for qfloat in [false, true] {
+                let reference = stage
+                    .prepare_moe(2048, 512, &[e], 0)
+                    .unwrap()
+                    .run_view(qfloat)
+                    .unwrap()
+                    .to_vec();
+                assert!(reference.iter().all(|x| x.is_finite()));
+                for layer in 0..4 {
+                    let (mut runner, mut first, second) = stage.moe_banks(layer).unwrap();
+                    let mut second = second.unwrap();
+                    first.prepare(2048, 512, &[e], true, None).unwrap();
+                    second.prepare(2048, 512, &[e], false, None).unwrap();
+                    for bank in [&first, &second, &first] {
+                        let got = runner.run(bank, qfloat).unwrap();
+                        assert_eq!(got.len(), reference.len());
+                        assert!(got
+                            .iter()
+                            .zip(&reference)
+                            .all(|(a, b)| a.to_bits() == b.to_bits()));
+                    }
+                    runner.finish().unwrap();
+                }
+            }
+        }
+        dev.close().unwrap();
+    }
+
+    #[test]
     fn moe_history_budget() {
         for k in (128..=2048).step_by(128) {
             for ff in (128..=512).step_by(128) {
@@ -1442,6 +1968,7 @@ mod tests {
             emu.alloc(0, 4096).unwrap();
         }
         drop(Staging::new(&mut emu, s).unwrap());
+        assert!(Staging::new_pipelined(&mut emu, s).is_err());
         assert_eq!(emu.alloc(0, 4096).unwrap().slot as usize, MAX_SLOTS - 5);
         assert!(Staging::new(&mut emu, s).is_err());
         assert_eq!(emu.fitq_slots().unwrap(), MAX_SLOTS - 4);
