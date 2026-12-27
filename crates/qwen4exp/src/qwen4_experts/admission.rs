@@ -3,6 +3,22 @@
 use super::MAX_SPEC_PREFETCH_VERIFY;
 
 impl super::Qwen4Experts {
+    /// Before blk.40 attachment, leave space for the second drafter, prompt
+    /// scratch, the minimum demand arena and the OS. The exact target layout
+    /// and remaining expert quota are checked again after graph construction.
+    pub fn admit_cascade(weights: &gguf::qwen4::Weights, context: usize) -> bool {
+        let Ok(memory) = Memory::read() else {
+            return false;
+        };
+        let arena = weights
+            .mtp_tensors
+            .iter()
+            .try_fold(0u64, |total, (_, tensor)| {
+                total.checked_add(tensor.bytes().checked_add(63)? & !63)
+            });
+        arena.is_some_and(|bytes| bytes > 0 && cascade_fits(memory.headroom(), bytes, context))
+    }
+
     /// Recheck at restore time. A paged checkpoint can exceed the entire
     /// machine's RAM, so reserving the maximum at startup is impractical.
     pub fn admit_restore(parts: &[usize]) -> Result<(), String> {
@@ -24,6 +40,23 @@ impl super::Qwen4Experts {
         eprintln!("qwen4-r4: recurrent={recurrent} kv={kv} pager={pager} verify={verify}");
         verify.saturating_add(kv).saturating_add(pager)
     }
+}
+
+fn cascade_fits(headroom: u64, arena: u64, context: usize) -> bool {
+    // Includes DFlash2, the packed head + source rows, graph workspace,
+    // at least 32 expert slots/layer and OS reserve. Allow 64 KiB/token
+    // for the target and blk.40 KV including indexers, without swap credit.
+    let reserve = (10u64 << 30).saturating_add((context as u64).saturating_mul(64 << 10));
+    headroom.saturating_sub(reserve) >= arena
+}
+
+#[test]
+fn cascade_respects_context_and_headroom() {
+    let head = 600 << 20;
+    assert!(cascade_fits(12 << 30, head, 16384));
+    assert!(!cascade_fits(12 << 30, head, 65536));
+    assert!(!cascade_fits(10 << 30, head, 1));
+    assert!(!cascade_fits(32 << 30, head, usize::MAX));
 }
 
 pub(super) struct Memory {

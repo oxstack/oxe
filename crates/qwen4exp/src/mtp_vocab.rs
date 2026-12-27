@@ -1,6 +1,7 @@
 //! Corpus token-frequency counting for picking a restricted vocabulary for the MTP draft head.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 8] = b"MTPV1\0\0\0";
@@ -157,9 +158,69 @@ pub fn write_ids(path: &Path, ids: &[i32]) -> Result<(), String> {
     fs::write(path, buf).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
+/// Qwen4's packed draft head is always this wide, even with a partial sidecar.
+pub const DRAFT_ROWS: usize = 16_384;
+
+/// A ranking is a preference, never an override of EOS or caller-supplied control IDs.
+/// Only accept whole, bounded lists of distinct in-vocabulary IDs.
+pub fn startup_ids(model: &Path, specials: &[i32]) -> Vec<i32> {
+    if let Some(path) = std::env::var_os("OXE_QWEN4_MTP_VOCAB") {
+        return with_ranking(Path::new(&path), specials, true);
+    }
+    let mut path = model.as_os_str().to_owned();
+    path.push(".mtp-vocab.bin");
+    with_ranking(Path::new(&path), specials, false)
+}
+
+// Only a missing auto-discovered file is expected. A dangling symlink is
+// itself present and should produce the same diagnostic as a broken override.
+fn missing_optional(path: &Path, explicit: bool) -> bool {
+    !explicit
+        && matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn with_ranking(path: &Path, specials: &[i32], explicit: bool) -> Vec<i32> {
+    let mut ids = specials.to_vec();
+    match read_ids(path) {
+        Ok(ranking) if valid_ranking(&ranking) => {
+            eprintln!("qwen4-mtp: MTPV1 ranking ({} IDs)", ranking.len());
+            ids.extend(ranking);
+        }
+        Err(_) if missing_optional(path, explicit) => {}
+        _ => {
+            let source = if explicit {
+                "OXE_QWEN4_MTP_VOCAB"
+            } else {
+                "MTPV1 sidecar"
+            };
+            eprintln!(
+                "qwen4-mtp: cannot read a valid ranking from {source}, using built-in vocabulary"
+            );
+        }
+    }
+    ids
+}
+
+fn valid_ranking(ids: &[i32]) -> bool {
+    let mut seen = vec![false; crate::model::N_VOCAB];
+    !ids.is_empty()
+        && ids.iter().all(|&id| {
+            seen.get_mut(id as usize)
+                .is_some_and(|v| !std::mem::replace(v, true))
+        })
+}
+
 #[expect(clippy::chunks_exact_to_as_chunks)]
 pub fn read_ids(path: &Path) -> Result<Vec<i32>, String> {
-    let buf = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let limit = 16 + 4 * crate::model::N_VOCAB as u64;
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err("invalid MTPV1 file size or type".into());
+    }
+    let mut buf = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(limit + 1).read_to_end(&mut buf))
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
     if buf.len() < 16 || buf[..8] != MAGIC[..] {
         return Err(format!("{}: not an MTPV1 id file", path.display()));
     }
@@ -241,6 +302,60 @@ fn has_ext(p: &Path, exts: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_prioritizes_specials_and_falls_back_for_bad_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("model.gguf.mtp-vocab.bin");
+        let specials = [248046, 248044];
+        assert_eq!(with_ranking(&path, &specials, false), specials);
+        write_ids(&path, &[91_333, 1, 0]).unwrap();
+        assert_eq!(
+            with_ranking(&path, &specials, false),
+            [248046, 248044, 91_333, 1, 0]
+        );
+        write_ids(&path, &[91_333, -1]).unwrap();
+        assert_eq!(with_ranking(&path, &specials, false), specials);
+        let mut bad = MAGIC.to_vec();
+        bad.extend_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&path, bad).unwrap();
+        assert_eq!(with_ranking(&path, &specials, false), specials);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(17 + 4 * crate::model::N_VOCAB as u64)
+            .unwrap();
+        assert_eq!(with_ranking(&path, &specials, false), specials);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_absent_implicit_sidecars_are_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.bin");
+        assert!(missing_optional(&path, false));
+        assert!(!missing_optional(&path, true));
+        assert_eq!(with_ranking(&path, &[7], true), [7]);
+        std::os::unix::fs::symlink("no-target", &path).unwrap();
+        for explicit in [true, false] {
+            assert!(!missing_optional(&path, explicit));
+            assert_eq!(with_ranking(&path, &[7], explicit), [7]);
+            assert!(!missing_optional(dir.path(), explicit));
+            assert_eq!(with_ranking(dir.path(), &[7], explicit), [7]);
+        }
+    }
+
+    #[test]
+    fn ranking_is_all_or_nothing() {
+        assert!(valid_ranking(&[91_333, 2, 0]));
+        for ids in [
+            vec![],
+            vec![0, -1],
+            vec![crate::model::N_VOCAB as i32],
+            vec![1, 2, 1],
+        ] {
+            assert!(!valid_ranking(&ids));
+        }
+    }
 
     const COUNTS: [u64; 6] = [5, 9, 9, 0, 2, 9];
 

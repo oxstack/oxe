@@ -152,3 +152,83 @@ fn adaptive_spans() {
     assert_eq!(costly.cap(3), 3);
     assert_eq!(Controller::new("off", 1).cap(23), 23);
 }
+
+/// Short, request-local MTP runs. A copy never consumes a neural turn.
+/// After a miss, give blk.40 one chance, then stay only while it accepts.
+/// Periodically probe DFlash2 even after a perfect MTP streak.
+#[cfg(feature = "flash")]
+#[derive(Default)]
+pub(crate) struct Cascade {
+    remaining: u8,
+}
+
+#[cfg(feature = "flash")]
+impl Cascade {
+    pub fn prefer_mtp(&self) -> bool {
+        self.remaining != 0
+    }
+
+    pub fn fallback(proposals: usize, confidence: f32, floor: f32) -> bool {
+        proposals == 0 || !confidence.is_finite() || confidence < floor.max(0.35)
+    }
+
+    pub fn observe_dflash(&mut self, path: &[i32], active_parents: &[i32], missed_vocab: bool) {
+        // At a leaf the next token is a bonus anchor, not a failed prediction.
+        // Siblings can remain even when every edge on this path was accepted.
+        let rejected_child =
+            missed_vocab && path.last().is_some_and(|p| active_parents.contains(p));
+        self.remaining = if path.len() == 1 || rejected_child {
+            3
+        } else {
+            0
+        };
+    }
+
+    pub fn observe_mtp(&mut self, accepted: usize) {
+        self.remaining = if accepted == 0 {
+            0
+        } else if self.remaining == 0 {
+            2
+        } else {
+            self.remaining - 1
+        };
+    }
+}
+
+#[cfg(feature = "flash")]
+#[test]
+fn cascade_abstention_miss_confidence_and_reprobe() {
+    assert!(Cascade::fallback(0, 1., 0.));
+    assert!(Cascade::fallback(3, 0.3, 0.));
+    assert!(Cascade::fallback(1, f32::NAN, 0.));
+    assert!(Cascade::fallback(2, 0.6, 0.7));
+    assert!(!Cascade::fallback(1, 0.6, 0.));
+    let mut c = Cascade::default();
+    for (miss, path) in [(true, &[0, 1, 2][..]), (false, &[0][..])] {
+        c.observe_dflash(path, &[-1, 0, 1, 2], miss);
+        for k in [3, 1, 2] {
+            assert!(c.prefer_mtp());
+            c.observe_mtp(k);
+        }
+        assert!(!c.prefer_mtp());
+    }
+    c.observe_mtp(1);
+    assert!(c.prefer_mtp());
+    c.observe_mtp(0);
+    assert!(!c.prefer_mtp());
+}
+
+#[cfg(feature = "flash")]
+#[test]
+fn cascade_ignores_unseen_bonus_anchor_at_linear_and_tree_leaves() {
+    let mut c = Cascade::default();
+    c.observe_dflash(&[0, 1, 2], &[-1, 0, 1], true);
+    assert!(!c.prefer_mtp());
+    let tree = [-1, 0, 0, 2, 1];
+    c.observe_dflash(&[0, 2, 3], &tree, true);
+    assert!(!c.prefer_mtp());
+    c.observe_dflash(&[0, 2], &tree, true);
+    assert!(c.prefer_mtp());
+    c.observe_dflash(&[0, 2], &tree, false);
+    assert!(!c.prefer_mtp());
+}
