@@ -28,13 +28,18 @@ def request(port, path, data=None):
         reply = conn.getresponse()
         if path == "/health" and reply.status == 503:
             return None
-        require(reply.status == 200, f"{path} returned {reply.status}")
+        if reply.status != 200:
+            # Identify a pressure handoff failure without printing arbitrary
+            # server messages, model paths or request content.
+            restore = b'"cannot restore original NPU prefill backend"' in reply.read(4096)
+            detail = " (NPU prefill restore failed)" if restore else ""
+            raise RuntimeError(f"{path} returned {reply.status}{detail}")
         return json.load(reply)
     finally:
         conn.close()
 
 
-def turns(port, boundary, short, long_output):
+def turns(port, boundary, short, long_output, warm_runs=1):
     """Freeze the source and append tools' context independently of model output."""
     def source(name):
         return subprocess.check_output(
@@ -55,13 +60,18 @@ def turns(port, boundary, short, long_output):
     if boundary:
         yield "limit", cut(65536, [], "\nSummarize this module.", (src + rest) * 2), 1
         return
-    yield "4k", cut(4096, tokens("Explain this module.\n"),
-                    "\nSummarize its purpose.", src + rest), 4
-    edit = tokens("Return the following functions verbatim with scale renamed to factor. "
-                  "No commentary.\n" + "".join(
-                      f"def scale_{i}(x, scale): return x * scale + {i}\n" for i in range(25)))
-    yield "edit", edit + tokens("\nAnswer:\n"), 80
-    yield "warm", edit + tokens("\nOmit comments.\nAnswer:\n"), 80
+    if warm_runs:
+        yield "4k", cut(4096, tokens("Explain this module.\n"),
+                        "\nSummarize its purpose.", src + rest), 4
+        edit = tokens("Return the following functions verbatim with scale renamed to factor. "
+                      "No commentary.\n" + "".join(
+                          f"def scale_{i}(x, scale): return x * scale + {i}\n" for i in range(25)))
+        original = edit + tokens("\nAnswer:\n")
+        revised = edit + tokens("\nOmit comments.\nAnswer:\n")
+        for i in range(warm_runs):
+            suffix = str(i) if i else ""
+            yield "edit" + suffix, original, 80
+            yield "warm" + suffix, revised, 80
 
     if short:
         return
@@ -107,23 +117,37 @@ def sample(pid, log):
 def replay(args, port, pid, log, mode):
     hashes = {}
     fast = mode == "fast"
-    for name, prompt, limit in turns(port, args.boundary, args.short, args.long_output):
+    previous_calls = 0
+    for name, prompt, limit in turns(port, args.boundary, args.short, args.long_output,
+                                     args.warm_runs):
         data = dict(prompt=prompt, model="mini:fast" if fast else "mini", temperature=0,
                     ignore_eos=True, n_predict=limit, return_tokens=True, cache_prompt=True,
                     repeat_penalty=1, speculative=mode != "plain", exactness=not fast)
-        reply = request(port, "/completion", data)
+        try:
+            reply = request(port, "/completion", data)
+        except RuntimeError as exc:
+            raise RuntimeError(f"{mode} {name} ({len(prompt)} tokens): {exc}") from exc
         timing, ids = reply["timings"], reply["tokens"]
         require(len(ids) == limit and timing["mode"] == ("fast" if fast else "strict"),
                 "changed output length or mode")
         require(timing["cache_n"] + timing["prompt_n"] == len(prompt), "truncated prompt")
-        require((timing["cache_n"] > 0) == (name in ("warm", "append", "follow")),
+        require((timing["cache_n"] > 0) == (name not in ("4k", "edit", "cold", "limit")),
                 "unexpected cache reuse")
         if mode == "plain":
             require(timing.get("draft_n", 0) == 0, "unexpected drafts")
         row = dict(name=name, mode=mode, n=len(prompt), timings=timing, **sample(pid, log),
                    sha=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
+        if args.require_long_attention:
+            require(b"released prefill DMA and host mirrors" not in log.read_bytes(),
+                    f"{name}: device mirrors evicted")
+            if name in ("append", "follow"):
+                require(row["npu"]["attn_calls"] > previous_calls,
+                        f"{name}: no new device attention")
+        previous_calls = row["npu"]["attn_calls"]
         print(json.dumps(row), flush=True)
         if not fast:
+            require(timing["exactness_tokens"] == limit and
+                    timing["exactness_scope"] == "pos_token_top1_f32", "incomplete receipt")
             hashes[name] = row["sha"], timing["exactness_sha256"]
     return hashes
 
@@ -137,10 +161,21 @@ def main():
     focus.add_argument("--short", action="store_true", help="stop after the warm edit")
     focus.add_argument("--boundary", action="store_true",
                        help="65,536 input tokens plus generation space in the next KV page")
+    parser.add_argument("--context", type=int, choices=(8192, 32768, 65536), default=65536)
+    parser.add_argument("--warm-runs", type=int, default=1,
+                        help="alternate original and revised edits this many times, 0 for long only")
+    parser.add_argument("--require-long-attention", action="store_true",
+                        help="require additional device attention on both warm coding turns")
     focus.add_argument("--long-output", type=int, choices=(64, 256), default=64,
                        help="generated tokens per long turn for the sustained decode check")
     parser.add_argument("--q8", action="store_true")
     args = parser.parse_args()
+    require(args.warm_runs >= 0 and (not args.short or args.warm_runs), "invalid warm run count")
+    require(args.context > 8192 or args.short, "8K requires --short")
+    require(not args.boundary or (args.context == 65536 and args.warm_runs == 1),
+            "boundary uses its own context and prompt")
+    require(not args.require_long_attention or not (args.short or args.boundary),
+            "long attention requires both warm coding turns")
     require(not args.q8 or args.mode == "fast", "use FP16 for strict comparisons")
     swap_limit()
     if args.mode == "pair":
@@ -159,7 +194,7 @@ def visit(args, mode):
         port = sock.getsockname()[1]
         require(port != 8090, "reserved port")
     # The server rejects prompts as long as the context, even for one output.
-    context = 65536 + (256 if args.boundary else 0)
+    context = args.context + (256 if args.boundary else 0)
     cmd = [args.server, "--host", "127.0.0.1", "--port", str(port), "--alias", "mini",
            "--fast-alias", "mini:fast", "--model", args.model, "--ctx-size", str(context),
            "--ubatch-size", "2048", "--oxe-npu-prefill", "device", "--spec-type",

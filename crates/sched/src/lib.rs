@@ -1412,6 +1412,22 @@ pub fn is_snapdragon() -> bool {
     })
 }
 
+fn elite_compatible(dt: &[u8]) -> bool {
+    dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100")
+}
+
+/// Detect Snapdragon X Elite independently of the process affinity mask.
+pub fn x1_elite() -> bool {
+    static ELITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ELITE.get_or_init(|| read_device_tree_compatible(&mut [0; 512]).is_some_and(elite_compatible))
+}
+
+#[test]
+fn elite_requires_exact_device_id() {
+    assert!(elite_compatible(b"board\0qcom,x1e80100\0"));
+    assert!(!elite_compatible(b"qcom,x1p42100\0qcom,x1e801001"));
+}
+
 /// Detect the calibrated Snapdragon X Plus platform from its exact device-tree ID.
 pub fn calibrated_x_plus() -> bool {
     static MATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

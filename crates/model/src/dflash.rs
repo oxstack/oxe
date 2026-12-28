@@ -11371,6 +11371,28 @@ fn long_draft_width(limit: usize, committed: usize) -> usize {
     limit.min(if committed >= 3 { 8 } else { 4 })
 }
 
+// Even an exact suffix can diverge immediately after the match. At 21K
+// each rejected lane scans another 574 MiB of KV. Start with a small
+// probe and grow only after a contiguous run of verified tokens.
+fn elite_copy_lanes(pos: usize, last: Option<(usize, usize)>) -> usize {
+    match last {
+        Some((start, n)) if start.checked_add(n) == Some(pos) => {
+            n.saturating_mul(2).clamp(2, MAX_LANES)
+        }
+        _ => 4,
+    }
+}
+
+#[test]
+fn elite_copy_ramps_only_after_adjacent_verified_rows() {
+    assert_eq!(elite_copy_lanes(21000, None), 4);
+    assert_eq!(elite_copy_lanes(21001, Some((21000, 1))), 2);
+    assert_eq!(elite_copy_lanes(21004, Some((21000, 4))), 8);
+    assert_eq!(elite_copy_lanes(21016, Some((21000, 16))), 32);
+    assert_eq!(elite_copy_lanes(21008, Some((21000, 16))), 4);
+    assert_eq!(elite_copy_lanes(21100, Some((21000, 16))), 4);
+}
+
 // Four lanes cost about four single-lane attention passes at 20K. After
 // a low-yield step, let plain decode run to the next 32-token boundary.
 // Re-probe there without carrying a cooldown across rewinds or requests.
@@ -11419,6 +11441,21 @@ impl DsparkDriver {
 
     fn long_attention(eng: &Engine) -> bool {
         eng.pos() >= 16_384 && eng.plan.desc.arch == "minicpm5_moe" && sched::is_snapdragon()
+    }
+
+    /// Maximum draft tokens excluding the anchor, for both live and
+    /// workspace copies. A server-side copy owns its own rewind cursor.
+    pub fn copy_probe_limit(
+        &self,
+        eng: &Engine,
+        previous: Option<(usize, usize)>,
+        limit: usize,
+    ) -> usize {
+        if Self::long_attention(eng) && sched::x1_elite() {
+            limit.min(elite_copy_lanes(eng.pos(), previous.or(self.last)) - 1)
+        } else {
+            limit
+        }
     }
 
     pub fn new(eng: &mut Engine, model: DsparkModel, depth: usize) -> Result<Self, String> {
@@ -12101,12 +12138,13 @@ impl DsparkDriver {
         let exact = self
             .copy_survivals
             .is_high_confidence_exact(source, match_len);
+        let mut limit = self.copy_probe_limit(eng, None, self.sam_draft_buf.len());
         if !exact && Self::long_attention(eng) {
             // A short or re-anchored match can bypass the neural tree entirely.
             // Apply the same probe budget here, leaving reliable copies wide.
-            self.sam_draft_buf
-                .truncate(self.neural_width(eng, MAX_LANES) - 1);
+            limit = limit.min(self.neural_width(eng, MAX_LANES) - 1);
         }
+        self.sam_draft_buf.truncate(limit);
         let k = self.sam_draft_buf.len();
         let n = k + 1;
         let t1 = Instant::now();

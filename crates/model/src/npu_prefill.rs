@@ -5270,7 +5270,8 @@ impl Prefill {
         let free =
             multipd::available_after_weights(multipd::weight_margins(ws)).unwrap_or_default();
         let snap_mini = plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus();
-        let spare = if snap_mini && w4a8_supported {
+        let elite_mini = plan.desc.arch == "minicpm5_moe" && sched::x1_elite();
+        let spare = if (snap_mini || elite_mini) && w4a8_supported {
             multipd::surplus_decode(free, working).unwrap_or_default()
         } else {
             multipd::surplus(free, working).unwrap_or_default()
@@ -5691,8 +5692,7 @@ impl Prefill {
             && moe_layers[0].is_none()
             && moe_layers[1..].iter().all(Option::is_some);
         let calibrated = mini_three && multipd::calibrated_x_plus();
-        let x_elite = std::fs::read("/proc/device-tree/compatible")
-            .is_ok_and(|dt| dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100"));
+        let x_elite = sched::x1_elite();
         // The automatic X Elite profile was qualified on the three-PD fallback.
         let elite_w4a8_ycol = ns == 3
             && n_phys_blocks == 28
@@ -6879,8 +6879,9 @@ impl Prefill {
         #[cfg(feature = "npu-device")]
         let margins = multipd::weight_margins(ws);
         #[cfg(feature = "npu-device")]
-        let snap_mini_w4a8 =
-            plan.desc.arch == "minicpm5_moe" && multipd::calibrated_x_plus() && moe_w4a8_active;
+        let snap_mini_w4a8 = plan.desc.arch == "minicpm5_moe"
+            && (multipd::calibrated_x_plus() || x_elite)
+            && moe_w4a8_active;
         #[cfg(feature = "npu-device")]
         let mirror_budget = |target| {
             if guarded_dma {
@@ -6976,7 +6977,7 @@ impl Prefill {
                 };
                 let avail_bytes = cap.min(share);
                 if avail_bytes < cap {
-                    eprintln!("oxe: pressure limiting PD {s} hot tier to {} MiB (CPU+KV and 3 GiB reserved)",avail_bytes >> 20);
+                    eprintln!("oxe: pressure limiting PD {s} hot tier to {} MiB after CPU, KV and host reserve",avail_bytes >> 20);
                 }
                 // Leave one slot available even when a command buffer is already mapped.
                 let avail_slots = oxn::MAX_SLOTS.saturating_sub(1).saturating_sub(used_slots);
@@ -19276,27 +19277,25 @@ pub fn decode_under_pressure(
     snap_mini: bool,
     w4a8: bool,
 ) -> bool {
-    let xplus_mini = snap_mini && multipd::calibrated_x_plus();
+    let calibrated_mini = snap_mini && (multipd::calibrated_x_plus() || sched::x1_elite());
     let fits = |margins| {
         multipd::available_after_weights(margins)
-            .and_then(|free| {
-                if xplus_mini && w4a8 {
-                    multipd::surplus_decode_w4a8(free, kv)
-                } else if xplus_mini {
-                    multipd::surplus_decode(free, kv)
-                } else {
-                    multipd::surplus(free, kv)
-                }
-            })
-            .is_some()
+            .is_some_and(|free| multipd::decode_fits(free, kv, calibrated_mini, w4a8))
     };
     // Reading smaps walks every PTE of the mapped weight cache on every
     // prompt, even a one-token edit. If both the host and every cgroup can
     // cover a completely cold mapping, its precise RSS cannot change the
     // decision. Under tighter limits keep the live mapping check.
     let bytes = weights.arena.len();
-    if weights.info.backing == "file" && fits((bytes, bytes)) {
-        return false;
+    if weights.info.backing == "file" {
+        if fits((bytes, bytes)) {
+            return false;
+        }
+        // Resident pages can only reduce the cgroup charge. If even a
+        // fully resident file cannot fit, skip the smaps walk here too.
+        if !fits((bytes, 0)) {
+            return true;
+        }
     }
     !fits(multipd::weight_margins(weights))
 }

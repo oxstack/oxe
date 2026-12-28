@@ -1095,7 +1095,7 @@ impl OxeEngine {
                         backend,
                         model::npu_prefill::Config {
                             weights,
-                            kv_reserve: self.eng.estimate_slot_kv_bytes(self.eng.n_ctx),
+                            kv_reserve: self.prefill_kv_reserve(),
                             ..Default::default()
                         },
                         pack_cpus,
@@ -1162,6 +1162,20 @@ impl OxeEngine {
         Ok(())
     }
     #[cfg(feature = "npu-device")]
+    fn prefill_kv_reserve(&self) -> usize {
+        let total = self.eng.estimate_slot_kv_bytes(self.eng.n_ctx);
+        // Account for the same unfilled suffix on admission, at handoff
+        // and on restore. Live rows already count against both limits.
+        if self.eng.plan.desc.arch == "minicpm5_moe"
+            && (self.eng.n_ctx > 16_384 || sched::x1_elite())
+        {
+            total.saturating_sub(self.eng.pos().saturating_mul(self.eng.kv_row_bytes()))
+        } else {
+            total
+        }
+    }
+
+    #[cfg(feature = "npu-device")]
     fn release_prefill_under_pressure(&mut self) {
         if self.handoff.recipe.is_none() || self.handoff.pack.is_some() || self.handoff.decoding {
             return;
@@ -1170,15 +1184,15 @@ impl OxeEngine {
         // Keep a compact trunk with no duplicate experts mapped.
         if let Some(s) = self.eng.npu_prefill_stats() {
             if s.calls > 0 && (s.moe_hot_slabs > 0 || s.host_bank_bytes > 0) {
-                // The live prefix is already charged to MemAvailable and the
-                // cgroup. Reserve the unfilled suffix, including layout padding.
                 let mini = self.eng.plan.desc.arch == "minicpm5_moe";
-                let long = mini && self.eng.n_ctx > 16_384;
-                let mut reserve = self.eng.estimate_slot_kv_bytes(self.eng.n_ctx);
-                if long {
-                    reserve = reserve
-                        .saturating_sub(self.eng.pos().saturating_mul(self.eng.kv_row_bytes()));
+                let elite = mini && sched::x1_elite();
+                // Elite uses separate prefill and decode teams. A grouped
+                // 4K pass can leave over a GiB idle throughout the edits.
+                // Release it once at handoff, keeping small verify buffers.
+                if elite {
+                    self.eng.trim_prefill_scratch();
                 }
+                let reserve = self.prefill_kv_reserve();
                 let pressure = |eng: &Core<'_>| {
                     model::npu_prefill::decode_under_pressure(
                         eng.weights(),
@@ -1188,7 +1202,10 @@ impl OxeEngine {
                     )
                 };
                 if pressure(&self.eng) {
-                    let retry = long && self.eng.trim_prefill_scratch();
+                    let retry = !elite
+                        && mini
+                        && self.eng.n_ctx > 16_384
+                        && self.eng.trim_prefill_scratch();
                     self.release_mirrors_if(!retry || pressure(&self.eng));
                 }
             }
@@ -2060,6 +2077,11 @@ impl OxeEngine {
             let limit = d
                 .copy_survivals
                 .dspark_copy_limit(copy_src, match_len, avail_k);
+            let limit = if triple.is_none() {
+                d.copy_probe_limit(&self.eng, self.ws_last_step, limit)
+            } else {
+                limit
+            };
             let bonus_cand = (relaxed_copy && self.ws_sam_draft_buf.len() > limit)
                 .then(|| self.ws_sam_draft_buf[limit]);
             self.ws_sam_draft_buf.truncate(limit);
@@ -6388,6 +6410,50 @@ mod npu_tests {
         }
         engine.set_prefill_ubatch(1024);
         assert_eq!(engine.ubatch, 1024);
+    }
+
+    #[cfg(all(feature = "npu-device", target_arch = "aarch64", target_os = "linux"))]
+    #[test]
+    fn minicpm5_pressure_restore_reserves_only_unfilled_kv_and_preserves_logits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mini.gguf");
+        model::testkit::mini_minicpm5_context(&path, 64, 32768);
+        let mut e = OxeEngine::open_cache(
+            &path,
+            None,
+            &[0, 1],
+            None,
+            128,
+            32768,
+            0,
+            Some(dir.path().join("cache")),
+        )
+        .unwrap();
+        e.enable_npu_prefill(&path, "emu", None, &[0, 1]).unwrap();
+        let id = e.state_id().unwrap();
+        let full = e.eng.estimate_slot_kv_bytes(e.eng.n_ctx);
+        assert_eq!(e.prefill_kv_reserve(), full);
+        let prompt = [3; 128];
+        let edit = [4; 9];
+        e.prefill(&prompt).unwrap();
+        let expected = e.prefill(&edit).unwrap().to_vec();
+        e.eng.reset();
+        e.prefill(&prompt).unwrap();
+        e.handoff.recipe = Some(PrefillRecipe {
+            model: path,
+            mode: "emu".into(),
+            go: None,
+            cpus: vec![0, 1],
+        });
+        e.release_mirrors_if(true);
+        assert!(e.state_id().is_none());
+        assert_eq!(
+            e.prefill_kv_reserve(),
+            full - prompt.len() * e.eng.kv_row_bytes()
+        );
+        e.restore_prompt(true).unwrap();
+        assert_eq!(e.state_id().unwrap(), id);
+        assert_eq!(e.prefill(&edit).unwrap(), expected);
     }
 
     #[cfg(all(feature = "npu-device", target_arch = "aarch64", target_os = "linux"))]

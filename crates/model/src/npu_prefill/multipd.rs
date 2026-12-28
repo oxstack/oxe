@@ -213,7 +213,7 @@ pub(super) fn surplus_decode(free: usize, working: usize) -> Option<usize> {
         .checked_sub(DECODE_PRESSURE_RESERVE)
 }
 
-/// Hysteresis floor for X Plus 4-PD W4A8 post-prefill decode eviction (`1 GiB`
+/// Hysteresis floor for Snapdragon W4A8 post-prefill decode eviction (`1 GiB`
 /// below W4A8's `2 GiB` admission reserve, applied after subtracting the full
 /// file-backed weight footprint and KV working set) so routine checkpoint/scratch
 /// jitter does not falsely evict a 4-PD W4A8 backend while still preserving
@@ -224,7 +224,7 @@ pub(super) fn surplus_decode_w4a8(free: usize, working: usize) -> Option<usize> 
         .checked_sub(W4A8_DECODE_PRESSURE_RESERVE)
 }
 
-/// Only spend the smaller X Plus W4A8 admission reserve when the hot
+/// Only spend the smaller Snapdragon W4A8 admission reserve when the hot
 /// tier can avoid the host bank. With cold experts, keep another half
 /// of the 1 GiB admission-to-eviction margin for large prompt scratch.
 #[cfg(any(feature = "npu-device", test))]
@@ -234,6 +234,38 @@ pub(super) fn w4a8_mirror_budget(free: usize, kv: usize, target: usize) -> usize
         spare.saturating_sub((DECODE_PRESSURE_RESERVE - W4A8_DECODE_PRESSURE_RESERVE) / 2)
     } else {
         spare
+    }
+}
+
+// Admission must leave space for the scratch, checkpoints and KV pages
+// touched by the first turn. Reapplying the admission floor after those
+// allocations can evict a healthy mirror before the very next edit.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn decode_fits(free: usize, kv: usize, calibrated_mini: bool, w4a8: bool) -> bool {
+    match (calibrated_mini, w4a8) {
+        (true, true) => surplus_decode_w4a8(free, kv),
+        (true, false) => surplus_decode(free, kv),
+        (false, _) => surplus(free, kv),
+    }
+    .is_some()
+}
+
+#[test]
+fn minicpm5_edits_keep_the_admitted_mirror_but_evict_at_the_floor() {
+    let mib = 1 << 20;
+    // Reproduce the X Elite 64K replay. After a four-session load, the
+    // next restore had just 6867 MiB of DMA budget and picked two sessions.
+    let kv = 1792 * mib;
+    let mirror = 8094 * mib;
+    let free = 11732 * mib - mirror;
+    assert!(!decode_fits(free, kv, false, true));
+    assert!(decode_fits(free, kv, true, true));
+    for kv in [224 * mib, 896 * mib, kv] {
+        for (w4a8, floor) in [(false, 2048 * mib), (true, 1024 * mib)] {
+            assert!(decode_fits(kv + floor, kv, true, w4a8));
+            assert!(!decode_fits(kv + floor - 1, kv, true, w4a8));
+            assert!(!decode_fits(kv + floor, kv, false, w4a8));
+        }
     }
 }
 
