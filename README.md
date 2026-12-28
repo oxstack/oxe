@@ -1,8 +1,14 @@
 # oxe · Multi-Silicon Local AI Engine
 
-Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite and Snapdragon X Plus (Linux)** or **Apple Silicon (macOS and Linux)** with **oxe v0.11.0**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
+Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite and Snapdragon X Plus (Linux)** or **Apple Silicon (macOS and Linux)** with **oxe v0.11.1**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
 
-[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.0/OXE-Arcade-v0.11.0-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+
+## What’s new in v0.11.1
+
+- **MiniCPM5 18K–64K Hexagon NPU attention, decode & zero HTTP 500s:** Dynamic Hexagon NPU attention KV staging keeps long coding-agent contexts on the NPU past 16K up to 64K and fixes the decode-pressure NPU restore HTTP 500 seen in v0.11.0. On **Snapdragon X Elite** (32 GiB), pooled strict 18K–21K decode jumped **19.08 → 29.37 tok/s (+53.9%)**, mean warm edits fell **644.94 → 514.39 ms** (`:strict`) and **844.32 → 673.80 ms** (`:fast`), and all **201/201** requests succeeded (`356/356` strict parity, `0 B` swap, exact CMA recovery). On **Snapdragon X Plus**, `:fast` 18K cold prefill dropped **112.99 → 40.34 s (2.80×)**, 21K warm prefill jumped **51.40 → 214.31 tok/s (4.17×)**, 20.1K decode rose **6.95 → 26.26 tok/s (3.78×)**, and `:strict` 21K RSS+DMA dropped **-3.46 GiB**. [#819](https://github.com/oxstack/oxe/pull/819) · [#820](https://github.com/oxstack/oxe/pull/820) · [X Elite replay](docs/lab-notes/MINICPM5-X-ELITE-REPLAY.md) · [X Plus long-context](docs/lab-notes/MINICPM5-SNAPDRAGON-LONG.md)
+- **FITQ 2.0 multi-silicon upgrades & honest GGUF vs FITQ 2.0 guide:** Batched Apple Metal FITQ 2.0 shaders, Apple M2 Linux Vulkan cooperative-matrix FITQ 2.0, Oryon ARM64 kernels, Hexagon prefill pipelining, BF16 KL packing, and native Qwen4 MTP-5/SAM/ToolSam — paired with [docs/FITQ2.md](docs/FITQ2.md) showing GGUF remains fastest on Snapdragon while FITQ 2.0 targets RAM-constrained Apple Silicon Metal / GPU workloads. [#810](https://github.com/oxstack/oxe/pull/810)–[#817](https://github.com/oxstack/oxe/pull/817) · [Full v0.11.1 changelog](CHANGELOG.md#v0111)
+- **Qwen4 DFlash2-Agent benchmark note:** Measured **+34.6% to +44.1%** on coding-agent & tool-calling turns (trading `-8.2%` to `-14.7%` on plain prose/non-tool edits) with drop-in `dari-ai/Qwen4-35B-A3B-DFlash2-Agent` on Snapdragon X Plus. [#818](https://github.com/oxstack/oxe/pull/818) · [DFlash2-Agent lab note](docs/lab-notes/V012-QWEN4-DFLASH2-AGENT-X-PLUS.md)
 
 ## What’s new in v0.11.0
 
@@ -177,9 +183,9 @@ Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#
 
 ## Quick start
 
-**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.0/OXE-Arcade-v0.11.0-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
+**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
 
-**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.11.0/oxe-arcade-v0.11.0-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
+**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.11.1/oxe-arcade-v0.11.1-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
 
 **Command line**
 
@@ -191,7 +197,7 @@ The installer selects the [latest stable release](https://github.com/oxstack/oxe
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
 ```
 
-**Engine only** · [stable v0.11.0](https://github.com/oxstack/oxe/releases/tag/v0.11.0) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
+**Engine only** · [stable v0.11.1](https://github.com/oxstack/oxe/releases/tag/v0.11.1) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
 
 ```sh
 # Stable
