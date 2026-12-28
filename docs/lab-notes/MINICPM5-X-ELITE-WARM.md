@@ -6,7 +6,11 @@ uses the installed v0.11.0 server, MiniCPM5-15B-A2.5B Q4_K_M and DSpark
 with seven draft tokens. The diagnostic main build is 35235abe. All
 three servers used the same installed device runtime.
 
-**Release verdict — NO-GO for v0.11.1.** The preview completed 214 of
+See the [follow-up qualification](MINICPM5-X-ELITE-REPLAY.md) for the
+updated native session limit, repeated short tests, matched-layout parity
+and 256-token strict generation.
+
+**Initial preview results.** The preview completed 214 of
 214 requests across 8K, 32K and 64K contexts. Both strict replays
 matched the plain control. Typical warm edits were faster in both
 modes, but the slowest fast edits regressed and long decode still
