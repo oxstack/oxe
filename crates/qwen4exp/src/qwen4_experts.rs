@@ -420,6 +420,23 @@ fn enough_hot_slots(slots: usize) -> bool {
     slots >= W4A8_FLOOR
 }
 
+#[cfg(feature = "npu-prefill")]
+fn admit_w4a8_layers(
+    npu: &crate::npu_prefill::Qwen4NpuPrefill,
+    slices: &[crate::npu_prefill::MoeHotSlice],
+    stride: usize,
+) -> [bool; LAYERS] {
+    let layers = std::array::from_fn(|l| {
+        slices
+            .get(l)
+            .is_some_and(|s| s.slot_bytes == stride && enough_hot_slots(s.slots))
+    });
+    if !layers.contains(&true) {
+        npu.disable_moe_w4a8();
+    }
+    layers
+}
+
 #[cfg(all(feature = "npu-prefill", test))]
 #[test]
 fn w4a8_admission_floor() {
@@ -1535,9 +1552,8 @@ impl LayerPool {
         }
     }
 
-    /// Cold-start sequential cross-layer prefetch for full-residency layers (`n == EXPERTS`):
-    /// queues up to `limit` unmapped experts in ascending file order into empty CPU-arena slots
-    /// `[hot_n..n)`, leaving zero-copy `rpcmem` slots `[0..hot_n)` untouched for true hot experts.
+    /// Queue cold reads in file order without evicting residents or filling hot slabs.
+    /// Partial layers may use only their existing speculative window.
     fn prefetch_cold_cpu_slots(
         &mut self,
         fd: i32,
@@ -1545,8 +1561,31 @@ impl LayerPool {
         limit: usize,
         out_reqs: &mut Vec<Req>,
     ) -> usize {
-        if self.n != EXPERTS || self.all_warm || limit == 0 {
+        if self.all_warm || limit == 0 {
             return 0;
+        }
+        if self.n < EXPERTS {
+            // Only seed a cold window once. Leaving at least half free lets
+            // demand start a second wave even if every read is still pending.
+            let budget = limit.min(self.staging_limit).min(self.window_slots() / 2);
+            if !self.predict
+                || budget == 0
+                || self.empty_main_slots() == 0
+                || self.owner[self.main_n..].iter().any(|&e| e >= 0)
+            {
+                return 0;
+            }
+            let mut issued = 0;
+            for e in 0..EXPERTS {
+                if let Some(req) = self.plan_prediction(e, fd, geom, true) {
+                    out_reqs.push(req);
+                    issued += 1;
+                    if issued == budget {
+                        break;
+                    }
+                }
+            }
+            return issued;
         }
         let mut issued = 0usize;
         if self.hot_n == 0 {
@@ -2751,8 +2790,8 @@ struct Shared {
 
 #[derive(Default)]
 struct ThreadScratch {
-    gate: Vec<f32>,
-    up: Vec<f32>,
+    // Match the expert record: each lane has FF_EXP gate rows then FF_EXP up rows.
+    gate_up: Vec<f32>,
     act: Vec<f32>,
     aq: Vec<u8>,
     xc: Vec<i8>,
@@ -2767,10 +2806,22 @@ struct ThreadScratch {
 
 impl ThreadScratch {
     fn ensure_rows(&mut self, np: usize, aq_rb: usize) {
-        if self.gate.len() < np * FF_EXP {
-            self.gate.resize(np * FF_EXP, 0.);
-            self.up.resize(np * FF_EXP, 0.);
+        if self.gate_up.len() < np * 2 * FF_EXP {
+            self.gate_up.resize(np * 2 * FF_EXP, 0.);
             self.act.resize(FF_EXP, 0.);
+        }
+        self.gate_ptrs.clear();
+        self.up_ptrs.clear();
+        for pair in self
+            .gate_up
+            .as_chunks_mut::<{ 2 * FF_EXP }>()
+            .0
+            .iter_mut()
+            .take(np)
+        {
+            let gate = pair.as_mut_ptr();
+            self.gate_ptrs.push(gate);
+            self.up_ptrs.push(gate.wrapping_add(FF_EXP));
         }
         // A later layer may switch Q8_0 to Q8_K without adding any rows.
         if self.aq.len() < np * aq_rb {
@@ -3867,11 +3918,11 @@ impl Qwen4Experts {
             free_for_experts
         };
         #[cfg(feature = "npu-prefill")]
+        let mirror = npu_opt.filter(|n| n.moe_w4a8_active());
+        #[cfg(feature = "npu-prefill")]
         let npu_opt = npu_opt.filter(|_| !stq.stream_r4);
         #[cfg(feature = "npu-prefill")]
         let before = npu_opt.map_or(0, |n| n.mapped_bytes());
-        #[cfg(feature = "npu-prefill")]
-        let mirror = npu_opt.filter(|n| n.moe_w4a8_active());
         #[cfg(feature = "npu-prefill")]
         let grouped = mirror.is_some_and(|n| n.grouped_verify());
         #[cfg(feature = "npu-prefill")]
@@ -3881,7 +3932,7 @@ impl Qwen4Experts {
             W4A8_SLOT_BYTES
         };
         #[cfg(feature = "npu-prefill")]
-        let slices = if let Some(npu) = mirror {
+        let slices = if let Some(npu) = mirror.filter(|_| !stq.stream_r4) {
             let eligible: Vec<_> = geom
                 .iter()
                 .map(|g| {
@@ -3910,17 +3961,15 @@ impl Qwen4Experts {
                 usize::try_from(spare).unwrap_or(usize::MAX),
             )
             .unwrap_or_else(|err| {
-                eprintln!("qwen4-r4: W4A8 allocation failed ({err}), using CPU experts");
+                eprintln!("qwen4-r4: W4A8 allocation failed ({err}), using native experts");
                 Vec::new()
             })
         } else {
             Vec::new()
         };
         #[cfg(feature = "npu-prefill")]
-        let layer_w4a8: [bool; LAYERS] = std::array::from_fn(|l| {
-            slices
-                .get(l)
-                .is_some_and(|s| s.slot_bytes == mirror_stride && enough_hot_slots(s.slots))
+        let layer_w4a8 = mirror.map_or([false; LAYERS], |npu| {
+            admit_w4a8_layers(npu, &slices, mirror_stride)
         });
         #[cfg(not(feature = "npu-prefill"))]
         let layer_w4a8 = [false; LAYERS];
@@ -3977,9 +4026,7 @@ impl Qwen4Experts {
             // Carve out the zero-copy `rpcmem` hot tier from `npu_opt` (when active and supported by
             // the DSP skeleton), replacing those exact per-layer bytes in the CPU `Arena` (0 B net
             // extra RAM). Each CDSP session may allocate its own `hot_n[s]` independently!
-            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) =
-                npu_opt.filter(|_| mirror.is_none())
-            {
+            let slices: Vec<crate::npu_prefill::MoeHotSlice> = if let Some(npu) = npu_opt {
                 if npu.supports_moe_ffn_slab() {
                     let layer_slots: Vec<usize> = geom.iter().map(|g| g.slot).collect();
                     match npu.alloc_moe_hot_tier(&layer_slots, main_n) {
@@ -4012,7 +4059,7 @@ impl Qwen4Experts {
             .map(|l| {
                 #[cfg(feature = "npu-prefill")]
                 {
-                    if mirror.is_some() {
+                    if any_layer_w4a8 {
                         0usize
                     } else {
                         hot_slices.get(l).map(|s| s.slots).unwrap_or(0).min(main_n)
@@ -4341,8 +4388,13 @@ impl Qwen4Experts {
         let w4a8_tag = if mirror.is_some() {
             let w4a8_layers = layer_w4a8.iter().filter(|&&b| b).count();
             format!(
-                ", w4a8_layers={w4a8_layers}/{LAYERS} cpu_tail_layers={}",
-                LAYERS - w4a8_layers
+                ", w4a8_layers={w4a8_layers}/{LAYERS} w4a8_moe={} cpu_tail_layers={}",
+                usize::from(any_layer_w4a8),
+                if any_layer_w4a8 {
+                    LAYERS - w4a8_layers
+                } else {
+                    0
+                }
             )
         } else {
             String::new()
@@ -6314,7 +6366,29 @@ impl Qwen4Experts {
         // Share the packed activation pairs across both gate and up projections when using
         // multi-token tile kernels (saves redundant packs across all 40 layers).
         if let ExpertLayout::Repack8x8(qt) = layout {
-            if np > kernels_sys::vl_max_lanes_for(qt) && kernels_sys::mmid_tile_has(qt) {
+            // X Plus gate/up crossover for 512 rows at K=2048. The Oryon
+            // Q4_K panel retains the activation pack through 32 lanes.
+            let shared_vl = match qt {
+                kernels_sys::QType::Q4K => Some(32),
+                kernels_sys::QType::Q5K => Some(16),
+                _ => None,
+            }
+            .filter(|_| np >= 16 && sched::calibrated_x_plus());
+            if shared_vl.is_some_and(|limit| np <= limit) {
+                // SAFETY: both callers supply a single gate/up record and paired
+                // destinations from ThreadScratch::ensure_rows for every lane.
+                debug_assert_eq!(w_gate.wrapping_add(rows * qt.row_bytes(k)), w_up);
+                debug_assert!(gate_outs
+                    .iter()
+                    .zip(up_outs)
+                    .all(|(&g, &u)| g.wrapping_add(rows) == u));
+                if kernels_sys::gemv_lanes_raw(qt, k, gate_outs, w_gate, act_ptrs, rows * 2) {
+                    return;
+                }
+            }
+            if np > shared_vl.unwrap_or_else(|| kernels_sys::vl_max_lanes_for(qt))
+                && kernels_sys::mmid_tile_has(qt)
+            {
                 let nb = k / 256;
                 let need_bytes = np.div_ceil(2) * nb * kernels_sys::PF_XBLK_BYTES;
                 let need_u32 = need_bytes.div_ceil(4);
@@ -6426,7 +6500,10 @@ impl Qwen4Experts {
                 && (256..=2048).contains(&k)
                 && k.is_multiple_of(256)
                 && rows.is_multiple_of(4)
-                && *PAIRED.get_or_init(|| std::env::var("OXE_LUT4_PAIRED").as_deref() == Ok("1"))
+                && *PAIRED.get_or_init(|| {
+                    std::env::var("OXE_LUT4_PAIRED")
+                        .map_or_else(|_| sched::calibrated_x_plus(), |v| v == "1")
+                })
             {
                 // SAFETY: both matrices span the same row slice. The caller supplies
                 // np disjoint destinations per projection. C pads odd inputs internally.
@@ -6990,13 +7067,9 @@ impl Qwen4Experts {
         }
         ts.ensure_rows(np, aq_rb);
         ts.act_ptrs.clear();
-        ts.gate_ptrs.clear();
-        ts.up_ptrs.clear();
         ts.down_out_ptrs.clear();
-        for (i, &(tok, slot)) in pairs.iter().enumerate() {
+        for &(tok, slot) in pairs {
             ts.act_ptrs.push(xq_base.add(tok as usize * xq_rb));
-            ts.gate_ptrs.push(ts.gate.as_mut_ptr().add(i * FF_EXP));
-            ts.up_ptrs.push(ts.up.as_mut_ptr().add(i * FF_EXP));
             ts.down_out_ptrs.push(
                 (c.dst as *mut u8).add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
                     as *mut f32,
@@ -7022,8 +7095,8 @@ impl Qwen4Experts {
             fg_vec_swiglu(
                 FF_EXP as c_int,
                 ts.act.as_mut_ptr(),
-                ts.gate.as_ptr().add(i * FF_EXP),
-                ts.up.as_ptr().add(i * FF_EXP),
+                ts.gate_ptrs[i],
+                ts.up_ptrs[i],
             );
             let dst_q = ts.aq.as_mut_ptr().add(i * aq_rb);
             kernels_sys::quantize_row_raw(g.down_w.act().unwrap(), ts.act.as_ptr(), dst_q, FF_EXP);
@@ -9544,13 +9617,11 @@ impl Qwen4Experts {
                             }
                             self.io.push_batch(&mut sh.b_io_reqs);
                         }
-                        // Cross-layer sequential cold-start prefetch: overlap Layer l+1 cold CPU-arena
-                        // reads (ascending file order, Prefetch priority) with Layer l compute + Layer l+1
-                        // Attention so NVMe stays continuously saturated across layer boundaries!
+                        // Overlap the next layer's cold reads with this layer's compute.
                         if nt >= 64 && l + 1 < pools.len() && l + 1 < self.geom.len() {
                             let next_g = self.geom[l + 1];
                             let next_pool = &mut pools[l + 1];
-                            if next_pool.n == EXPERTS && !next_pool.all_warm {
+                            if !next_pool.all_warm {
                                 let pf_lim = if w0_all_ready { 128 } else { 64 };
                                 sh.b_io_reqs.clear();
                                 next_pool.prefetch_cold_cpu_slots(
@@ -10143,13 +10214,9 @@ impl Qwen4Experts {
                         let np = pairs.len();
                         ts.ensure_rows(np, aq_rb);
                         ts.act_ptrs.clear();
-                        ts.gate_ptrs.clear();
-                        ts.up_ptrs.clear();
                         ts.down_out_ptrs.clear();
-                        for (i, &(tok, slot)) in pairs.iter().enumerate() {
+                        for &(tok, slot) in pairs {
                             ts.act_ptrs.push(xq_base.add(tok as usize * xq_rb));
-                            ts.gate_ptrs.push(ts.gate.as_mut_ptr().add(i * FF_EXP));
-                            ts.up_ptrs.push(ts.up.as_mut_ptr().add(i * FF_EXP));
                             ts.down_out_ptrs.push(
                                 (c.dst as *mut u8)
                                     .add(tok as usize * c.dst_nb2 + slot as usize * c.dst_nb1)
@@ -10180,8 +10247,8 @@ impl Qwen4Experts {
                             fg_vec_swiglu(
                                 FF_EXP as c_int,
                                 ts.act.as_mut_ptr(),
-                                ts.gate.as_ptr().add(i * FF_EXP),
-                                ts.up.as_ptr().add(i * FF_EXP),
+                                ts.gate_ptrs[i],
+                                ts.up_ptrs[i],
                             );
                             let dst_q = ts.aq.as_mut_ptr().add(i * aq_rb);
                             kernels_sys::quantize_row_raw(
@@ -12910,7 +12977,7 @@ mod tests {
             let stride = w.act().unwrap().bytes(FF_EXP);
             ts.ensure_rows(rows, stride);
             assert!(ts.aq.len() >= rows * stride);
-            assert!(ts.gate.len() >= rows * FF_EXP);
+            assert!(ts.gate_up.len() >= rows * 2 * FF_EXP);
         }
     }
 
@@ -13866,12 +13933,53 @@ mod tests {
             assert_eq!(p_cpu.owner[e], e as i32);
         }
 
-        // 3. Partial-residency pool (n < EXPERTS): prefetch_cold_cpu_slots is a safe no-op.
+        // Partial pools seed only empty window slots. Respect the staging
+        // budget, skip an existing mapping, and never recycle a ready slot.
         let mut small = vec![0u8; 64 * slot_sz];
-        let mut p_small = LayerPool::new(slot_sz, 64, small.as_mut_ptr());
+        let mut p = LayerPool::new(slot_sz, 64, small.as_mut_ptr());
+        p.owner[0] = 1;
+        p.map[1] = 0;
+        p.state[0].store(READY, Release);
+        p.cnt[1] = 9;
+        p.last[0] = 7;
+        p.stamp[0] = 42;
         reqs.clear();
-        assert_eq!(p_small.prefetch_cold_cpu_slots(3, &geom, 64, &mut reqs), 0);
-        assert!(reqs.is_empty());
+        let budget = p.staging_limit;
+        assert!(budget > 0 && budget <= p.window_slots() / 2);
+        assert_eq!(p.prefetch_cold_cpu_slots(3, &geom, 64, &mut reqs), budget);
+        assert_eq!(reqs.len(), budget);
+        assert_eq!(p.traffic.issued, (budget * slot_sz) as u64);
+        for (i, req) in reqs.iter().enumerate() {
+            let e = if i == 0 { 0 } else { i + 1 };
+            let slot = p.main_n + i;
+            assert_eq!(req.class, ReqClass::Prefetch);
+            assert_eq!(req.off, geom.base_off + (e * slot_sz) as u64);
+            assert_eq!(req.buf, p.slot_ptr(slot));
+            assert_eq!(p.map[e], slot as i32);
+            assert_eq!(p.owner[slot], e as i32);
+            assert_eq!(p.stamp[slot], 0);
+            assert_eq!(p.state[slot].load(Acquire), PENDING);
+            assert!(p.speculative[e]);
+        }
+        assert_eq!(p.prefetch_cold_cpu_slots(3, &geom, 64, &mut reqs), 0);
+        for s in p.main_n..p.main_n + budget {
+            p.state[s].store(READY, Release);
+        }
+        assert_eq!(p.prefetch_cold_cpu_slots(3, &geom, 64, &mut reqs), 0);
+        assert_eq!((p.owner[0], p.cnt[1], p.last[0], p.stamp[0]), (1, 9, 7, 42));
+        assert!(p.owner[1..p.main_n].iter().all(|&e| e == -1));
+
+        drop(p);
+        for n in [32, 48, 64] {
+            let mut pool = LayerPool::new(slot_sz, n, small.as_mut_ptr());
+            pool.predict = false;
+            assert_eq!(pool.prefetch_cold_cpu_slots(3, &geom, 1, &mut reqs), 0);
+            pool.predict = true;
+            assert_eq!(
+                pool.prefetch_cold_cpu_slots(3, &geom, 1, &mut reqs),
+                usize::from(n == 64)
+            );
+        }
     }
 
     #[cfg(feature = "npu-prefill")]
@@ -14980,6 +15088,80 @@ mod tests {
     }
 
     #[test]
+    fn shared_gate_up_matches_two_lane_projections_bitwise() {
+        let act = kernels_sys::ActType::Q8K;
+        let stride = act.bytes(N_EMBD);
+        let mut packed = vec![0; 128 * stride];
+        for (lane, dst) in packed.chunks_exact_mut(stride).enumerate() {
+            let x: Vec<_> = (0..N_EMBD)
+                .map(|i| ((i * 37 + lane * 13) % 257) as f32 / 128. - 1.)
+                .collect();
+            kernels_sys::quantize_act(act, &x, dst);
+        }
+        let acts: Vec<_> = packed.chunks_exact(stride).map(<[u8]>::as_ptr).collect();
+        for w in [W::Q4K, W::Q5K] {
+            let engine = gsq_engine(w, w);
+            let g = engine.geom[0];
+            let ExpertLayout::Repack8x8(qt) = g.gate_layout else {
+                panic!()
+            };
+            // Both kernels require I8MM. Some AArch64 builds lack SMMLA.
+            if !kernels_sys::mmid_tile_has(qt) {
+                continue;
+            }
+            let gate = engine._arena.as_ref().unwrap().ptr.cast_const();
+            let up = gate.wrapping_add(g.gate_bytes);
+            let mut ts = ThreadScratch::default();
+            for np in [16, 17, 24, 31, 32, 33, 48, 64, 128, 23] {
+                ts.gate_up.fill(f32::NAN);
+                ts.ensure_rows(np, act.bytes(FF_EXP));
+                let mut reference = vec![f32::NAN; np * FF_EXP * 2];
+                for (offset, weights) in [(0, gate), (FF_EXP, up)] {
+                    let outs: Vec<_> = reference
+                        .as_chunks_mut::<{ 2 * FF_EXP }>()
+                        .0
+                        .iter_mut()
+                        .map(|pair| pair[offset..].as_mut_ptr())
+                        .collect();
+                    // SAFETY: each output spans FF_EXP rows in its own lane.
+                    // Both complete matrices are in the live fixture arena.
+                    assert!(unsafe {
+                        kernels_sys::gemv_lanes_raw(qt, N_EMBD, &outs, weights, &acts[..np], FF_EXP)
+                    });
+                }
+                // SAFETY: the fixture and scratch have the same contiguous
+                // gate/up layout as the expert worker, with np packed Q8_K rows.
+                unsafe {
+                    Qwen4Experts::matmul_expert_gate_up(
+                        w,
+                        g.gate_layout,
+                        N_EMBD,
+                        FF_EXP,
+                        gate,
+                        up,
+                        &acts[..np],
+                        &ts.gate_ptrs,
+                        &ts.up_ptrs,
+                        &mut ts.xc,
+                        &mut ts.xd,
+                        &mut ts.pf_scratch,
+                        &mut ts.sp,
+                    );
+                }
+                for (i, (expected, got)) in reference.iter().zip(&ts.gate_up).enumerate() {
+                    assert!(expected.is_finite());
+                    assert_eq!(
+                        expected.to_bits(),
+                        got.to_bits(),
+                        "{w:?} M={np} element {i}"
+                    );
+                }
+                assert!(ts.gate_up[reference.len()..].iter().all(|v| v.is_nan()));
+            }
+        }
+    }
+
+    #[test]
     fn t1_completion_during_scheduling_matches_q3k_verify() {
         let exp = gsq_engine(W::Q3K, W::Q3K);
         let ids: Vec<_> = (0..TOP_K as i32).collect();
@@ -15110,6 +15292,61 @@ mod tests {
 
     #[cfg(feature = "npu-prefill")]
     #[test]
+    fn empty_w4a8_admission_restores_native_hmx() {
+        use crate::npu_prefill::{MoeHotSlice, Qwen4NpuPrefill, TestW4a8MoeModeGuard};
+        let _guard = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::On);
+        let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 32 << 20);
+        assert!(npu.moe_w4a8_active());
+        let slices = npu
+            .alloc_duplicate_tier(&[true; LAYERS], W4A8_SLOT_BYTES, W4A8_FLOOR, EXPERTS, 0)
+            .unwrap();
+        let layers = admit_w4a8_layers(&npu, &slices, W4A8_SLOT_BYTES);
+        assert_eq!(layers, [false; LAYERS]);
+        assert!(npu.supports_moe_ffn_w4a8());
+        assert!(!npu.moe_w4a8_active());
+        assert_eq!(npu.moe_w4a8_identity(), "strict");
+        let (g, weights, src) = q4_fixture(TOP_K, 64, 0x08);
+        let ids: Vec<_> = (0..64 * TOP_K).map(|i| (i % TOP_K) as i32).collect();
+        let mut engine = test_engine(g, &weights);
+        engine.npu = Some(&*npu);
+        engine.layer_w4a8 = layers;
+        for fast in [false, true] {
+            engine.set_allow_routed_w4a8(fast);
+            let before = npu.moe_calls();
+            batch_outputs(&engine, &ids, &src);
+            assert!(npu.moe_calls() > before);
+            assert_eq!(npu.moe_failure_counts(), (0, 0, 0));
+        }
+
+        // A nonempty allocation can also have no usable layer. One valid
+        // mirror must keep mixed mode and its CPU-only tail intact.
+        for slots in [W4A8_FLOOR - 1, W4A8_FLOOR] {
+            let npu = Qwen4NpuPrefill::open_for_moe_test(oxn::CAPS_ALL, 16 << 20);
+            let slices = [
+                MoeHotSlice {
+                    slots: W4A8_FLOOR,
+                    slot_bytes: 4096,
+                    ..Default::default()
+                },
+                MoeHotSlice {
+                    slots,
+                    slot_bytes: W4A8_SLOT_BYTES,
+                    ..Default::default()
+                },
+            ];
+            let layers = admit_w4a8_layers(&npu, &slices, W4A8_SLOT_BYTES);
+            assert!(!layers[0]);
+            assert_eq!(layers[1], slots == W4A8_FLOOR);
+            assert_eq!(npu.moe_w4a8_active(), layers[1]);
+            assert_eq!(
+                resolve_layer_moe_dispatch(&g, &npu, false).is_none(),
+                layers[1]
+            );
+        }
+    }
+
+    #[cfg(feature = "npu-prefill")]
+    #[test]
     fn w4a8_cpu_tail_is_bitwise_native_q4k() {
         use crate::npu_prefill::{Qwen4NpuPrefill, TestW4a8MoeModeGuard};
         let _guard = TestW4a8MoeModeGuard::set(oxn::wfmt::W4a8MoeMode::On);
@@ -15120,7 +15357,7 @@ mod tests {
         let expected = batch_outputs(&engine, &ids, &src);
         assert!(expected.iter().any(|&v| v != 0.));
         engine.npu = Some(&*npu);
-        for (covered, fast) in [(0, true), (24, true), (40, false)] {
+        for (covered, fast) in [(1, true), (24, true), (40, false)] {
             // The one-layer fixture exercises a rejected layer, or an admitted
             // layer with the request switched back to strict.
             engine.layer_w4a8 = std::array::from_fn(|l| l >= LAYERS - covered);
