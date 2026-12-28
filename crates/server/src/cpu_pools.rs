@@ -218,24 +218,7 @@ fn m2_order_requires_full_allowed_teams() {
     assert_eq!(team, [4, 5, 6, 7, 0, 1, 2, 3]);
 }
 
-fn elite_compatible(dt: &[u8]) -> bool {
-    dt.split(|&b| b == 0).any(|id| id == b"qcom,x1e80100")
-}
-
-pub fn x1_elite() -> bool {
-    static ELITE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ELITE.get_or_init(|| {
-        std::fs::read("/proc/device-tree/compatible")
-            .or_else(|_| std::fs::read("/sys/firmware/devicetree/base/compatible"))
-            .is_ok_and(|dt| elite_compatible(&dt))
-    })
-}
-
-#[test]
-fn elite_requires_exact_device_id() {
-    assert!(elite_compatible(b"board\0qcom,x1e80100\0"));
-    assert!(!elite_compatible(b"qcom,x1p42100\0qcom,x1e801001"));
-}
+pub use sched::x1_elite;
 
 fn collapse_x1_elite_prefill(
     all_len: usize,

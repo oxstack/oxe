@@ -213,7 +213,7 @@ pub(super) fn surplus_decode(free: usize, working: usize) -> Option<usize> {
         .checked_sub(DECODE_PRESSURE_RESERVE)
 }
 
-/// Hysteresis floor for X Plus 4-PD W4A8 post-prefill decode eviction (`1 GiB`
+/// Hysteresis floor for Snapdragon W4A8 post-prefill decode eviction (`1 GiB`
 /// below W4A8's `2 GiB` admission reserve, applied after subtracting the full
 /// file-backed weight footprint and KV working set) so routine checkpoint/scratch
 /// jitter does not falsely evict a 4-PD W4A8 backend while still preserving
@@ -224,7 +224,7 @@ pub(super) fn surplus_decode_w4a8(free: usize, working: usize) -> Option<usize> 
         .checked_sub(W4A8_DECODE_PRESSURE_RESERVE)
 }
 
-/// Only spend the smaller X Plus W4A8 admission reserve when the hot
+/// Only spend the smaller Snapdragon W4A8 admission reserve when the hot
 /// tier can avoid the host bank. With cold experts, keep another half
 /// of the 1 GiB admission-to-eviction margin for large prompt scratch.
 #[cfg(any(feature = "npu-device", test))]
@@ -234,6 +234,38 @@ pub(super) fn w4a8_mirror_budget(free: usize, kv: usize, target: usize) -> usize
         spare.saturating_sub((DECODE_PRESSURE_RESERVE - W4A8_DECODE_PRESSURE_RESERVE) / 2)
     } else {
         spare
+    }
+}
+
+// Admission must leave space for the scratch, checkpoints and KV pages
+// touched by the first turn. Reapplying the admission floor after those
+// allocations can evict a healthy mirror before the very next edit.
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn decode_fits(free: usize, kv: usize, calibrated_mini: bool, w4a8: bool) -> bool {
+    match (calibrated_mini, w4a8) {
+        (true, true) => surplus_decode_w4a8(free, kv),
+        (true, false) => surplus_decode(free, kv),
+        (false, _) => surplus(free, kv),
+    }
+    .is_some()
+}
+
+#[test]
+fn minicpm5_edits_keep_the_admitted_mirror_but_evict_at_the_floor() {
+    let mib = 1 << 20;
+    // Reproduce the X Elite 64K replay. After a four-session load, the
+    // next restore had just 6867 MiB of DMA budget and picked two sessions.
+    let kv = 1792 * mib;
+    let mirror = 8094 * mib;
+    let free = 11732 * mib - mirror;
+    assert!(!decode_fits(free, kv, false, true));
+    assert!(decode_fits(free, kv, true, true));
+    for kv in [224 * mib, 896 * mib, kv] {
+        for (w4a8, floor) in [(false, 2048 * mib), (true, 1024 * mib)] {
+            assert!(decode_fits(kv + floor, kv, true, w4a8));
+            assert!(!decode_fits(kv + floor - 1, kv, true, w4a8));
+            assert!(!decode_fits(kv + floor, kv, false, w4a8));
+        }
     }
 }
 
@@ -308,6 +340,40 @@ pub(super) fn session_attempts(
     w4a8_mirror_bytes: Option<usize>,
 ) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
     session_attempts_with_pd_cap(budget, max_sessions, w4a8_mirror_bytes, HOT_TIER_PD_CAP)
+}
+
+#[cfg(any(feature = "npu-device", test))]
+pub(super) fn elite_native_attempts(
+    budget: Option<usize>,
+    full_hot: Option<bool>,
+    context: usize,
+    triple: bool,
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
+    // At 64K the third native session duplicated another 2,368 MiB.
+    // It did not improve long prefill and left the mapped CPU weights
+    // vulnerable to reclaim just before decode. Keep explicit experiments.
+    let limit = match full_hot {
+        Some(true) => 4,
+        None if context > 16_384 && !triple => 2,
+        _ => 3,
+    };
+    session_attempts(budget, limit, None)
+}
+
+#[test]
+fn elite_native_long_layout_stays_within_two_sessions_and_live_budget() {
+    let ample = Some(4 * HOT_TIER_PD_CAP);
+    for context in [16_385, 32_768, 65_536] {
+        let attempts = |budget| elite_native_attempts(budget, None, context, false);
+        assert!(attempts(ample).eq([2, 1]));
+        assert!(attempts(Some(2 * HOT_TIER_PD_CAP)).eq([2, 1]));
+        assert!(attempts(Some(2 * HOT_TIER_PD_CAP - 1)).eq([1]));
+        assert!(attempts(None).eq([1]));
+        assert!(elite_native_attempts(ample, Some(true), context, false).eq([4, 3, 2, 1]));
+        assert!(elite_native_attempts(ample, Some(false), context, false).eq([3, 2, 1]));
+        assert!(elite_native_attempts(ample, None, context, true).eq([3, 2, 1]));
+    }
+    assert!(elite_native_attempts(ample, None, 16_384, false).eq([3, 2, 1]));
 }
 
 #[cfg(any(feature = "npu-device", test))]

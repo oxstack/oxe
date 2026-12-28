@@ -34,6 +34,30 @@ class Qualification(unittest.TestCase):
         with self.assertRaises(ValueError):
             q.receipt(self.args, rows, 0)
 
+    def test_restore_error_label_never_echoes_server_details(self):
+        with patch.object(q.http.client, "HTTPConnection") as http:
+            reply = http.return_value.getresponse.return_value
+            reply.status = 500
+            for message, expected in [
+                    ("cannot restore original NPU prefill backend", "HTTP 500 (NPU prefill restore failed)"),
+                    ("unrelated failure", "HTTP 500")]:
+                reply.read.return_value = json.dumps(
+                    dict(error=dict(message=message, detail="private diagnostic"))).encode()
+                with self.assertRaises(q.GateFailure) as exc:
+                    q.request(12345, "/completion", {})
+                self.assertEqual(str(exc.exception), expected)
+                reply.read.assert_called_with(4096)
+
+    def test_scheduler_profile_uses_only_persistent_threads(self):
+        before = {"gone": (100, 100), "a": (1, 2), "b": (3, 4)}
+        after = {"a": (1000001, 2000002), "b": (500003, 1000004), "new": (90, 90)}
+        self.assertEqual(q.scheduler_delta(before, after), dict(cpu_ms=1.5, runnable_wait_ms=3))
+        with self.assertRaises(q.GateFailure):
+            q.scheduler_delta(before, {})
+        after["b"] = (0, 4)
+        with self.assertRaises(q.GateFailure):
+            q.scheduler_delta(before, after)
+
     def test_drift_and_missing_drafts(self):
         rows = list(map(self.row, q.ORDER))
         for row in rows:
