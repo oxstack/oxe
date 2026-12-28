@@ -1237,7 +1237,8 @@ fn start_check_uses_running_router_and_selected_model() {
         assert!(out.status.success(), "{out:?}");
         let text = String::from_utf8(out.stdout).unwrap();
         for expected in [
-            format!("Model: {id}"),
+            format!("Model  {id} (Exact)"),
+            format!("Other routes  {id}:fast (Fast)"),
             format!("Hello from {id}."),
             "123.50 tok/s".into(),
             "34.25 tok/s".into(),
@@ -1419,7 +1420,7 @@ fn local_control_and_use_match_ready_text_model() {
         &fixture.config,
         catalog.replace(
             "[models.tiny]",
-            "[models.tiny]\nfast_alias = \"accelerated\"\nturbo_alias = \"sprint\"",
+            "[models.tiny]\nfast_alias = \"accelerated\"\nturbo_alias = \"sprint\"\nlong_ctx_1m = true",
         ),
     )
     .unwrap();
@@ -1466,6 +1467,7 @@ fn local_control_and_use_match_ready_text_model() {
     assert_eq!(chat(fixture.listen, "tiny").0, 200);
     let status = get("status");
     assert_eq!(status["model"], "tiny");
+    assert_eq!(status["model_mode"], "strict");
     assert_eq!(status["hardware"]["active_backend"], "fixture-backend");
     let public = read_local(fixture.listen, "/status");
     assert_eq!(
@@ -1490,6 +1492,15 @@ fn local_control_and_use_match_ready_text_model() {
         String::from_utf8(out.stdout).unwrap()
     };
     let text = cli_status(&[]);
+    for route in [
+        "Ready  tiny  (Exact)",
+        "Available routes",
+        "accelerated · Fast · Instant switch",
+        "sprint · Turbo · Instant switch",
+        "tiny:1m · 1M Context · Reloads on switch",
+    ] {
+        assert!(text.contains(route), "{text}");
+    }
     assert!(
         text.contains("English-only boost  Qwen4 off  Nano off"),
         "{text}"
@@ -1505,12 +1516,14 @@ fn local_control_and_use_match_ready_text_model() {
     std::fs::write(fixture.root.join("synthetic.oxqstq"), b"qwen").unwrap();
     let text = cli_status(&["--verbose"]);
     assert!(text.contains("tiny  [.oxqstq sibling, 4 bytes]"), "{text}");
-    assert!(!text.contains("accelerated"));
+    assert!(!text.contains("accelerated  [.oxqstq"));
     let live: Value = serde_json::from_str(&cli_status(&["--json"])).unwrap();
     assert_eq!(
         live["hardware"]["hexagon_v73"],
         status["hardware"]["hexagon_v73"]
     );
+    assert_eq!(live["model"], "tiny");
+    assert_eq!(live["model_mode"], "strict");
     for row in live["installed"].as_array().unwrap() {
         assert_eq!(row["stq_sidecar_extension"], "oxqstq");
         assert_eq!(row["stq_sidecar_bytes"], 4);
@@ -1534,7 +1547,7 @@ fn local_control_and_use_match_ready_text_model() {
         assert!(command.trim().ends_with(" tiny"));
         assert_eq!(integrations[name]["supported"], true);
         assert_eq!(command.trim(), integrations[name]["command"]);
-        for alias in ["accelerated", "aaa:fast"] {
+        for alias in ["accelerated", "aaa:fast", "sprint", "tiny:1m"] {
             let fast_out = launch(name)
                 .args(["--model", alias, "--print-command"])
                 .output()
@@ -1545,14 +1558,18 @@ fn local_control_and_use_match_ready_text_model() {
                 .trim()
                 .ends_with(&format!(" {alias}")));
         }
-        for alias in ["sprint", "missing"] {
-            assert!(!launch(name)
-                .args(["--model", alias, "--print-command"])
-                .output()
-                .unwrap()
-                .status
-                .success());
+        let list = launch(name).arg("--list").output().unwrap();
+        assert!(list.status.success());
+        let listing = String::from_utf8(list.stdout).unwrap();
+        for route in ["sprint (Turbo)", "tiny:1m (1M Context)"] {
+            assert!(listing.contains(route), "{listing}");
         }
+        let missing = launch(name)
+            .args(["--model", "missing", "--print-command"])
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains(listing.trim()));
     }
     let fake = fixture.root.join("claude");
     std::fs::write(&fake,"#!/bin/sh\necho \"$ANTHROPIC_BASE_URL $ANTHROPIC_API_KEY ${ANTHROPIC_AUTH_TOKEN-unset} $*\"\n").unwrap();

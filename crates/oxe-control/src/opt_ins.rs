@@ -113,38 +113,97 @@ pub const MODES: &[Descriptor] = &[
     option!(
         "strict",
         "Exact",
-        "The default checks every guess against the full model.",
-        "Best quality and most repeatable answers.",
-        "Can use more memory and run slower than Fast.",
-        ":strict (usually the base name)"
+        "Uses exact math and all experts the model chooses, without speed shortcuts.",
+        "Lossless and repeatable with the same settings.",
+        "Full chat memory can use more RAM. Replies may take longer.",
+        "base ID or :strict"
     ),
     option!(
         "fast",
         "Fast",
-        "Uses shortcuts when writing replies.",
-        "Get answers sooner on supported models.",
-        "Wording and accuracy can change.",
+        "Uses hardware acceleration for prompt reading when available.",
+        "Keeps code syntax and tool markers protected when checking guesses.",
+        "Small wording and accuracy changes are possible.",
         ":fast"
     ),
     option!(
         "turbo",
         "Turbo",
-        "Takes more shortcuts for maximum speed.",
-        "Spend less time waiting on long prompts and large models.",
-        "Tricky math, code and facts can be less accurate.",
+        "Uses looser checks on guesses and can skip some work on long prompts.",
+        "Aims for the shortest turnaround on supported models.",
+        "Long prompts, tricky math, code and facts can be less accurate.",
         ":turbo"
     ),
     option!(
         "1m",
-        "Long Memory",
-        "Moves older chat history to your SSD.",
-        "Fit large projects or documents in a 1M-token context.",
-        "Uses disk space and takes longer to recall old turns.",
+        "1M Context",
+        "Uses exact math with space for 1M tokens by paging chat history to your SSD.",
+        "Fits whole repositories and large documents with less chat history in RAM.",
+        "Reloads the model, uses SSD space and recalls old turns more slowly.",
         ":1m"
     ),
 ];
 pub fn mode(id: &str) -> Option<&'static Descriptor> {
     MODES.iter().find(|d| d.id == id)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ModeTradeoff {
+    pub when_to_use: &'static str,
+    pub quality: &'static str,
+    pub speed: &'static str,
+}
+
+pub fn mode_tradeoff(mode: &str) -> Option<ModeTradeoff> {
+    let (when_to_use, quality, speed) = match mode {
+        "strict" => (
+            "Coding, math and verification",
+            "Lossless",
+            "Standard speed",
+        ),
+        "fast" => (
+            "Everyday work with long prompts",
+            "Near-identical to Exact",
+            "Faster prompt reading where supported",
+        ),
+        "turbo" => (
+            "Rapid iteration and summarization",
+            "Accuracy can drop",
+            "Aims for maximum speed",
+        ),
+        "1m" => (
+            "Whole repositories and large documents",
+            "Exact math with SSD-backed history",
+            "Slower access to old turns",
+        ),
+        _ => return None,
+    };
+    Some(ModeTradeoff {
+        when_to_use,
+        quality,
+        speed,
+    })
+}
+
+pub fn switch_label(reloads: bool) -> &'static str {
+    if reloads {
+        "Reloads on switch"
+    } else {
+        "Instant switch"
+    }
+}
+
+pub fn mode_guide() -> String {
+    let mut out = String::from("Choosing a text mode\n");
+    for d in MODES {
+        if let Some(tradeoff) = mode_tradeoff(d.id) {
+            out.push_str(&format!(
+                "  {:<19} {:<12} {}\n",
+                d.tech_detail, d.title, tradeoff.when_to_use
+            ));
+        }
+    }
+    out
 }
 
 /// Additional limits on top of each model's advertised choices.
@@ -447,8 +506,8 @@ mod tests {
     use super::*;
     #[test]
     fn complete_and_readable() {
-        fn check(d: Descriptor) {
-            for line in [d.title, d.summary, d.benefit, d.downside] {
+        fn check_lines(lines: &[&str]) {
+            for line in lines {
                 assert!(!line.trim().is_empty() && line.len() < 100, "{line}");
                 for term in [
                     "KV ", "MTP", "Nemo", "FITQ", "GGUF", "VTCM", "HMX", "W4A8", "W8A8",
@@ -456,6 +515,9 @@ mod tests {
                     assert!(!line.contains(term));
                 }
             }
+        }
+        fn check(d: Descriptor) {
+            check_lines(&[d.title, d.summary, d.benefit, d.downside]);
             assert!(!d.id.is_empty() && !d.tech_detail.is_empty());
         }
         for d in MODES
@@ -514,8 +576,12 @@ mod tests {
         wire!(CpuPlacement);
         wire!(KvMode);
         for id in ["strict", "fast", "turbo", "1m"] {
-            assert!(mode(id).is_some());
+            let descriptor = mode(id).unwrap();
+            let tradeoff = mode_tradeoff(id).unwrap();
+            check_lines(&[tradeoff.when_to_use, tradeoff.quality, tradeoff.speed]);
+            assert!(mode_guide().contains(descriptor.title));
         }
+        assert!(mode_tradeoff("unknown").is_none());
         assert!(LATIN.warning.unwrap().contains("Exact"));
     }
 }

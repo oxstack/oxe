@@ -154,20 +154,17 @@ pub fn verify(
         return Err(format!("router at {address} is unhealthy"));
     }
     let catalog = request("/v1/models", None)?;
-    let mut ids = catalog["data"]
+    let mut models = catalog["data"]
         .as_array()
         .ok_or("invalid /v1/models response")?
         .iter()
         .filter(|row| matches!(row["kind"].as_str(), None | Some("chat" | "text" | "llm")))
-        .filter_map(|row| row["id"].as_str());
-    let id = match model.as_deref() {
-        Some(id) if ids.any(|v| v == id) => id,
-        Some(id) => {
-            return Err(format!(
-                "unknown text model {id:?}, check /v1/models or run `oxe models add <model.gguf>`"
-            ))
-        }
-        None => ids.next().ok_or(EMPTY)?,
+        .filter_map(|row| Some((row["id"].as_str()?, row)));
+    let (id, selected) = match model.as_deref() {
+        Some(id) => models.clone().find(|(candidate, _)| *candidate == id).ok_or_else(|| {
+            format!("unknown text model {id:?}, check /v1/models or run `oxe models add <model.gguf>`")
+        })?,
+        None => models.next().ok_or(EMPTY)?,
     };
     let reply = request(
         "/v1/chat/completions",
@@ -187,10 +184,48 @@ pub fn verify(
             .as_f64()
             .map_or_else(|| "unavailable".to_owned(), |v| format!("{v:.2} tok/s"))
     };
+    println!("Model  {}", route_label(id, selected));
+    if let Some(base) = selected["base_id"].as_str().filter(|base| !base.is_empty()) {
+        let siblings: Vec<_> = models
+            .filter(|(other, row)| *other != id && row["base_id"].as_str() == Some(base))
+            .map(|(other, row)| route_label(other, row))
+            .collect();
+        if !siblings.is_empty() {
+            println!("Other routes  {}", siblings.join(" · "));
+        }
+    }
     println!(
-        "Model: {id}\nVerified reply: {content}\nPrefill: {}  Decode: {}",
+        "Verified reply: {content}\nPrefill: {}  Decode: {}",
         rate("prompt_per_second"),
         rate("predicted_per_second")
     );
     Ok(())
+}
+
+fn route_label(id: &str, row: &Value) -> String {
+    row["oxe_mode_info"]["title"]
+        .as_str()
+        .or_else(|| oxe_control::opt_ins::mode(row["mode"].as_str()?).map(|info| info.title))
+        .map_or_else(|| id.to_owned(), |title| format!("{id} ({title})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_model_titles_support_new_and_older_servers() {
+        assert_eq!(
+            route_label(
+                "quick",
+                &json!({"mode":"fast","oxe_mode_info":{"title":"Fast"}})
+            ),
+            "quick (Fast)"
+        );
+        assert_eq!(
+            route_label("demo:1m", &json!({"mode":"1m"})),
+            "demo:1m (1M Context)"
+        );
+        assert_eq!(route_label("demo", &json!({"id":"demo"})), "demo");
+    }
 }

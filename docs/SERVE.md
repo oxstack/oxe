@@ -11,11 +11,33 @@ oxe serve [--fair-quantum-ms N] [--allow-empty] [--config PATH] [--listen 127.0.
 
 `oxe start` runs the router in the foreground. Use `oxe start --check` to probe CPU and RAM,
 check router health and send a short, temperature-zero chat to the first text model.
-Choose another with `--model ID`. The check prints the reply and the worker’s prefill
-and decode rates. It reuses the loopback listener if available. If the connection is
+Choose another with `--model ID`. The check prints the mode, other routes for the
+same model, the reply, and the rates for reading the prompt and generating the reply.
+It reuses the loopback listener if available. If the connection is
 refused, it starts a temporary router from the catalog on a free loopback port and
 stops it after the check. Use `--listen 127.0.0.1:0` to force a temporary router.
 For a protected router, set `OXE_API_KEY_FILE` to the client key file.
+
+## Choosing a mode
+
+| Chat mode | Best for | Speed and quality | RAM, disk and switching |
+| --- | --- | --- | --- |
+| **Exact** · base ID or `:strict` | Coding, math, verification | Lossless for the installed model, with repeatable results at the same settings and seed. | Uses the model's usual memory. |
+| **Fast** · `:fast` | Everyday work with long prompts | Starts replying sooner on supported hardware. Quality stays close to Exact, with protections for code syntax and tool calls when checking guesses. | Accelerator settings can require extra working RAM or a model reload. |
+| **Turbo** · `:turbo` | Rapid iteration, summarization | Aims for the fastest replies by loosening checks on guesses. Optional shortcuts for long prompts can reduce accuracy, as can the looser checks for math, code and facts. | Helper models can use extra RAM and disk. A different launch profile reloads the model. |
+| **1M Context** · `:1m` | Whole repositories, large documents | Keeps exact math and supports a 1M-token context. Older parts of the conversation take longer to read back. | Moves older chat history to SSD to save RAM. Reloads the model on switch. |
+
+The base chat ID defaults to Exact. Chat entries normally expose `:fast` unless you disable it.
+`oxe models add` enables `:turbo` when it detects support for drafting guesses. A manually
+written catalog can enable it with `turbo_mode = true`.
+[1M Context](#optional-1m-token-context) is opt-in on supported models.
+
+Run `oxe models list` to see configured IDs and their context limits, or `oxe status` for
+the running server's routes and memory fit. A route marked **Instant switch** shares
+the base model's loaded process. Switching between models or to a route with a
+different launch profile can reload the model.
+
+## Server configuration
 
 The default config path is `${XDG_CONFIG_HOME:-$HOME/.config}/oxe/models.toml`. By default,
 the listener accepts loopback requests without a key. Send the bound port in the Host header
@@ -79,13 +101,15 @@ Start `oxe serve` with a local text model, then run one of these in another term
 ```sh
 oxe use claude
 oxe use codex --model qwen4
+oxe use --list
 oxe use claude --endpoint http://127.0.0.1:8090 --print-command
 oxe use codex --print-command
 ```
 
-Both commands query `/v1/models` on a keyless HTTP loopback endpoint. They prefer the
-resident strict text route, then the first configured strict text route. Explicit
-IDs must also advertise a nonempty `base_id`, `kind: "text"` and `mode: "strict"`.
+Both commands query `/v1/models` on a keyless HTTP loopback endpoint. Automatic
+selection uses Exact or Fast, preferring the recommended or ready route when available.
+Use `--model ID` to select any advertised local text route, including Turbo or 1M Context.
+`oxe use --list` shows the IDs and trade-offs.
 Older servers without route metadata cannot confirm a selection. Discovery disables
 proxies and redirects. If discovery fails the client doesn't start. Use `--print-command`
 to inspect the invocation without launching it.
@@ -111,7 +135,7 @@ still applies to protected listeners, where launch commands are withheld.
 | Method | Suffix | Result |
 | --- | --- | --- |
 | GET | `capabilities` | Protocol and standalone API support. Fixture transcription and experimental mesh functions are excluded. |
-| GET | `status` | Model state, active and queued counts, hardware and memory in bytes. Unknown counters are null. Warm KV is reported when the child supplies a hibernation count. |
+| GET | `status` | Model state, active and queued counts, hardware and memory in bytes. `model_mode` gives the loaded route's default mode when known. Unknown counters are null. Warm KV is reported when the child supplies a hibernation count. |
 | GET | `models` | Installed models with supervisor budgets where available, plus five curated estimates in MiB. |
 | GET | `jobs` | Bounded history of engine-owned pulls. |
 | POST | `reload` | Reload the configured file, emit a status event and return the updated model catalog. A busy engine returns HTTP 409. |
@@ -172,8 +196,8 @@ The managed systemd user service or LaunchAgent runs `oxe-server` directly
 with that pair. The installer checks its running state and loopback `/health`.
 Pass `--no-service` to register only and print a foreground command.
 To use the catalog instead, run `oxe serve` with the port free.
-New LLM entries expose one strict base ID. The [1M-token context](#optional-1m-token-context)
-remains opt-in even on 32 GiB hosts. Use `[models.qwen4]` for the installer preset.
+New LLM entries use Exact for the base ID. See [Choosing a mode](#choosing-a-mode)
+for when speed and extended-context routes appear. Use `[models.qwen4]` for the installer preset.
 
 ## Updates
 
@@ -251,7 +275,7 @@ and zero below that or if RAM is unknown. Explicit byte counts win, including
 | Route | Meaning |
 | --- | --- |
 | `GET /health` | `{"status":"ok","models":N,"loaded":"<id>","state":"..."}` |
-| `GET /v1/models` | configured models and aliases. Text rows include `{"id","object":"model","created":0,"owned_by":"local","context_window":N,"context_length":N,"max_output":N}` |
+| `GET /v1/models` | Configured models and aliases. Text rows include `id`, `context_window`, `context_length`, `max_output`, `description` and `oxe_mode_info` with the mode title, trade-offs and switch behavior. |
 | `POST /v1/chat/completions` | routed by the request's `model` field |
 | `POST /v1/messages` | Anthropic Messages JSON or SSE with `stream: true`. |
 | `POST /v1/messages/count_tokens` | Count the rendered chat prompt with the selected model’s tokenizer. |
@@ -289,13 +313,14 @@ prompt, tools and thinking settings to `/v1/messages/count_tokens`. You can omit
 
 ### Choosing a model ID
 
-For text, use the base ID from `GET /v1/models`, for example `"model": "lab"`.
-The default is **strict lossless decoding**. Greedy speculation keeps
-the target model’s choice at each step. Prompt prefill always runs in strict mode.
+For Exact text generation, send the base ID from `GET /v1/models`, for example
+`"model": "lab"`. When Exact uses guesses to speed up replies, it verifies them
+against the full model. At temperature zero, it keeps the model's choice at each step.
 Omit `kind` or use `"text"`, `"chat"` or `"llm"`.
 
-Existing catalogs can opt into legacy aliases with `fast_mode = true` or
-`turbo_mode = true`, or name them with `fast_alias` and `turbo_alias`.
+Use the IDs reported by the server. To customize the route names, set
+`fast_alias` or `turbo_alias`. Some Fast and Turbo profiles also use lower
+precision to read prompts on supported hardware.
 The standalone server still accepts `--fast-alias` and `--turbo-alias`.
 These options can change output. Omit mode overrides in headers and request
 bodies for strict decoding.
@@ -619,8 +644,8 @@ Restart a running `oxe serve` after registering a model so it reads the updated 
 Add `long_ctx_1m = true` directly under `[models.qwen4-35b-a3b-local]` before
 its allocation budget table and restart `oxe serve`. Select
 `qwen4-35b-a3b-local:1m` to launch a separate strict worker with
-`--ctx-size 1048576` and `OXE_QWEN4_NVME_KV=on`. Switching contexts can reload
-the model. The base and its mode aliases keep their original window.
+`--ctx-size 1048576` and `OXE_QWEN4_NVME_KV=on`. Switching between this route
+and the base model reloads the model. The base and its mode aliases keep their original window.
 
 On Linux, Qwen4-35B-A3B defaults to `OXE_QWEN4_NVME_KV=auto`. Through 65,536
 tokens the pager does no disk I/O. Larger windows use a disk-backed cache under

@@ -28,25 +28,22 @@ pub fn codex_model_info(
     context_window: u64,
     priority: usize,
     has_fast_tier: bool,
+    reload_on_switch: bool,
 ) -> Json {
-    let (display_name, description) = match mode {
-        "fast" => (
-            format!("{slug} (Fast)"),
-            "Local OXE model (:fast mode, hot-switch zero reload)",
-        ),
-        "turbo" => (
-            format!("{slug} (Turbo)"),
-            "Local OXE model (:turbo mode, hot-switch zero reload)",
-        ),
-        _ => (slug.to_owned(), "Local OXE model (strict, 0-ULP lossless)"),
+    use oxe_control::opt_ins;
+    let display_name = match opt_ins::mode(mode) {
+        Some(info) if mode != "strict" => format!("{slug} ({})", info.title),
+        _ => slug.to_owned(),
     };
+    let summary = opt_ins::mode(mode).map_or("Local OXE model.", |info| info.summary);
+    let description = format!("{summary} {}.", opt_ins::switch_label(reload_on_switch));
     let (additional_speed_tiers, service_tiers) = if has_fast_tier {
         (
             json!(["fast"]),
             json!([{
                 "id": "priority",
                 "name": "Fast",
-                "description": "Hot-switch to OXE :fast mode (zero reload)"
+                "description": "Use faster replies in the loaded model."
             }]),
         )
     } else {
@@ -1752,7 +1749,7 @@ mod tests {
         assert!(!has_client_version(""));
         assert!(!has_client_version("foo=bar"));
 
-        let strict = codex_model_info("nemochonk-nano-95b", "strict", 65536, 0, true);
+        let strict = codex_model_info("nemochonk-nano-95b", "strict", 65536, 0, true, false);
         assert_eq!(strict["slug"], "nemochonk-nano-95b");
         assert_eq!(strict["display_name"], "nemochonk-nano-95b");
         assert_eq!(strict["visibility"], "list");
@@ -1761,7 +1758,7 @@ mod tests {
         assert_eq!(strict["additional_speed_tiers"], json!(["fast"]));
         assert_eq!(strict["service_tiers"][0]["id"], "priority");
 
-        let fast = codex_model_info("nemochonk-nano-95b:fast", "fast", 65536, 1, false);
+        let fast = codex_model_info("nemochonk-nano-95b:fast", "fast", 65536, 1, false, false);
         assert_eq!(fast["slug"], "nemochonk-nano-95b:fast");
         assert_eq!(fast["display_name"], "nemochonk-nano-95b:fast (Fast)");
         assert_eq!(fast["visibility"], "list");
@@ -1783,12 +1780,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_descriptions_distinguish_instant_and_reloadable_modes() {
+        for mode in ["strict", "fast", "turbo", "1m"] {
+            let instant = codex_model_info("demo", mode, 4096, 0, false, false);
+            let reload = codex_model_info("demo", mode, 4096, 0, false, true);
+            assert!(instant["description"]
+                .as_str()
+                .unwrap()
+                .ends_with("Instant switch."));
+            assert!(reload["description"]
+                .as_str()
+                .unwrap()
+                .ends_with("Reloads on switch."));
+        }
+    }
+
+    #[test]
     fn codex_model_info_satisfies_strict_codex_0177_schema() {
         for (slug, mode, has_fast) in [
             ("nemochonk-nano-95b", "strict", true),
             ("nemochonk-nano-95b:fast", "fast", false),
         ] {
-            let entry = codex_model_info(slug, mode, 65536, 0, has_fast);
+            let entry = codex_model_info(slug, mode, 65536, 0, has_fast, false);
             let obj = entry.as_object().expect("ModelInfo must be a JSON object");
             assert_eq!(obj["slug"].as_str(), Some(slug));
             assert!(obj["display_name"].as_str().is_some());
