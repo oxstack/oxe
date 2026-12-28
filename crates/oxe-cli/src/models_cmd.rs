@@ -4,6 +4,7 @@
 //! the checkpoint and prints the launch arguments and
 //! allocation bounds, which are stored verbatim.
 use oxe_control::advertise::VariantProfile;
+use oxe_control::opt_ins;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,11 +39,11 @@ pub struct ModelConfig {
     pub context_window: u32,
     pub max_output: u32,
     pub allocation_budget: Budget,
-    /// Optional explicit `:fast` alias routed to the same loaded child (zero reload).
+    /// Optional custom ID for the Fast route.
     pub fast_alias: Option<String>,
     /// Enables the default Fast alias for chat. For images this controls only the bare ID.
     pub fast_mode: bool,
-    /// Optional explicit `:turbo` alias routed to the same loaded child (zero reload).
+    /// Optional custom ID for the Turbo route.
     pub turbo_alias: Option<String>,
     /// When `true` and `turbo_alias` is `None`, auto-derives `"{id}:turbo"`.
     pub turbo_mode: bool,
@@ -727,7 +728,7 @@ pub fn run_models(args: &[String]) -> ! {
         "[--id ID] [--ctx N] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID"
     );
     if matches!(args, [flag] if flag=="--help" || flag=="-h") {
-        println!("{USAGE}\n\nAvailable choices depend on the model and device. Edit profiles in models.toml or Arcade.{}", oxe_control::opt_ins::model_help());
+        println!("{}\n{USAGE}\n\nAvailable choices depend on the model and device. Edit profiles in models.toml or Arcade.{}", opt_ins::mode_guide(), opt_ins::model_help());
         std::process::exit(0);
     }
     match args.split_first() {
@@ -757,18 +758,106 @@ fn list(path: PathBuf) -> ! {
             std::process::exit(0)
         }
         Ok(cfg) => {
-            for (id, model) in &cfg.models {
-                println!(
-                    "{id}\t{}\tctx={}\tmax_output={}",
-                    model.model.display(),
-                    model.context_window,
-                    model.max_output
-                );
+            match route_list(&cfg) {
+                Ok(list) => print!("{list}"),
+                Err(error) => fail(&error),
             }
             std::process::exit(0)
         }
         Err(error) => fail(&error),
     }
+}
+
+fn route_list(cfg: &Config) -> Result<String, String> {
+    use crate::serve_cmd::profiles;
+    use std::fmt::Write as _;
+
+    let routes = profiles::expand(&mut cfg.clone(), &profiles::capabilities(cfg))?;
+    let mut out = String::new();
+    for (id, model) in &cfg.models {
+        writeln!(out, "{id}").unwrap();
+        let mut variants = routes.iter().filter(|r| r.base == *id).peekable();
+        if variants.peek().is_none() {
+            writeln!(out, "  No active routes").unwrap();
+        }
+        for route in variants {
+            let alias = &route.alias;
+            if let Some(kind) = model.audio_kind() {
+                writeln!(
+                    out,
+                    "  {alias}  [{}]",
+                    if kind == "realtime" {
+                        "Live audio"
+                    } else {
+                        "Audio"
+                    }
+                )
+                .unwrap();
+                continue;
+            }
+            if model.image() {
+                if let Some(info) = opt_ins::IMAGE_MODES
+                    .iter()
+                    .find(|info| info.id == route.mode)
+                {
+                    writeln!(out, "  {alias}  [{}] · {}", info.title, info.summary).unwrap();
+                }
+                continue;
+            }
+            if let Some(info) = opt_ins::mode(route.mode) {
+                let default = if route.mode == "strict" && alias == id {
+                    " · default"
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "  {alias}  [{}{default}] · {} tokens · {} · {}",
+                    info.title,
+                    route.launch.context_window,
+                    opt_ins::switch_label(route.reload_on_switch()),
+                    info.summary,
+                )
+                .unwrap();
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn lists_effective_route_contexts_and_switch_costs() {
+    let cfg = Config::parse(
+        Path::new("models.toml"),
+        r#"
+[models.demo]
+model = "/models/demo.gguf"
+arguments = ["--engine", "stub"]
+context_window = 4096
+max_output = 256
+fast_alias = "quick"
+turbo_mode = true
+long_ctx_1m = true
+[models.demo.turbo]
+context_window = 8192
+[models.demo.allocation_budget]
+kv_bytes_per_position = 1
+scratch_bytes = 0
+mtp_state_bytes = 0
+margin_bytes = 1
+"#,
+    )
+    .unwrap();
+    let listed = route_list(&cfg).unwrap();
+    for prefix in [
+        "demo  [Exact · default] · 4096 tokens · Instant switch",
+        "quick  [Fast] · 4096 tokens · Instant switch",
+        "demo:turbo  [Turbo] · 8192 tokens · Reloads on switch",
+        "demo:1m  [1M Context] · 1048576 tokens · Reloads on switch",
+    ] {
+        assert!(listed.contains(prefix), "{listed}");
+    }
+    assert!(!listed.contains("demo:fast"));
 }
 
 // Older servers list Flash flags even without the engine. Only warn on an

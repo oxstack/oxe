@@ -3,7 +3,7 @@ use super::*;
 use oxe_control::advertise::*;
 
 #[derive(Clone)]
-pub(super) struct Route {
+pub(crate) struct Route {
     pub alias: String,
     pub base: String,
     pub child: String,
@@ -13,6 +13,12 @@ pub(super) struct Route {
     pub vision: bool,
     pub fitq_weights: Option<u64>,
     pub fitq_format: Option<String>,
+}
+
+impl Route {
+    pub(crate) fn reload_on_switch(&self) -> bool {
+        self.child != self.base
+    }
 }
 
 #[derive(Default)]
@@ -145,7 +151,7 @@ pub(super) fn adreno_vulkan() -> Option<String> {
     None
 }
 
-pub(super) fn capabilities(cfg: &Config) -> HostCapabilities {
+pub(crate) fn capabilities(cfg: &Config) -> HostCapabilities {
     let npu = cfg!(all(target_os = "linux", feature = "npu-device"))
         && model::dflash::probe_npu_device().is_some();
     #[cfg(all(target_os = "linux", feature = "npu-device"))]
@@ -364,7 +370,7 @@ fn configure(m: &mut ModelConfig, launch: LaunchProfile, hw: &Hardware) -> Resul
     Ok(())
 }
 
-pub(super) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Route>, String> {
+pub(crate) fn expand(cfg: &mut Config, caps: &HostCapabilities) -> Result<Vec<Route>, String> {
     let mut routes = Vec::new();
     let mut sisters = Vec::new();
     for (id, m) in &mut cfg.models {

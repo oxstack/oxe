@@ -1,5 +1,6 @@
 //! Read-only host and router diagnostics. Never load a model or forward credentials.
 use crate::models_cmd::{default_config_path, Config};
+use oxe_control::opt_ins;
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(any(target_os = "linux", test))]
@@ -25,6 +26,27 @@ struct Model {
     id: String,
     kind: String,
     context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reload_on_switch: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode_title: Option<String>,
+}
+
+impl Model {
+    fn from_row(row: &Value) -> Option<Self> {
+        Some(Self {
+            id: row["id"].as_str()?.into(),
+            kind: row["kind"].as_str().unwrap_or("text").into(),
+            context_window: row["context_window"]
+                .as_u64()
+                .or_else(|| row["context_length"].as_u64()),
+            mode: row["mode"].as_str().map(str::to_owned),
+            reload_on_switch: row["reload_on_switch"].as_bool(),
+            mode_title: row["oxe_mode_info"]["title"].as_str().map(str::to_owned),
+        })
+    }
 }
 
 #[derive(Default, Serialize)]
@@ -257,7 +279,7 @@ fn config_tips(cfg: &Config) -> Vec<String> {
             && (id.to_lowercase().contains("qwen4") || m.arguments.iter().any(|s| s == "qwen4"))
             && !cfg.environment.contains_key("OXE_QWEN4_NVME_KV")
         {
-            tips.push(format!("{id} has no explicit OXE_QWEN4_NVME_KV. Check free disk space for Linux auto paging or set it to off."));
+            tips.push(format!("{id} can move older chat history to disk on Linux. Check free space on your SSD before using long chats."));
         }
     }
     tips
@@ -298,15 +320,7 @@ fn router(listen: &str) -> (bool, Option<Vec<Model>>) {
         catalog["data"]
             .as_array()?
             .iter()
-            .map(|m| {
-                Some(Model {
-                    id: m["id"].as_str()?.into(),
-                    kind: m["kind"].as_str().unwrap_or("text").into(),
-                    context_window: m["context_window"]
-                        .as_u64()
-                        .or_else(|| m["context_length"].as_u64()),
-                })
-            })
+            .map(Model::from_row)
             .collect()
     })();
     (health, models)
@@ -363,7 +377,7 @@ fn human(r: &Report) -> String {
     )
     .unwrap();
     for m in r.models.iter().flatten() {
-        writeln!(
+        write!(
             s,
             "  {}  {}  {}",
             m.id,
@@ -372,6 +386,17 @@ fn human(r: &Report) -> String {
                 .map_or("—".into(), |v| format!("{v} tokens"))
         )
         .unwrap();
+        let title = m
+            .mode_title
+            .as_deref()
+            .or_else(|| opt_ins::mode(m.mode.as_deref()?).map(|info| info.title));
+        for label in title
+            .into_iter()
+            .chain(m.reload_on_switch.map(opt_ins::switch_label))
+        {
+            write!(s, " · {label}").unwrap();
+        }
+        s.push('\n');
     }
     for tip in &r.tips {
         writeln!(s, "Tip  {tip}").unwrap();
@@ -472,18 +497,41 @@ mod tests {
     fn offline_report_formats() {
         let r = Report {
             cores: 8,
-            models: Some(vec![Model {
-                id: "demo".into(),
-                kind: "text".into(),
-                context_window: Some(4096),
-            }]),
+            models: Some(vec![Model::from_row(
+                &serde_json::json!({"id":"demo","context_window":4096}),
+            )
+            .unwrap()]),
             ..Default::default()
         };
         assert!(human(&r).contains("demo  text  4096 tokens"));
         let j = serde_json::to_value(r).unwrap();
         assert_eq!(j["cores"], 8);
-        assert_eq!(j["models"][0]["context_window"], 4096);
+        assert_eq!(
+            j["models"][0],
+            serde_json::json!({"id":"demo","kind":"text","context_window":4096})
+        );
         assert_eq!(j["health"], false);
+    }
+    #[test]
+    fn discovers_optional_mode_metadata_without_replacing_legacy_fields() {
+        let row = serde_json::json!({
+            "id":"demo:1m","kind":"text","context_length":1048576,
+            "mode":"1m","reload_on_switch":true,"oxe_mode_info":{"title":"1M Context"}
+        });
+        let model = Model::from_row(&row).unwrap();
+        assert_eq!(
+            serde_json::to_value(&model).unwrap(),
+            serde_json::json!({
+                "id":"demo:1m","kind":"text","context_window":1048576,
+                "mode":"1m","reload_on_switch":true,"mode_title":"1M Context"
+            })
+        );
+        let report = Report {
+            models: Some(vec![model]),
+            ..Default::default()
+        };
+        assert!(human(&report)
+            .contains("demo:1m  text  1048576 tokens · 1M Context · Reloads on switch"));
     }
     #[test]
     fn only_images_get_the_fast_default_tip() {

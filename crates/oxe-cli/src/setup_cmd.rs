@@ -9,6 +9,10 @@ const HELP: &str = "usage: oxe setup --list [--json]
 Preview by default. --dry-run prevents writes even with --apply.
 --live checks local /health and confirms the configured model in /v1/models.";
 
+fn print_help() {
+    println!("{HELP}\n\n{}\nUse the base model ID for Exact. Copy the route ID as listed by `oxe models list`.\nOpenCode and Continue also show the configured Fast route unless you use --no-fast.", oxe_control::opt_ins::mode_guide());
+}
+
 pub fn run(args: &[String]) {
     let machine = args.iter().any(|s| s == "--json");
     if let Err(error) = execute(args, machine) {
@@ -26,7 +30,7 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
     let name = args.next().ok_or(HELP)?;
     match name {
         "--help" | "-h" => {
-            println!("{HELP}");
+            print_help();
             return Ok(());
         }
         "--list" if args.next().is_none() => {
@@ -54,6 +58,10 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
     let mut fast_explicit = false;
     while let Some(flag) = args.next() {
         match flag {
+            "--help" | "-h" => {
+                print_help();
+                return Ok(());
+            }
             "--apply" => apply = true,
             "--dry-run" => dry = true,
             "--uninstall" => remove = true,

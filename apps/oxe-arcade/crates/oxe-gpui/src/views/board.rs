@@ -218,9 +218,14 @@ impl OxeArcadeView {
                 },
             ));
         }
-        if v.reload_on_switch {
-            header = header.child(badge(p, "Reload on switch"));
-        }
+        header = header.child(badge(
+            p,
+            if v.reload_on_switch {
+                "Reloads model on switch"
+            } else {
+                opt_ins::switch_label(false)
+            },
+        ));
         if v.enabled && matches!(mode, "strict" | "fast") {
             let alias = v.alias.clone();
             let selected = self
@@ -611,7 +616,7 @@ impl OxeArcadeView {
                                     },
                                 ))
                                 .child(label(format!("{}:1m", m.id), p.secondary))
-                                .child(badge(p, "Reload on switch")),
+                                .child(badge(p, "Reloads model on switch")),
                         )
                         .child(explanation(p, *info));
                 }

@@ -35,7 +35,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .local_endpoint();
     let addr = oxe_control::launch::endpoint(endpoint.unwrap_or(&default))?;
     if watch {
-        return watch_status(addr, json);
+        return watch_status(addr, json, verbose);
     }
     let get = |route: &str| control_get(addr, route);
     let mut status = get("status")?;
@@ -50,7 +50,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("{status:#}");
         return Ok(());
     }
-    println!("{}", status_line(&snapshot));
+    let mode = status["model_mode"].as_str().or_else(|| {
+        installed.iter().find_map(|row| {
+            (row["id"].as_str() == snapshot.model.as_deref())
+                .then(|| row["mode"].as_str())
+                .flatten()
+        })
+    });
+    println!("{}", status_line(&snapshot, mode));
     if let Some(line) = snapshot
         .hardware
         .engine
@@ -60,7 +67,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     {
         println!("{line}");
     }
-    for line in runtime_lines(&snapshot) {
+    for line in runtime_lines(&snapshot, verbose) {
         println!("{line}");
     }
     if let Some(latin) = snapshot.latin_vocab_only {
@@ -73,7 +80,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("English-only boost unknown");
     }
     if let Some(name) = &snapshot.hardware.adreno_vulkan {
-        println!("GPU compute available · {name} (Vulkan)");
+        if verbose {
+            println!("GPU compute available · {name} (Vulkan)");
+        } else {
+            println!("GPU compute available · {name}");
+        }
     }
     if let Some(h) = snapshot.hardware.engine.hexagon_v73 {
         for (label, available) in [
@@ -110,8 +121,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         println!(
             "{}",
-            accelerator_line(&snapshot.hardware.available_accelerators)
+            accelerator_line(&snapshot.hardware.available_accelerators, verbose)
         );
+    }
+    println!("\nAvailable routes");
+    for line in route_lines(installed) {
+        println!("  {line}");
     }
     for row in installed {
         if row["mode"] != "strict" {
@@ -135,6 +150,39 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn route_lines(installed: &[Value]) -> Vec<String> {
+    if installed.is_empty() {
+        return vec!["No routes configured".into()];
+    }
+    installed
+        .iter()
+        .filter_map(|row| {
+            let id = row["id"].as_str()?;
+            if row["advertised"] == false {
+                return Some(format!("{id} · Hidden from clients"));
+            }
+            let mode = row["oxe_mode_info"]["title"]
+                .as_str()
+                .or_else(|| opt_ins::mode(row["mode"].as_str()?).map(|info| info.title));
+            let switch = row["reload_on_switch"].as_bool().map(opt_ins::switch_label);
+            let fit = match row["fit"].as_str() {
+                Some("FitsComfortably") => "Fits in RAM",
+                Some("FitsSmallerContext") => "Fits with a shorter context",
+                Some("SwapActiveModel") => "Fits after unloading the current model",
+                Some("AvailableOnFleet") => "Fits on another device",
+                Some("ExceedsMemory") => "Needs more RAM",
+                _ => "Memory fit unknown",
+            };
+            let mut line = id.to_owned();
+            for label in mode.into_iter().chain(switch).chain([fit]) {
+                line.push_str(" · ");
+                line.push_str(label);
+            }
+            Some(line)
+        })
+        .collect()
 }
 
 pub fn unload(args: &[String]) -> Result<(), String> {
@@ -166,15 +214,23 @@ pub fn unload(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn accelerator_line(names: &[String]) -> String {
+fn accelerator_line(names: &[String], verbose: bool) -> String {
     if names.is_empty() {
         "AI chip status unavailable".into()
     } else {
+        let names: Vec<_> = names
+            .iter()
+            .map(|name| match (verbose, name.as_str()) {
+                (false, "Hexagon CDSP") => "AI chip",
+                (false, "GPU render node") => "GPU",
+                _ => name.as_str(),
+            })
+            .collect();
         format!("Available accelerators · {}", names.join(", "))
     }
 }
 
-fn runtime_lines(snapshot: &ControlStatus) -> Vec<String> {
+fn runtime_lines(snapshot: &ControlStatus, verbose: bool) -> Vec<String> {
     let hw = &snapshot.hardware;
     let throughput = hw.engine.throughput.as_ref();
     let mut runtime = throughput
@@ -185,13 +241,25 @@ fn runtime_lines(snapshot: &ControlStatus) -> Vec<String> {
     let admission = throughput.and_then(|t| t.silicon.as_ref()).and_then(|s| {
         let layers = s["w4a8_layers"].as_u64()?;
         let total = s["total_layers"].as_u64()?;
-        let tail = s["cpu_tail_layers"].as_u64()?;
-        let mut line = format!("MoE layers  {layers}/{total} W4A8 prepared · CPU tail {tail}");
-        if let Some(moe) = runtime.moe.take() {
-            line.push_str(&format!(" · {} used since load", moe.w4a8_layers));
+        if verbose {
+            let tail = s["cpu_tail_layers"].as_u64()?;
+            let mut line = format!("MoE layers  {layers}/{total} W4A8 prepared · CPU tail {tail}");
+            if let Some(moe) = runtime.moe.take() {
+                line.push_str(&format!(" · {} used since load", moe.w4a8_layers));
+            }
+            Some(line)
+        } else {
+            Some(format!(
+                "Faster prompt reading · {layers}/{total} layers ready"
+            ))
         }
-        Some(line)
     });
+    if !verbose {
+        runtime.moe = None;
+        runtime.cascade = None;
+        runtime.experts = None;
+        runtime.batch = None;
+    }
     let mut lines = runtime.lines();
     lines.extend(admission);
     if let Some(event) = hw.desktop_reclaim {
@@ -200,12 +268,16 @@ fn runtime_lines(snapshot: &ControlStatus) -> Vec<String> {
     lines
 }
 
-fn status_line(snapshot: &ControlStatus) -> String {
-    format!(
+fn status_line(snapshot: &ControlStatus, mode: Option<&str>) -> String {
+    let mut line = format!(
         "{:?}  {}",
         snapshot.state,
         snapshot.model.as_deref().unwrap_or("—")
-    )
+    );
+    if let Some(info) = mode.and_then(opt_ins::mode) {
+        line.push_str(&format!("  ({})", info.title));
+    }
+    line
 }
 
 fn rate(value: Option<f64>) -> String {
@@ -244,7 +316,7 @@ fn throughput_line(throughput: &ThroughputTelemetry) -> Option<String> {
     })
 }
 
-fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
+fn watch_status(addr: SocketAddr, json: bool, verbose: bool) -> Result<(), String> {
     let agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .proxy(None)
@@ -267,9 +339,10 @@ fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
         let write = if json {
             writeln!(out, "{status}")
         } else {
+            let mode = status["model_mode"].as_str().map(str::to_owned);
             let snapshot: ControlStatus =
                 serde_json::from_value(status).map_err(|e| format!("invalid status: {e}"))?;
-            let line = status_line(&snapshot);
+            let line = status_line(&snapshot, mode.as_deref());
             let throughput = snapshot
                 .hardware
                 .engine
@@ -278,7 +351,7 @@ fn watch_status(addr: SocketAddr, json: bool) -> Result<(), String> {
                 .and_then(throughput_line);
             let mut lines = vec![line];
             lines.extend(throughput);
-            lines.extend(runtime_lines(&snapshot));
+            lines.extend(runtime_lines(&snapshot, verbose));
             if tty {
                 writeln!(out, "\x1b[2J\x1b[H{}", lines.join("\n"))
             } else {
@@ -446,16 +519,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn status_shows_all_routes_with_mode_switch_and_fit() {
+        let installed = [
+            serde_json::json!({"id":"demo","mode":"strict","reload_on_switch":false,"fit":"FitsComfortably"}),
+            serde_json::json!({"id":"quick","mode":"fast","reload_on_switch":false,"fit":"SwapActiveModel"}),
+            serde_json::json!({"id":"demo:turbo","mode":"turbo","reload_on_switch":true,"fit":"ExceedsMemory"}),
+            serde_json::json!({"id":"demo:1m","mode":"1m","reload_on_switch":true}),
+        ];
+        assert_eq!(
+            route_lines(&installed),
+            [
+                "demo · Exact · Instant switch · Fits in RAM",
+                "quick · Fast · Instant switch · Fits after unloading the current model",
+                "demo:turbo · Turbo · Reloads on switch · Needs more RAM",
+                "demo:1m · 1M Context · Reloads on switch · Memory fit unknown",
+            ]
+        );
+        let snapshot = serde_json::from_value(serde_json::json!({
+            "state":"Ready","model":"demo:1m","active_requests":0,"queued_requests":0,
+            "hardware":{"silicon":"test","os":"linux","available_accelerators":[]}
+        }))
+        .unwrap();
+        assert_eq!(
+            status_line(&snapshot, Some("1m")),
+            "Ready  demo:1m  (1M Context)"
+        );
+    }
+
+    #[test]
     fn accelerators_without_live_engine_telemetry() {
         assert_eq!(
-            accelerator_line(&["Metal".into(), "Apple Neural Engine".into()]),
+            accelerator_line(&["Metal".into(), "Apple Neural Engine".into()], false),
             "Available accelerators · Metal, Apple Neural Engine"
         );
         assert_eq!(
-            accelerator_line(&["Hexagon CDSP".into()]),
+            accelerator_line(&["Hexagon CDSP".into()], true),
             "Available accelerators · Hexagon CDSP"
         );
-        assert_eq!(accelerator_line(&[]), "AI chip status unavailable");
+        assert_eq!(
+            accelerator_line(&["Hexagon CDSP".into()], false),
+            "Available accelerators · AI chip"
+        );
+        assert_eq!(accelerator_line(&[], false), "AI chip status unavailable");
     }
 
     #[test]
@@ -463,7 +568,7 @@ mod tests {
         let mut value = serde_json::json!({"hardware":{"silicon":"test","os":"linux","available_accelerators":[]},
             "state":"Ready","active_requests":0,"queued_requests":0});
         let old: ControlStatus = serde_json::from_value(value.clone()).unwrap();
-        assert!(runtime_lines(&old).is_empty());
+        assert!(runtime_lines(&old, false).is_empty());
         assert!(serde_json::to_value(old).unwrap()["hardware"]
             .get("desktop_reclaim")
             .is_none());
@@ -477,7 +582,7 @@ mod tests {
         value["hardware"]["desktop_reclaim"] = serde_json::json!({"freed_mib":2890,"before_mib":23000,
             "after_mib":25890,"elapsed_ms":1020,"oxe_swap_bytes":0});
         let snapshot: ControlStatus = serde_json::from_value(value).unwrap();
-        let text = runtime_lines(&snapshot).join("\n");
+        let text = runtime_lines(&snapshot, true).join("\n");
         for field in [
             "256/256",
             "40/40",
@@ -516,11 +621,15 @@ mod tests {
             }))
             .unwrap();
             assert_eq!(
-                runtime_lines(&snapshot),
+                runtime_lines(&snapshot, true),
                 vec![format!(
                     "MoE layers  {layers}/40 W4A8 prepared · CPU tail {} · 0 used since load",
                     40 - layers
                 )]
+            );
+            assert_eq!(
+                runtime_lines(&snapshot, false),
+                [format!("Faster prompt reading · {layers}/40 layers ready")]
             );
         }
     }

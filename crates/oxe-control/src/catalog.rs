@@ -18,10 +18,39 @@ impl ModelRoute<'_> {
         self.selectable_text()
             || (!self.base_id.is_empty() && self.kind == "text" && self.mode == "turbo")
     }
-    /// Text routes directly selectable by coding agents (`strict` and `fast`).
+    /// Text routes eligible for automatic selection by coding agents.
     pub fn selectable_text(&self) -> bool {
-        !self.base_id.is_empty() && matches!(self.mode, "strict" | "fast") && self.kind == "text"
+        self.explicit_text() && matches!(self.mode, "strict" | "fast")
     }
+
+    /// Text routes a user can explicitly select by ID.
+    pub fn explicit_text(&self) -> bool {
+        !self.base_id.is_empty()
+            && self.kind == "text"
+            && matches!(self.mode, "strict" | "fast" | "turbo" | "1m")
+    }
+}
+
+#[test]
+fn explicit_text_accepts_all_known_text_modes() {
+    let mut route = ModelRoute {
+        base_id: "demo",
+        mode: "strict",
+        kind: "text",
+    };
+    for mode in ["strict", "fast", "turbo", "1m"] {
+        route.mode = mode;
+        assert!(route.explicit_text());
+        assert_eq!(route.selectable_text(), matches!(mode, "strict" | "fast"));
+    }
+    route.mode = "other";
+    assert!(!route.explicit_text());
+    route.mode = "fast";
+    route.kind = "image";
+    assert!(!route.explicit_text());
+    route.kind = "text";
+    route.base_id = "";
+    assert!(!route.explicit_text());
 }
 
 #[test]

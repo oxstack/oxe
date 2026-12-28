@@ -598,6 +598,7 @@ impl<E: Engine> State<E> {
                 self.n_ctx as u64,
                 0,
                 fast_alias.is_some(),
+                false,
             )];
             if let Some(fa) = fast_alias {
                 entries.push(crate::responses::codex_model_info(
@@ -605,6 +606,7 @@ impl<E: Engine> State<E> {
                     "fast",
                     self.n_ctx as u64,
                     entries.len(),
+                    false,
                     false,
                 ));
             }
@@ -614,6 +616,7 @@ impl<E: Engine> State<E> {
                     "turbo",
                     self.n_ctx as u64,
                     entries.len(),
+                    false,
                     false,
                 ));
             }

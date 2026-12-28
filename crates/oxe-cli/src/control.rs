@@ -537,6 +537,17 @@ impl Host {
 
     fn status_value(&self, cache: &ControlStatus) -> Value {
         let mut status = json!(cache);
+        if let Some(model) = &cache.model {
+            // Instant routes share the resident child. Report that child's default mode.
+            let mut routes = self.public.iter().filter(|r| r.child == *model);
+            if let Some(route) = routes
+                .clone()
+                .find(|r| r.alias == *model)
+                .or_else(|| routes.next())
+            {
+                status["model_mode"] = json!(route.mode);
+            }
+        }
         // Sample transient handoffs even when serving a cached lifecycle snapshot.
         let peers = self.attach_mesh(&mut status["hardware"]);
         status["mesh_peers"] = peers;

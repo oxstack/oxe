@@ -114,7 +114,7 @@ struct Spec {
     file: &'static str,
     add: Value,
 }
-fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
+fn specs(agent: Agent, o: &Options, plain_fast_label: bool) -> Result<Vec<Spec>> {
     let base = format!("http://{}", endpoint(&o.url)?);
     let api = format!("{base}/v1");
     let model = select(&[&o.model], Some(&o.model), None)?;
@@ -126,6 +126,11 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
             (valid != model).then(|| valid.to_string())
         }
         None => None,
+    };
+    let fast_label = if plain_fast_label {
+        "Fast · shorter waits on long prompts"
+    } else {
+        "Fast"
     };
     let mut add = match agent {
         Agent::ClaudeCode => {
@@ -139,7 +144,10 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
             let mut models = serde_json::Map::new();
             models.insert(model.to_string(), json!({"name": model}));
             if let Some(fast) = &fast_model {
-                models.insert(fast.clone(), json!({"name": format!("{fast} (Fast)")}));
+                models.insert(
+                    fast.clone(),
+                    json!({"name": format!("{fast} ({fast_label})")}),
+                );
             }
             json!({"provider":{"oxe":{"npm":"@ai-sdk/openai-compatible","name":"OXE","options":{"baseURL":api,"apiKey":"oxe-local"},"models":models}}})
         }
@@ -149,7 +157,7 @@ fn specs(agent: Agent, o: &Options) -> Result<Vec<Spec>> {
             ];
             if let Some(fast) = &fast_model {
                 entries.push(
-                    json!({"name":"OXE (Fast)","provider":"openai","model":fast,"apiBase":api,"apiKey":"oxe-local"}),
+                    json!({"name":format!("OXE ({fast_label})"),"provider":"openai","model":fast,"apiBase":api,"apiKey":"oxe-local"}),
                 );
             }
             json!({"models": entries})
@@ -486,6 +494,8 @@ fn render(spec: &Spec, raw: &str, before: &str, action: Action) -> Result<String
 struct Snapshot {
     options: Options,
     originals: Vec<Option<String>>,
+    #[serde(default)]
+    plain_fast_label: bool,
 }
 fn home() -> Result<PathBuf> {
     std::env::home_dir()
@@ -613,7 +623,9 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
     if requested.is_some_and(|r| r != &options) {
         return Err("different setup already installed; remove it before changing options".into());
     }
-    let files = specs(a, &options)?;
+    // Keep the managed names recorded by older installs so check and uninstall still match.
+    let plain_fast_label = snapshot.as_ref().is_none_or(|s| s.plain_fast_label);
+    let files = specs(a, &options, plain_fast_label)?;
     if snapshot
         .as_ref()
         .is_some_and(|s| s.originals.len() != files.len())
@@ -701,6 +713,7 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         let data = serde_json::to_string(&Snapshot {
             options: options.clone(),
             originals,
+            plain_fast_label,
         })
         .map_err(|_| INVALID)?;
         if data.len() as u64 > LIMIT {
@@ -866,11 +879,10 @@ mod tests {
             (Agent::Continue, "/mcpServers/0/command"),
         ] {
             assert!(
-                specs(agent, &restored).unwrap().iter().any(|spec| spec
-                    .add
-                    .pointer(pointer)
-                    .and_then(Value::as_str)
-                    == Some(command)),
+                specs(agent, &restored, true)
+                    .unwrap()
+                    .iter()
+                    .any(|spec| spec.add.pointer(pointer).and_then(Value::as_str) == Some(command)),
                 "{agent:?}"
             );
         }
@@ -878,7 +890,9 @@ mod tests {
 
     #[test]
     fn codex_conflict_names_key_and_resolution_without_disclosing_value() {
-        let spec = specs(Agent::Codex, &Options::default()).unwrap().remove(0);
+        let spec = specs(Agent::Codex, &Options::default(), true)
+            .unwrap()
+            .remove(0);
         for key in ["model", "model_provider"] {
             let raw = format!("{key} = \"PRIVATE\"\n");
             let error = render(&spec, &raw, &raw, Action::Install).unwrap_err();
@@ -992,7 +1006,7 @@ mod tests {
 
     #[test]
     fn continue_expands_empty_list_before_unicode_comment() {
-        let spec = specs(Agent::Continue, &Options::default())
+        let spec = specs(Agent::Continue, &Options::default(), true)
             .unwrap()
             .remove(0);
         let raw = "models: []\n# existing models 🦀\n\n";
@@ -1008,10 +1022,11 @@ mod tests {
         let path = dir.join(agent.path());
         let raw = "models: [{name: Local}] # keep\n";
         let options = Options::default();
-        let spec = specs(agent, &options).unwrap().remove(0);
+        let spec = specs(agent, &options, true).unwrap().remove(0);
         let snapshot = Snapshot {
             options,
             originals: vec![Some(raw.into())],
+            plain_fast_label: false,
         };
         write(
             &marker(dir, agent),
@@ -1034,7 +1049,7 @@ mod tests {
 
     #[test]
     fn continue_refuses_lossy_comment_rewrite() {
-        let spec = specs(Agent::Continue, &Options::default())
+        let spec = specs(Agent::Continue, &Options::default(), true)
             .unwrap()
             .remove(0);
         let raw = "models: [{name: Local}] # keep\n";
@@ -1063,7 +1078,9 @@ mod tests {
 
     #[test]
     fn codex_config_allows_long_local_calls() {
-        let spec = specs(Agent::Codex, &Options::default()).unwrap().remove(0);
+        let spec = specs(Agent::Codex, &Options::default(), true)
+            .unwrap()
+            .remove(0);
         let raw = codex("", &spec.add, "", Action::Install).unwrap();
         let doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(
@@ -1083,7 +1100,7 @@ mod tests {
                 url: url.into(),
                 ..Default::default()
             };
-            assert!(!specs(Agent::Cursor, &opts)
+            assert!(!specs(Agent::Cursor, &opts, true)
                 .err()
                 .unwrap()
                 .contains("PRIVATE"));
@@ -1093,7 +1110,8 @@ mod tests {
             &Options {
                 model: "bad\nname".into(),
                 ..Default::default()
-            }
+            },
+            true,
         )
         .is_err());
     }
@@ -1153,17 +1171,23 @@ mod tests {
             fast_model: Some("nemochonk-nano-95b:fast".into()),
             ..Default::default()
         };
-        let oc = specs(Agent::Opencode, &dual).unwrap().remove(0);
+        let oc = specs(Agent::Opencode, &dual, true).unwrap().remove(0);
         let oc_models = oc.add["provider"]["oxe"]["models"].as_object().unwrap();
         assert!(oc_models.contains_key("nemochonk-nano-95b"));
-        assert!(oc_models.contains_key("nemochonk-nano-95b:fast"));
+        assert_eq!(
+            oc_models["nemochonk-nano-95b:fast"]["name"],
+            "nemochonk-nano-95b:fast (Fast · shorter waits on long prompts)"
+        );
 
-        let cont = specs(Agent::Continue, &dual).unwrap().remove(0);
+        let cont = specs(Agent::Continue, &dual, true).unwrap().remove(0);
         let cont_models = cont.add["models"].as_array().unwrap();
         assert_eq!(cont_models.len(), 2);
         assert_eq!(cont_models[0]["model"], "nemochonk-nano-95b");
         assert_eq!(cont_models[1]["model"], "nemochonk-nano-95b:fast");
-        assert_ne!(cont_models[0]["name"], cont_models[1]["name"]);
+        assert_eq!(
+            cont_models[1]["name"],
+            "OXE (Fast · shorter waits on long prompts)"
+        );
 
         // Custom fast_alias is honored verbatim.
         let custom = Options {
@@ -1171,7 +1195,7 @@ mod tests {
             fast_model: Some("nano-quick".into()),
             ..Default::default()
         };
-        let oc_c = specs(Agent::Opencode, &custom).unwrap().remove(0);
+        let oc_c = specs(Agent::Opencode, &custom, true).unwrap().remove(0);
         assert!(oc_c.add["provider"]["oxe"]["models"]
             .as_object()
             .unwrap()
@@ -1183,7 +1207,9 @@ mod tests {
             fast_model: None,
             ..Default::default()
         };
-        let oc_s = specs(Agent::Opencode, &strict_only).unwrap().remove(0);
+        let oc_s = specs(Agent::Opencode, &strict_only, true)
+            .unwrap()
+            .remove(0);
         assert_eq!(
             oc_s.add["provider"]["oxe"]["models"]
                 .as_object()
@@ -1191,8 +1217,40 @@ mod tests {
                 .len(),
             1
         );
-        let cont_s = specs(Agent::Continue, &strict_only).unwrap().remove(0);
+        let cont_s = specs(Agent::Continue, &strict_only, true)
+            .unwrap()
+            .remove(0);
         assert_eq!(cont_s.add["models"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn legacy_fast_labels_still_check_and_uninstall() {
+        for agent in [Agent::Opencode, Agent::Continue] {
+            let dir = tempfile::tempdir().unwrap();
+            let options = Options {
+                model: "demo".into(),
+                fast_model: Some("demo:fast".into()),
+                ..Default::default()
+            };
+            let mut originals = vec![];
+            for mut spec in specs(agent, &options, false).unwrap() {
+                normalize_spec(agent, &options, "", &mut spec).unwrap();
+                let installed = render(&spec, "", "", Action::Install).unwrap();
+                write(&dir.path().join(spec.file), Some(&installed)).unwrap();
+                originals.push(None::<String>);
+            }
+            let snapshot = json!({"options":options,"originals":originals});
+            write(&marker(dir.path(), agent), Some(&snapshot.to_string())).unwrap();
+            assert!(prepare(dir.path(), agent, None, false)
+                .unwrap()
+                .updates
+                .is_empty());
+            prepare(dir.path(), agent, None, true)
+                .unwrap()
+                .commit()
+                .unwrap();
+            assert!(!dir.path().join(agent.path()).exists());
+        }
     }
 
     #[test]

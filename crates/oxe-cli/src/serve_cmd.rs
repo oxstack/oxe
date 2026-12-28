@@ -36,7 +36,7 @@ mod image_prompt;
 #[path = "mesh_worker.rs"]
 mod mesh_worker;
 #[path = "profiles.rs"]
-mod profiles;
+pub(crate) mod profiles;
 #[path = "reclaim.rs"]
 mod reclaim;
 use oxe_control::jobs::{Event, Jobs};
@@ -3312,6 +3312,7 @@ impl Host {
                     u64::from(r.launch.context_window),
                     priority,
                     fast,
+                    r.reload_on_switch(),
                 )
             })
             .collect()
@@ -3371,10 +3372,29 @@ impl Host {
                 entry["kind"] = json!(route.kind);
             }
             if route.kind == "text" {
-                entry["reload_on_switch"] = json!(r.child != r.base);
+                let reload = r.reload_on_switch();
+                entry["reload_on_switch"] = json!(reload);
                 entry["prefill"] = json!(r.launch.prefill);
                 entry["placement"] = json!(r.launch.placement);
                 entry["kv_mode"] = json!(r.launch.kv_mode);
+                use oxe_control::opt_ins;
+                if let (Some(mode), Some(tradeoff)) = (
+                    opt_ins::mode(route.mode),
+                    opt_ins::mode_tradeoff(route.mode),
+                ) {
+                    entry["description"] = json!(mode.summary);
+                    entry["oxe_mode_info"] = json!({
+                        "title": mode.title,
+                        "summary": mode.summary,
+                        "quality": tradeoff.quality,
+                        "speed": tradeoff.speed,
+                        "switch_behavior": if reload { "reloads_model" } else { "instant" },
+                        "when_to_use": tradeoff.when_to_use,
+                        "prefill_label": r.launch.prefill.descriptor().title,
+                        "kv_label": r.launch.kv_mode.descriptor().title,
+                        "placement_label": r.launch.placement.descriptor().title,
+                    });
+                }
             }
             data.push(entry);
         }
@@ -5566,6 +5586,54 @@ margin_bytes = 1
         assert_eq!(data["data"][1]["base_id"], "demo");
         assert_eq!(data["data"][1]["reload_on_switch"], true);
         assert_eq!(data["data"][1]["prefill"], "w4a8_hmx");
+        let rows = data["data"].as_array().unwrap();
+        for (row, id, title, switch) in [
+            (&rows[0], "demo", "Exact", "instant"),
+            (&rows[1], "quick", "Fast", "reloads_model"),
+            (&rows[2], "demo:turbo", "Turbo", "reloads_model"),
+            (&rows[3], "demo:1m", "1M Context", "reloads_model"),
+        ] {
+            assert_eq!(row["id"], id);
+            let info = &row["oxe_mode_info"];
+            assert_eq!(info["title"], title);
+            assert_eq!(info["switch_behavior"], switch);
+            assert_eq!(row["description"], info["summary"]);
+            for key in [
+                "quality",
+                "speed",
+                "when_to_use",
+                "prefill_label",
+                "kv_label",
+                "placement_label",
+            ] {
+                assert!(
+                    info[key].as_str().is_some_and(|value| !value.is_empty()),
+                    "{key}"
+                );
+            }
+        }
+        let mut legacy = rows[1].as_object().unwrap().clone();
+        legacy.remove("description").unwrap();
+        legacy.remove("oxe_mode_info").unwrap();
+        assert_eq!(
+            serde_json::Value::Object(legacy),
+            serde_json::json!({
+                "id":"quick","object":"model","created":0,"owned_by":"local",
+                "context_window":4096,"context_length":4096,"max_output":1024,
+                "base_id":"demo","mode":"fast","kind":"text","reload_on_switch":true,
+                "prefill":"w4a8_hmx","placement":"auto","kv_mode":"default"
+            })
+        );
+        assert_eq!(rows[1]["oxe_mode_info"]["prefill_label"], "AI chip (Fast)");
+        assert_eq!(rows[3]["oxe_mode_info"]["kv_label"], "SSD overflow");
+        let codex = host.codex_models();
+        assert_eq!(codex[3]["display_name"], "demo:1m (1M Context)");
+        for row in &codex[1..] {
+            assert!(row["description"]
+                .as_str()
+                .unwrap()
+                .contains("Reloads on switch"));
+        }
     }
 
     #[test]
@@ -5749,6 +5817,11 @@ margin_bytes = 1
             .map(|m| m["id"].as_str().unwrap())
             .collect();
         assert_eq!(ids, vec!["demo", "demo:fast"]);
+        assert_eq!(list["data"][1]["reload_on_switch"], false);
+        assert_eq!(
+            list["data"][1]["oxe_mode_info"]["switch_behavior"],
+            "instant"
+        );
 
         // Host::new passes `--fast-alias demo:fast` to oxe-server argv.
         let args: Vec<String> = host.models["demo"]

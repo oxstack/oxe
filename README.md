@@ -4,6 +4,17 @@ Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapd
 
 [Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
 
+## Choosing a mode
+
+| Chat mode | Best for | Speed and quality | RAM, disk and switching |
+| --- | --- | --- | --- |
+| **Exact** · base ID or `:strict` | Coding, math, verification | Lossless for the installed model, with repeatable results at the same settings and seed. | Uses the model's usual memory. |
+| **Fast** · `:fast` | Everyday work with long prompts | Starts replying sooner on supported hardware. Quality stays close to Exact, with protections for code syntax and tool calls when checking guesses. | Accelerator settings can require extra working RAM or a model reload. |
+| **Turbo** · `:turbo` | Rapid iteration, summarization | Aims for the fastest replies by loosening checks on guesses. Optional shortcuts for long prompts can reduce accuracy, as can the looser checks for math, code and facts. | Helper models can use extra RAM and disk. A different launch profile reloads the model. |
+| **1M Context** · `:1m` | Whole repositories, large documents | Keeps exact math and supports a 1M-token context. Older parts of the conversation take longer to read back. | Moves older chat history to SSD to save RAM. Reloads the model on switch. |
+
+Run `oxe models list` for the configured route IDs, context limits and switch costs. Routes that share a loaded model switch instantly. [Serving and mode setup](docs/SERVE.md#choosing-a-mode)
+
 ## What’s new in v0.11.1
 
 - **MiniCPM5 18K–64K Hexagon NPU attention, decode & zero HTTP 500s:** Dynamic Hexagon NPU attention KV staging keeps long coding-agent contexts on the NPU past 16K up to 64K and fixes the decode-pressure NPU restore HTTP 500 seen in v0.11.0. On **Snapdragon X Elite** (32 GiB), pooled strict 18K–21K decode jumped **19.08 → 29.37 tok/s (+53.9%)** in the 256-token pair, mean warm edits fell **644.94 → 514.39 ms** (`:strict`) and **844.32 → 673.80 ms** (`:fast`), and all **201/201** requests succeeded (`356/356` strict parity, `0 B` swap, exact CMA recovery; worst-case edit variance under contention and a `1.42%` strict prefill dip are noted in the receipt). On **Snapdragon X Plus**, `:fast` 18K cold prefill dropped **112.99 → 40.34 s (2.80×)**, 21K warm prefill jumped **51.40 → 214.31 tok/s (4.17×)**, 256-token 20.1K sustained `:fast` decode rose **6.95 → 26.26 tok/s (3.78×)** (while 64-token automatic `:fast` pooled warm decode dipped `26.06 → 20.73 tok/s`), and fixed-grouping `:strict` 21K RSS+DMA dropped **-3.46 GiB**. [#819](https://github.com/oxstack/oxe/pull/819) · [#820](https://github.com/oxstack/oxe/pull/820) · [X Elite replay](docs/lab-notes/MINICPM5-X-ELITE-REPLAY.md) · [X Plus long-context](docs/lab-notes/MINICPM5-SNAPDRAGON-LONG.md)
@@ -32,7 +43,7 @@ Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapd
 ## Why choose oxe?
 
 - **True Multi-Silicon Execution (Zero Vendor SDK):** Bare-metal hand-written ARM64 `.S` assembly + 45 TOPS Hexagon v73 HMX NPU (compiled with upstream open LLVM, zero proprietary Qualcomm SDK) + Apple Metal/SME2 + Adreno Vulkan.
-- **Lossless `:strict` by Default, Reloadable `:fast` & `:turbo` On Demand:** Every model defaults to exact `:strict` decoding (SHA-256 greedy parity + optional `"exactness": true` / `"verify": true` receipts), while `:fast` and `:turbo` unlock 4-PD W4A8 HMX prefill, WorkspaceSAM, DSpark, DFlash2, and native MTP-5 speculation on demand without sacrificing control (protected by two-sided control and syntax locks).
+- **Lossless chat by default.** Exact preserves the installed model's output, with greedy parity checks and optional `"exactness": true` or `"verify": true` receipts. Fast and Turbo offer shorter waits on supported hardware.
 - **Zero-Swap, Zero-CMA-Loss Memory & Thermal Safety:** Hard-bounded SLRU residency, `0 B` swap under `MemorySwapMax=0`, `0 B` net CMA loss, thermal-protected 16 GiB execution (`0` major faults on Apple M2 Linux), and deep hibernation so LLMs, FLUX.2 Klein image generation (**7.90 s** `512²` on X Elite), and speech coexist cleanly on a single laptop.
 - **Drop-In Local Coding & Desktop Stack (`OXE Arcade` + OpenAI/Anthropic/Codex APIs):** Signed & Apple-notarized macOS `.dmg` + ARM64 Linux bundle, native `/v1/chat/completions`, `/v1/responses` (Codex CLI), and `/v1/messages` (Claude Code), live throughput telemetry, one-click **Advertise to Clients**, **Unload from RAM**, and **Home Fleet** clustering.
 
