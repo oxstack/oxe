@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 
-from v011_qual import PROMPT, GateFailure, quality, request, require
+from v011_qual import PROMPT, GateFailure, quality, request, require, scheduler_delta, scheduler_sample
 
 ORDER = [4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11, 0]
 CASES = ("prose", "code", "cold", "warm", "4k")
@@ -58,7 +58,7 @@ def check_log(log):
     return re.findall(rb"oxe-triple: rows=32 vocab=\d+ sha256=([0-9a-f]{64})", data)
 
 
-def measure(args, port, log):
+def measure(args, port, log, pid):
     inputs = prompts(port)
     modes = ("plain", "strict") if args.mode == "pair" else (args.mode,)
     mismatches = 0
@@ -72,10 +72,14 @@ def measure(args, port, log):
                     continue
                 if args.focus == "long" and case != "4k":
                     continue
+                if args.profile_scheduler:
+                    before = scheduler_sample(pid)
                 result = request(port, "/completion", dict(
                     prompt=prompt, temperature=0, repeat_penalty=1, ignore_eos=True,
                     speculative=mode != "plain", oxe_mode=actual, n_predict=32,
                     cache_prompt=case in ("cold", "warm"), return_tokens=True))
+                if args.profile_scheduler:
+                    scheduler = scheduler_delta(before, scheduler_sample(pid))
                 t = result["timings"]
                 tokens = result["tokens"]
                 require(len(tokens) == 32 and t["mode"] == actual, "unexpected mode or length")
@@ -87,7 +91,11 @@ def measure(args, port, log):
                 row = dict(cycle=cycle, case=case, mode=mode, audit=audit,
                            ids=hashlib.sha256(json.dumps(tokens).encode()).hexdigest(),
                            prefill=t["prompt_per_second"], decode=t["predicted_per_second"],
+                           prompt_n=t["prompt_n"], prompt_ms=t["prompt_ms"],
+                           predicted_ms=t["predicted_ms"],
                            cached=t["cache_n"], drafted=t.get("draft_n", 0))
+                if args.profile_scheduler:
+                    row["scheduler"] = scheduler
                 if case == "4k" and args.mode == "pair":
                     long_hashes.add((row["ids"], audit))
                 if mode == "plain":
@@ -160,6 +168,8 @@ def main():
     parser.add_argument("--server", default="target/release/oxe-server")
     parser.add_argument("--mode", choices=("pair", "strict", "fast", "turbo"), required=True)
     parser.add_argument("--cycles", type=int, choices=range(1, 21), default=1)
+    parser.add_argument("--profile-scheduler", action="store_true",
+                        help="report aggregate worker CPU time and runnable delay per replay request")
     for name in ("prefill", "decode"):
         parser.add_argument("--" + name, type=int, choices=range(1, 13))
     probes = parser.add_mutually_exclusive_group()
@@ -198,6 +208,7 @@ def main():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
+        require(port != 8090, "reserved port")
     with tempfile.TemporaryDirectory(prefix="oxe-visit-") as tmp:
         path = Path(tmp) / "service.log"
         with path.open("wb") as err, path.open("rb") as log:
@@ -230,7 +241,7 @@ def main():
                 elif args.quality:
                     quality_visit(args, port, log)
                 else:
-                    measure(args, port, log)
+                    measure(args, port, log, proc.pid)
                 check_fallbacks(port)
             except Exception:
                 # Only fixed diagnostic categories may leave the process.

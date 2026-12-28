@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 
-from v011_qual import require, swap_limit
+from v011_qual import failure_reason, require, scheduler_delta, scheduler_sample, swap_limit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from agent_transcript import body, msg
@@ -29,11 +29,7 @@ def request(port, path, data=None):
         if path == "/health" and reply.status == 503:
             return None
         if reply.status != 200:
-            # Identify a pressure handoff failure without printing arbitrary
-            # server messages, model paths or request content.
-            restore = b'"cannot restore original NPU prefill backend"' in reply.read(4096)
-            detail = " (NPU prefill restore failed)" if restore else ""
-            raise RuntimeError(f"{path} returned {reply.status}{detail}")
+            raise RuntimeError(f"{path} returned {failure_reason(reply)}")
         return json.load(reply)
     finally:
         conn.close()
@@ -123,10 +119,14 @@ def replay(args, port, pid, log, mode):
         data = dict(prompt=prompt, model="mini:fast" if fast else "mini", temperature=0,
                     ignore_eos=True, n_predict=limit, return_tokens=True, cache_prompt=True,
                     repeat_penalty=1, speculative=mode != "plain", exactness=not fast)
+        if args.profile_scheduler:
+            before = scheduler_sample(pid)
         try:
             reply = request(port, "/completion", data)
         except RuntimeError as exc:
             raise RuntimeError(f"{mode} {name} ({len(prompt)} tokens): {exc}") from exc
+        if args.profile_scheduler:
+            scheduler = scheduler_delta(before, scheduler_sample(pid))
         timing, ids = reply["timings"], reply["tokens"]
         require(len(ids) == limit and timing["mode"] == ("fast" if fast else "strict"),
                 "changed output length or mode")
@@ -137,6 +137,8 @@ def replay(args, port, pid, log, mode):
             require(timing.get("draft_n", 0) == 0, "unexpected drafts")
         row = dict(name=name, mode=mode, n=len(prompt), timings=timing, **sample(pid, log),
                    sha=hashlib.sha256(json.dumps(ids).encode()).hexdigest())
+        if args.profile_scheduler:
+            row["scheduler"] = scheduler
         if args.require_long_attention:
             require(b"released prefill DMA and host mirrors" not in log.read_bytes(),
                     f"{name}: device mirrors evicted")
@@ -162,6 +164,8 @@ def main():
     focus.add_argument("--boundary", action="store_true",
                        help="65,536 input tokens plus generation space in the next KV page")
     parser.add_argument("--context", type=int, choices=(8192, 32768, 65536), default=65536)
+    parser.add_argument("--profile-scheduler", action="store_true",
+                        help="report aggregate worker CPU time and runnable delay per request")
     parser.add_argument("--warm-runs", type=int, default=1,
                         help="alternate original and revised edits this many times, 0 for long only")
     parser.add_argument("--require-long-attention", action="store_true",
@@ -181,8 +185,9 @@ def main():
     if args.mode == "pair":
         # Replay from equally cold prompt and device caches. In particular
         # the boundary prompt is identical on both passes.
-        plain = visit(args, "plain")
-        strict = visit(args, "strict")
+        plain_layout, plain = visit(args, "plain")
+        strict_layout, strict = visit(args, "strict")
+        require(plain_layout == strict_layout, "plain and strict used different device layouts")
         require(plain == strict, "strict token or exactness digest mismatch")
     else:
         visit(args, args.mode)
@@ -219,14 +224,17 @@ def visit(args, mode):
                     time.sleep(0.5)
                 else:
                     raise RuntimeError("server failed to start")
-                print(json.dumps(dict(name="load", mode=mode, **sample(proc.pid, log))), flush=True)
+                loaded = sample(proc.pid, log)
+                print(json.dumps(dict(name="load", mode=mode, **loaded)), flush=True)
+                layout = tuple(loaded["npu"][key] for key in (
+                    "pd_sessions", "moe_hot_slots_per_layer", "moe_w4a8_layers", "reserved_dma_bytes"))
                 hashes = replay(args, port, proc.pid, log, mode)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
                 proc.wait()
             require(proc.returncode == 0, "unclean shutdown")
-            return hashes
+            return layout, hashes
 
 
 if __name__ == "__main__":

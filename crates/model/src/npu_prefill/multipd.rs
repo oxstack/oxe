@@ -343,6 +343,40 @@ pub(super) fn session_attempts(
 }
 
 #[cfg(any(feature = "npu-device", test))]
+pub(super) fn elite_native_attempts(
+    budget: Option<usize>,
+    full_hot: Option<bool>,
+    context: usize,
+    triple: bool,
+) -> std::iter::Rev<std::ops::RangeInclusive<usize>> {
+    // At 64K the third native session duplicated another 2,368 MiB.
+    // It did not improve long prefill and left the mapped CPU weights
+    // vulnerable to reclaim just before decode. Keep explicit experiments.
+    let limit = match full_hot {
+        Some(true) => 4,
+        None if context > 16_384 && !triple => 2,
+        _ => 3,
+    };
+    session_attempts(budget, limit, None)
+}
+
+#[test]
+fn elite_native_long_layout_stays_within_two_sessions_and_live_budget() {
+    let ample = Some(4 * HOT_TIER_PD_CAP);
+    for context in [16_385, 32_768, 65_536] {
+        let attempts = |budget| elite_native_attempts(budget, None, context, false);
+        assert!(attempts(ample).eq([2, 1]));
+        assert!(attempts(Some(2 * HOT_TIER_PD_CAP)).eq([2, 1]));
+        assert!(attempts(Some(2 * HOT_TIER_PD_CAP - 1)).eq([1]));
+        assert!(attempts(None).eq([1]));
+        assert!(elite_native_attempts(ample, Some(true), context, false).eq([4, 3, 2, 1]));
+        assert!(elite_native_attempts(ample, Some(false), context, false).eq([3, 2, 1]));
+        assert!(elite_native_attempts(ample, None, context, true).eq([3, 2, 1]));
+    }
+    assert!(elite_native_attempts(ample, None, 16_384, false).eq([3, 2, 1]));
+}
+
+#[cfg(any(feature = "npu-device", test))]
 pub(super) fn snap_mini_attempts(
     budget: Option<usize>,
     w4a8: bool,

@@ -117,13 +117,45 @@ def measure(mode, prompt, response, props, peak):
                 overlay=props["fitq2_attached"], fitqFallbacks=fallback, drafted=draft, quality=True)
 
 
+def failure_reason(reply):
+    # Only disclose this fixed error class. Arbitrary server diagnostics can
+    # contain model paths, request content or other machine-specific details.
+    restore = b'"cannot restore original NPU prefill backend"' in reply.read(4096)
+    detail = " (NPU prefill restore failed)" if restore else ""
+    return f"HTTP {reply.status}{detail}"
+
+
+def scheduler_sample(pid):
+    """Read per-thread execution and run queue delay in ns on Linux."""
+    samples = {}
+    for thread in (Path("/proc") / str(pid) / "task").iterdir():
+        try:
+            fields = (thread / "schedstat").read_text().split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # a transient task exited
+        samples[thread.name] = (int(fields[0]), int(fields[1]))
+    return samples
+
+
+def scheduler_delta(before, after):
+    # Only include threads seen at both ends. The sums can exceed wall time
+    # when workers execute or wait concurrently. Never publish thread IDs.
+    common = before.keys() & after.keys()
+    require(common, "no persistent worker samples")
+    require(all(after[k][i] >= before[k][i] for k in common for i in (0, 1)),
+            "scheduler counters reset")
+    totals = [sum(after[k][i] - before[k][i] for k in common) for i in (0, 1)]
+    return dict(cpu_ms=totals[0] / 1e6, runnable_wait_ms=totals[1] / 1e6)
+
+
 def request(port, route, body=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
     try:
         conn.request("GET" if body is None else "POST", route,
                      None if body is None else json.dumps(body), {"Content-Type": "application/json"})
         r = conn.getresponse()
-        require(r.status == 200, "server request failed")
+        if r.status != 200:
+            raise GateFailure(failure_reason(r))
         return json.loads(r.read(4 << 20))
     finally:
         conn.close()

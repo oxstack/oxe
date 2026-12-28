@@ -5296,6 +5296,13 @@ impl Prefill {
         });
         let attempts = if snap_mini {
             multipd::snap_mini_attempts(budget, w4a8, full_hot_override, mirror_bytes, plan.n_kv)
+        } else if elite_mini && !w4a8 {
+            multipd::elite_native_attempts(
+                budget,
+                full_hot_override,
+                plan.n_kv,
+                std::env::var("OXE_NPU_TRIPLE_MOE").as_deref() == Ok("1"),
+            )
         } else if w4a8 && full_hot {
             multipd::session_attempts_with_pd_cap(budget, 4, mirror_bytes, multipd::W4A8_PD_CAP)
         } else {
