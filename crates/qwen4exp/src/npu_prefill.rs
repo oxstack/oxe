@@ -3192,7 +3192,7 @@ impl Qwen4NpuPrefill {
         }
         if !enabled_sessions.is_empty() {
             eprintln!(
-                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, fused_xyd={}, zero_copy_slab={}, gather_rows={}, w4a8_moe={})",
+                "qwen4-npu: fused MoE FFN offload enabled (OXN_OP_MOE_FFN, sessions={:?}/{}, {} MiB staging total, fused_xyd={}, zero_copy_slab={}, gather_rows={}, w4a8_requested={})",
                 enabled_sessions,
                 ns,
                 total_mib,
@@ -3699,8 +3699,14 @@ impl Qwen4NpuPrefill {
             && self.moe_w4a8_supported
     }
 
-    /// True when Wave 12 `OXN_MOE_W_W4A8` MoE FFN is opted in (`OXN_W4A8_MOE=auto|1`),
-    /// supported by the loaded DSP skeleton (`CAP_W4A8_MOE`), and MoE staging is active.
+    /// Finalize the provisional mode before publishing the expert pools. An empty
+    /// mirror tier uses native MoE staging and the native strict graph schedule.
+    pub(crate) fn disable_moe_w4a8(&self) {
+        self.moe_w4a8_active.store(false, Ordering::Release);
+    }
+
+    /// W4A8 requested and supported at open, then restricted to usable mirrors
+    /// by expert admission. The skeleton capability itself never changes.
     pub fn moe_w4a8_active(&self) -> bool {
         !self.failed.load(Ordering::Acquire)
             && self.moe.iter().any(Option::is_some)

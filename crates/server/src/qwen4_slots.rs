@@ -1038,7 +1038,7 @@ mod continuous {
         }
 
         fn chat_pass_width(&self) -> usize {
-            graph_width(self.npu_active(), self.w4a8_prepared())
+            graph_width(self.npu_active(), self.w4a8_available())
         }
 
         fn chat_prefill_fits(&self, prompt: usize, step: usize) -> bool {

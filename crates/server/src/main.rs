@@ -223,6 +223,25 @@ fn apply_npu_env_defaults(info: &model::dflash::NpuDeviceInfo) {
     }
 }
 
+// Explicit device requests still reach the device opener on a probe miss.
+// Only auto may silently select the CPU at this point.
+#[cfg(any(test, feature = "flash"))]
+fn resolve_qwen4_npu(
+    mode: Option<&str>,
+    enabled: bool,
+    probe: impl FnOnce() -> Option<model::dflash::NpuDeviceInfo>,
+) -> Option<&str> {
+    let mode = mode?;
+    let auto = mode.eq_ignore_ascii_case("auto");
+    if enabled && (auto || mode.eq_ignore_ascii_case("device")) {
+        if let Some(info) = probe() {
+            apply_npu_env_defaults(&info);
+            return Some("device");
+        }
+    }
+    (!auto).then_some(mode)
+}
+
 // Only the native MTP driver conflicts with Hexagon. DSpark and both
 // self-speculation drivers can prefill independently of draft depth.
 fn resolve_oxe_npu(
@@ -2417,19 +2436,11 @@ fn main() {
                 std::path::Path::new("/sys/devices/system/cpu"),
                 server::cpu_pools::x1_elite(),
             );
-            let qwen4_npu_auto = oxe_npu_prefill.is_some_and(|m| m.eq_ignore_ascii_case("auto"));
-            let qwen4_npu_mode: Option<&str> = if qwen4_npu_auto {
-                if !cfg!(feature = "flash-npu") {
-                    None
-                } else if let Some(info) = model::dflash::probe_npu_device() {
-                    apply_npu_env_defaults(&info);
-                    Some("device")
-                } else {
-                    None
-                }
-            } else {
-                oxe_npu_prefill
-            };
+            let qwen4_npu_mode = resolve_qwen4_npu(
+                oxe_npu_prefill,
+                cfg!(feature = "flash-npu"),
+                model::dflash::probe_npu_device,
+            );
             let qwen4_draft_owned = model::dflash::resolve_qwen4_draft(
                 std::path::Path::new(&model),
                 draft_model.as_deref(),
@@ -3206,6 +3217,70 @@ fn serve<E: Engine>(
 #[cfg(test)]
 mod default_pool_tests {
     use super::default_oxe_cpu_pools_from;
+
+    #[test]
+    fn qwen4_npu_probe_miss_preserves_explicit_mode() {
+        use super::resolve_qwen4_npu;
+        for enabled in [true, false] {
+            assert_eq!(resolve_qwen4_npu(Some("auto"), enabled, || None), None);
+            assert_eq!(
+                resolve_qwen4_npu(Some("device"), enabled, || None),
+                Some("device")
+            );
+            for mode in [None, Some("emu")] {
+                assert_eq!(resolve_qwen4_npu(mode, enabled, || unreachable!()), mode);
+            }
+        }
+        assert_eq!(
+            resolve_qwen4_npu(Some("auto"), false, || unreachable!()),
+            None
+        );
+    }
+
+    #[test]
+    fn qwen4_device_env_defaults() {
+        // Exercise the real startup writes in an isolated process, even with parallel tests.
+        if std::env::var_os("TEST_QWEN4_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "default_pool_tests::qwen4_device_env_defaults"])
+                .env("TEST_QWEN4_CHILD", "1")
+                .env_remove("DSP_LIBRARY_PATH")
+                .env_remove("FASTRPC_LIB")
+                .env_remove("OXN_ATTENDED")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        for mode in ["device", "auto"] {
+            let info = || {
+                Some(model::dflash::NpuDeviceInfo {
+                    fastrpc_lib: "runtime.so".into(),
+                    dsp_library_path: "bundled".into(),
+                })
+            };
+            assert_eq!(
+                super::resolve_qwen4_npu(Some(mode), true, info),
+                Some("device")
+            );
+            for (key, expected) in [
+                ("DSP_LIBRARY_PATH", "bundled"),
+                ("FASTRPC_LIB", "runtime.so"),
+                ("OXN_ATTENDED", "1"),
+            ] {
+                assert_eq!(std::env::var(key).unwrap(), expected);
+                std::env::set_var(key, "explicit");
+            }
+            assert_eq!(
+                super::resolve_qwen4_npu(Some(mode), true, info),
+                Some("device")
+            );
+            for key in ["DSP_LIBRARY_PATH", "FASTRPC_LIB", "OXN_ATTENDED"] {
+                assert_eq!(std::env::var(key).unwrap(), "explicit");
+                std::env::remove_var(key);
+            }
+        }
+    }
 
     #[test]
     fn auto_prefill_allows_self_spec_and_keeps_dualpipe_batches() {
