@@ -75,17 +75,25 @@ impl Job {
         self.magic_prompt != Mode::Off && self.caption.is_none() && supported(manifest)
     }
 
-    pub fn needs_repair(&self, expansion: &Expansion) -> bool {
-        expansion
-            .output
-            .as_ref()
-            .is_ok_and(|s| caption::checked(s, &self.prompt, self.is_edit(), true).is_err())
+    pub fn needs_repair(&self, manifest: &Manifest, expansion: &Expansion) -> bool {
+        self.needs_repair_with_budget(expansion, |prompt, edit| {
+            check_prompt_budget(manifest, prompt, edit)
+        })
+    }
+    fn needs_repair_with_budget(
+        &self,
+        expansion: &Expansion,
+        budget: impl Fn(&str, bool) -> Result<()>,
+    ) -> bool {
+        let edit = self.is_edit();
+        expansion.output.as_ref().is_ok_and(|s| {
+            caption::checked(s, &self.prompt, edit, true)
+                .and_then(|(prompt, _)| budget(&prompt, edit))
+                .is_err()
+        })
     }
     pub fn check_budget(&self, manifest: &Manifest) -> Result<()> {
-        if let Manifest::Ideogram { text_encoder, .. } = manifest {
-            qwen3_te::check_framed_token_budget(text_encoder, &self.prompt, self.is_edit())?;
-        }
-        Ok(())
+        check_prompt_budget(manifest, &self.prompt, self.is_edit())
     }
 
     /// Resolve once. Both the standalone worker and supervisor use this path.
@@ -105,8 +113,21 @@ impl Job {
         start: Instant,
         retried: bool,
     ) -> Result<()> {
+        self.resolve_with_budget(manifest, output, start, retried, |prompt, edit| {
+            check_prompt_budget(manifest, prompt, edit)
+        })
+    }
+
+    fn resolve_with_budget(
+        &mut self,
+        manifest: &Manifest,
+        output: Option<Expansion>,
+        start: Instant,
+        retried: bool,
+        budget: impl Fn(&str, bool) -> Result<()>,
+    ) -> Result<()> {
         if !self.wants_magic() {
-            return self.check_budget(manifest);
+            return budget(&self.prompt, self.is_edit());
         }
         let edit = self.is_edit();
         let explicit = self.caption.is_some();
@@ -129,6 +150,11 @@ impl Job {
                     caption::checked(&s, &self.prompt, edit, !explicit)
                         .map_err(|e| ("invalid_caption", e))
                 })
+                .and_then(|(prompt, fixed)| {
+                    budget(&prompt, edit)
+                        .map(|()| (prompt, fixed))
+                        .map_err(|e| ("token_budget", e))
+                })
         };
         let (status, reason, repaired) = match checked {
             Ok((prompt, fixed)) => {
@@ -149,7 +175,7 @@ impl Job {
                 ("fallback", Some(reason.into()), false)
             }
         };
-        self.check_budget(manifest)?;
+        budget(&self.prompt, edit)?;
         self.magic_prompt = Mode::Off;
         self.report = Some(Report {
             status: status.into(),
@@ -196,7 +222,14 @@ impl Job {
             None => "off",
             Some(r) if r.repaired => "repaired",
             Some(r) if r.verified => "applied",
-            Some(r) if r.reason.as_deref() == Some("invalid_caption") => "fallback_invalid",
+            Some(r)
+                if matches!(
+                    r.reason.as_deref(),
+                    Some("invalid_caption" | "token_budget")
+                ) =>
+            {
+                "fallback_invalid"
+            }
             _ => "fallback_unavailable",
         });
         if let Some(report) = &self.report {
@@ -248,6 +281,13 @@ impl Job {
         serde_json::to_vec(&request).expect("image request")
     }
 }
+fn check_prompt_budget(manifest: &Manifest, prompt: &str, edit: bool) -> Result<()> {
+    if let Manifest::Ideogram { text_encoder, .. } = manifest {
+        qwen3_te::check_framed_token_budget(text_encoder, prompt, edit)?;
+    }
+    Ok(())
+}
+
 fn supported(m: &Manifest) -> bool {
     #[cfg(debug_assertions)]
     if matches!(m, Manifest::Test) {
@@ -327,7 +367,7 @@ mod tests {
             output: Ok("broken".into()),
         };
         let mut strict = request(args);
-        assert!(strict.needs_repair(&invalid()));
+        assert!(strict.needs_repair(&Manifest::Test, &invalid()));
         assert!(strict
             .resolve(&Manifest::Test, Some(invalid()), Instant::now(), true)
             .is_err());
@@ -349,6 +389,66 @@ mod tests {
             assert_eq!(job.preview()["oxe"]["magic_prompt_status"], status);
             assert!(!job.needs_provider(&Manifest::Test));
         }
+    }
+
+    #[test]
+    fn oversized_expansion_triggers_repair_and_falls_back_unless_strict() {
+        let cap_budget = |prompt: &str, _edit: bool| -> Result<()> {
+            if prompt.len() > 64 {
+                Err(format!(
+                    "prompt exceeds Ideogram 4.6 limit ({} > 64)",
+                    prompt.len()
+                ))
+            } else {
+                Ok(())
+            }
+        };
+        let oversized = || Expansion {
+            provider: "local_text",
+            output: Ok(CAPTION.to_owned()),
+        };
+
+        // Best-effort expansion: oversized valid JSON triggers repair and falls back to user brief.
+        let mut best_effort = request(json!({"prompt":"sky","magic_prompt":"on"}));
+        assert!(best_effort.needs_repair_with_budget(&oversized(), cap_budget));
+        best_effort
+            .resolve_with_budget(
+                &Manifest::Test,
+                Some(oversized()),
+                Instant::now(),
+                true,
+                cap_budget,
+            )
+            .unwrap();
+        assert_eq!(best_effort.instruction(), "sky");
+        let preview = best_effort.preview();
+        assert_eq!(preview["oxe"]["magic_prompt_status"], "fallback_invalid");
+        assert_eq!(preview["oxe"]["magic_prompt"]["reason"], "token_budget");
+
+        // Explicit oversized caption with fallback_prompt falls back when not strict.
+        let mut explicit_fb = request(json!({"fallback_prompt":"sunset","caption":CAPTION}));
+        explicit_fb
+            .resolve_with_budget(&Manifest::Test, None, Instant::now(), false, cap_budget)
+            .unwrap();
+        assert_eq!(explicit_fb.instruction(), "sunset");
+        assert_eq!(
+            explicit_fb.preview()["oxe"]["magic_prompt_status"],
+            "fallback_invalid"
+        );
+
+        // Strict mode still rejects oversized expansion with an actionable error.
+        let mut strict =
+            request(json!({"prompt":"sky","magic_prompt":"on","magic_prompt_strict":true}));
+        let err = strict
+            .resolve_with_budget(
+                &Manifest::Test,
+                Some(oversized()),
+                Instant::now(),
+                true,
+                cap_budget,
+            )
+            .unwrap_err();
+        assert!(err.contains("magic_prompt_strict") && err.contains("exceeds"));
     }
 
     #[test]

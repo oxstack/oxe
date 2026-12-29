@@ -127,7 +127,7 @@ pub(super) async fn prepare(
         // expansion might shorten it. Resolve checks the final caption as well.
         tokio::task::block_in_place(|| job.check_budget(&manifest))?;
         let first = Local(host, false).expand(job).await;
-        if job.needs_repair(&first) {
+        if tokio::task::block_in_place(|| job.needs_repair(&manifest, &first)) {
             retried = true;
             Some(Local(host, true).expand(job).await)
         } else {
