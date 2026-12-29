@@ -381,6 +381,7 @@ struct RadixMatch {
     node_id: RadixNodeId,
     session_id: u64,
     pos: usize,
+    prefill_tainted: bool,
 }
 
 /// A non-mutating choice. Consume before changing the radix tree or engine.
@@ -778,6 +779,7 @@ impl<S> RadixPrefixCache<S> {
                     node_id,
                     session_id: s.id,
                     pos,
+                    prefill_tainted: s.prefill_taint_pos.is_some_and(|t| t < pos),
                 });
             }
         }
@@ -1504,7 +1506,7 @@ impl<S> PrefixCache<S> {
         let h = self.logit_key(prompt);
         let len = prompt.len();
         self.recent_prompts
-            .retain(|(eh, el, _, _)| !(*el == len && *eh == h));
+            .retain(|(eh, el, _, tainted)| *tainted || *el != len || *eh != h);
         if self.recent_prompts.len() >= MAX_RECENT_PROMPTS {
             self.recent_prompts.remove(0);
         }
@@ -1538,39 +1540,28 @@ impl<S> PrefixCache<S> {
     /// Return the cached Token #1 logits permitted under `reuse` (`TaintReuse::Turbo` may reuse
     /// turbo-prefill-tainted logits; `Strict` and `Fast` only accept clean logits).
     pub fn cached_prompt_logits_for(&self, prompt: &[u32], reuse: TaintReuse) -> Option<&[f32]> {
-        let len = prompt.len();
-        if len == 0 || self.recent_prompts.is_empty() {
-            return None;
+        let [clean, turbo] = self.prompt_logit_indices(prompt, reuse);
+        Some(&self.recent_prompts[clean.or(turbo)?].2)
+    }
+
+    // Look up both tiers with a single prompt hash. Indices are valid until
+    // the next LRU mutation. Copy only the row matching the selected KV.
+    fn prompt_logit_indices(&self, prompt: &[u32], reuse: TaintReuse) -> [Option<usize>; 2] {
+        let mut rows = [None; 2];
+        let mut key = None;
+        for (i, (hash, len, logits, tainted)) in self.recent_prompts.iter().enumerate() {
+            if *len == 0
+                || *len != prompt.len()
+                || logits.is_empty()
+                || (*tainted && reuse != TaintReuse::Turbo)
+            {
+                continue;
+            }
+            if hash == key.get_or_insert_with(|| self.logit_key(prompt)) {
+                rows[usize::from(*tainted)] = Some(i);
+            }
         }
-        let allow_turbo = reuse == TaintReuse::Turbo;
-        // Fast length pre-check: avoid hashing multi-kilotoken prompts when no cached entry
-        // has a matching length.
-        if !self
-            .recent_prompts
-            .iter()
-            .any(|(_, el, l, tainted)| *el == len && !l.is_empty() && (allow_turbo || !*tainted))
-        {
-            return None;
-        }
-        let h = self.logit_key(prompt);
-        // Prefer a strict-clean entry if both exist, else allow turbo-tainted under Turbo.
-        if let Some((_, _, l, _)) = self
-            .recent_prompts
-            .iter()
-            .rev()
-            .find(|(eh, el, l, tainted)| *el == len && !l.is_empty() && !*tainted && *eh == h)
-        {
-            return Some(l.as_slice());
-        }
-        if allow_turbo {
-            return self
-                .recent_prompts
-                .iter()
-                .rev()
-                .find(|(eh, el, l, _)| *el == len && !l.is_empty() && *eh == h)
-                .map(|(_, _, l, _)| l.as_slice());
-        }
-        None
+        rows
     }
 
     pub(crate) fn touch_turns(&mut self, points: &[usize]) {
@@ -1624,20 +1615,21 @@ impl<S> PrefixCache<S> {
         reuse: TaintReuse,
     ) -> Result<Option<Vec<f32>>> {
         let n = prompt.len();
-        let Some(logits) = self
-            .cached_prompt_logits_for(prompt, reuse)
-            .map(|l| l.to_vec())
-        else {
+        let rows = self.prompt_logit_indices(prompt, reuse);
+        if rows == [None, None] {
             return Ok(None);
-        };
-        let taint_cap = taint_cap_for(self.fast_taint_pos, self.prefill_taint_pos, reuse);
-        let live_ok = n <= taint_cap;
-        if live_ok && self.tokens.len() == n && self.tokens.as_slice() == prompt {
-            self.clock += 1;
-            self.last_src = "live";
-            return Ok(Some(logits));
         }
-        if live_ok && self.tokens.len() > n && self.tokens[..n] == prompt[..] {
+        let taint_cap = taint_cap_for(self.fast_taint_pos, self.prefill_taint_pos, reuse);
+        let sparse = self.prefill_taint_pos.is_some_and(|t| t < n);
+        if let Some(i) =
+            rows[usize::from(sparse)].filter(|_| n <= taint_cap && self.tokens.starts_with(prompt))
+        {
+            let logits = self.recent_prompts[i].2.clone();
+            if self.tokens.len() == n {
+                self.clock += 1;
+                self.last_src = "live";
+                return Ok(Some(logits));
+            }
             if self.has_snapshot_at(n) || eng.hot_position(prompt) == n {
                 self.clock += 1;
                 self.restore_live(eng, n)?;
@@ -1658,6 +1650,10 @@ impl<S> PrefixCache<S> {
             .longest_match(prompt, n, reuse)
             .filter(|m| m.pos == n)
         {
+            let Some(i) = rows[usize::from(m.prefill_tainted)] else {
+                return Ok(None);
+            };
+            let logits = self.recent_prompts[i].2.clone();
             if let Some(taken) = self.radix.take_session(m.node_id, m.session_id) {
                 self.clock += 1;
                 let skip_park = std::mem::take(&mut self.skip_park_once);
@@ -4017,12 +4013,19 @@ mod kv_truncate_tests {
         eng2.prefill(&prompt).unwrap();
         cache2.appended(&prompt);
         cache2.prompt_len = prompt.len();
-        cache2.record_last_prompt_turbo(&prompt, &[2.0; 64]);
-
+        // A prior clean evaluation must never supply the first row for sparse KV.
+        cache2.record_last_prompt(&prompt, &[1.0; 64]);
         assert!(cache2
             .try_exact_prompt_repeat_with_taint(&mut eng2, &prompt, TaintReuse::Turbo)
             .unwrap()
-            .is_some());
+            .is_none());
+        cache2.record_last_prompt_turbo(&prompt, &[2.0; 64]);
+        assert_eq!(
+            cache2
+                .try_exact_prompt_repeat_with_taint(&mut eng2, &prompt, TaintReuse::Turbo)
+                .unwrap(),
+            Some(vec![2.0; 64])
+        );
         assert!(cache2
             .try_exact_prompt_repeat_with_taint(&mut eng2, &prompt, TaintReuse::Fast)
             .unwrap()
@@ -4091,6 +4094,21 @@ mod kv_truncate_tests {
             ":turbo may still reuse its own parked :turbo-prefilled session"
         );
         assert_eq!(r_cache.prefill_taint_pos, Some(0));
+
+        // Park A again and keep both rows in the LRU. Select by the parked
+        // session's taint even when the live state is clean.
+        r_cache.record_last_prompt_turbo(&t_a, &[2.0; 64]);
+        r_cache.record_last_prompt(&t_a, &[1.0; 64]);
+        r_cache
+            .prepare_with_taint(&mut r_eng, &t_b, true, TaintReuse::Strict)
+            .unwrap();
+        assert_eq!(r_cache.prefill_taint_pos, None);
+        assert_eq!(
+            r_cache
+                .try_exact_prompt_repeat_with_taint(&mut r_eng, &t_a, TaintReuse::Turbo)
+                .unwrap(),
+            Some(vec![2.0; 64])
+        );
     }
 }
 
