@@ -680,12 +680,6 @@ pub struct Cache {
     pub last_relative_l1: f32,
 }
 impl Cache {
-    /// Preserve conditioning and original rotary positions through the RAS compact pass.
-    pub fn edit_regions(&mut self, mask: &[bool]) {
-        self.active.clear();
-        self.active.extend_from_slice(mask);
-    }
-
     pub fn with_linear_predictor() -> Self {
         Self {
             short_schedule: true,
@@ -1190,29 +1184,6 @@ impl Graph {
             });
             w.recycle(y);
         }
-        Ok(())
-    }
-    /// Restrict the output grid before even the first projection. Keep text,
-    /// references and the original spatial phases. The context is job-local.
-    pub fn restrict_outputs(&self, ctx: &mut Context, active: &[bool]) -> Result<()> {
-        let stride = self.d / self.heads / 2;
-        let prefix = ctx.prefix.len() / self.d;
-        if ctx.d != self.d
-            || active.len() != ctx.outputs
-            || ctx.rope.len() != (prefix + ctx.outputs) * stride
-        {
-            return Err("invalid edit grid".into());
-        }
-        let mut kept = prefix;
-        for (i, &live) in active.iter().enumerate() {
-            if live {
-                let at = (prefix + i) * stride;
-                ctx.rope.copy_within(at..at + stride, kept * stride);
-                kept += 1;
-            }
-        }
-        ctx.rope.truncate(kept * stride);
-        ctx.outputs = kept - prefix;
         Ok(())
     }
     pub fn velocity(

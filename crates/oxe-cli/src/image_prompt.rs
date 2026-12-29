@@ -7,9 +7,16 @@ use image_flow::images::{
 };
 
 const GENERATE: &str = r#"Expand the user's image brief into concise visual details. Keep exact lettering and language. Return only JSON in this order: {"high_level_description":"...","compositional_deconstruction":{"background":"...","elements":[{"type":"obj","desc":"..."},{"type":"text","text":"exact lettering","desc":"..."}]}}. Use only relevant elements."#;
-const EDIT: &str = r#"Rewrite the user's edit instruction precisely without inventing changes. Return only JSON in this order: {"instruction_caption":{"high_level_instruction":"...","content_change_instructions":[{"type":"object_add","desc":"..."}],"content_that_stay_the_same":[],"style_change_instructions":[],"style_that_stay_the_same":[]}}. Each list contains only type and desc string pairs in this order. Use empty lists where appropriate."#;
+const EDIT: &str = r#"Rewrite the user's edit instruction precisely without inventing changes. Return only JSON in this order: {"instruction_caption":{"high_level_instruction":"...","content_change_instructions":[{"type":"text_replace","desc":"Replace the source text with the target text"}],"content_that_stay_the_same":[],"style_change_instructions":[],"style_that_stay_the_same":[]}}. Each list contains only type and desc string pairs in this order. Use empty lists where appropriate. Preserve all quoted strings, source before target. Use the correct operation for each edit, never object_add for a replacement."#;
 
-struct Local<'a>(&'a Arc<Host>);
+struct Local<'a>(&'a Arc<Host>, bool);
+
+pub(super) fn ready(host: &Host) -> bool {
+    host.public.iter().any(|route| {
+        let m = &host.cfg.models[&route.child];
+        !m.image() && m.audio_kind().is_none() && route.mode == "strict" && m.advertised
+    })
+}
 impl Provider for Local<'_> {
     async fn expand(&self, job: &Job) -> Expansion {
         let result = tokio::time::timeout(Duration::from_secs(90), self.complete(job)).await;
@@ -54,6 +61,11 @@ impl Local<'_> {
                     .is_some_and(|p| p["modalities"]["vision"] == true);
             let (width, height) = job.dimensions();
             let system = if job.is_edit() { EDIT } else { GENERATE };
+            let repair = if self.1 {
+                " Previous response failed validation. Return one complete valid JSON object only. Copy each quoted literal verbatim in a text element for generation, or use a text_replace change with both source and target for replacement. Preserve layout and exact bbox coordinates."
+            } else {
+                ""
+            };
             let mut content = json!(job.instruction());
             if vision && job.is_edit() {
                 let mut parts = vec![];
@@ -68,7 +80,7 @@ impl Local<'_> {
                 "temperature":0.3, "max_tokens":host.cfg.models[id].max_output.clamp(1,1536),
                 "chat_template_kwargs":{"enable_thinking":false},
                 "messages":[
-                    {"role":"system","content":format!("{system} Canvas {width}x{height}.")},
+                    {"role":"system","content":format!("{system} Canvas {width}x{height}.{repair}")},
                     {"role":"user","content":content}
                 ]
             });
@@ -98,15 +110,36 @@ impl Local<'_> {
     }
 }
 
-pub(super) async fn prepare(host: &Arc<Host>, id: &str, job: &mut Job) -> Result<(), String> {
-    let manifest = Manifest::open(&host.cfg.models[id].model)?;
-    job.validate(&manifest, host.routes[&job.model].1)?;
+pub(super) async fn prepare(
+    host: &Arc<Host>,
+    id: &str,
+    job: &mut Job,
+    preview: bool,
+) -> Result<Option<Value>, String> {
+    let manifest = tokio::task::block_in_place(|| Manifest::open(&host.cfg.models[id].model))?;
+    let mode = host.routes[&job.model].1;
+    job.validate(&manifest, mode)?;
     let start = Instant::now();
     // The provider future owns the entire chat lease, including on timeout.
+    let mut retried = false;
     let expanded = if job.needs_provider(&manifest) {
-        Some(Local(host).expand(job).await)
+        // Reject oversized user input before acquiring a chat lease, even if
+        // expansion might shorten it. Resolve checks the final caption as well.
+        tokio::task::block_in_place(|| job.check_budget(&manifest))?;
+        let first = Local(host, false).expand(job).await;
+        if job.needs_repair(&first) {
+            retried = true;
+            Some(Local(host, true).expand(job).await)
+        } else {
+            Some(first)
+        }
     } else {
         None
     };
-    tokio::task::block_in_place(|| job.finish_magic(&manifest, expanded, start))
+    tokio::task::block_in_place(|| job.resolve(&manifest, expanded, start, retried))?;
+    Ok(preview.then(|| {
+        let mut result = job.preview();
+        job.settings(&mut result, &manifest, mode);
+        result
+    }))
 }

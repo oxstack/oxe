@@ -25,6 +25,11 @@ pub fn capabilities(edit: bool, declarative: bool) -> serde_json::Value {
     // declarative grid. The next width would require at least 432 rows.
     serde_json::json!({
         "image_generation":true,"magic_prompt":edit, "edit":edit, "max_references":if edit {4} else {0},
+        "magic_prompt_ready":false, "supports_caption_object":edit, "streaming":true, "max_images":4,
+        "mask_modes":if edit {vec!["alpha","luma"]} else {vec![]},
+        "mask_polarity":if edit {Some("alpha: transparent edits, opaque keeps. luma: white edits, black keeps. Intermediate values blend.")} else {None},
+        "output_formats":["png","jpeg"],
+        "step_limits":{"strict":if edit {[12,12]} else {[1,32]}, "fast":[1,32],"turbo":if declarative {None} else {Some([1,32])}},
         "max_side":if declarative {2496} else {4096},
         "max_pixels":if declarative {1024*1024} else {PIXELS}, "presets":presets
     })

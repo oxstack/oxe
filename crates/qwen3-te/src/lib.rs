@@ -580,14 +580,18 @@ fn framed_budget_includes_template() {
                 .len(),
             2048
         );
-        assert!(ideogram_tokens(&Bytes, &"a".repeat(limit + 1), edit).is_err());
+        let err = ideogram_tokens(&Bytes, &"a".repeat(limit + 1), edit).unwrap_err();
+        assert!(err.contains("2049") && err.contains("2048"));
     }
 }
 fn ideogram_tokens(tok: &dyn prompt::Tokenize, user: &str, edit: bool) -> Result<Vec<u32>, String> {
     let suffix = if edit { "" } else { "<|im_start|>assistant\n" };
     let tokens = tok.encode_piece(&format!("<|im_start|>user\n{user}<|im_end|>\n{suffix}"))?;
     if !(1..=2048).contains(&tokens.len()) {
-        return Err("expected 1..2048 framed tokens".into());
+        return Err(format!(
+            "prompt has {} framed tokens, Qwen3 limit is 2048 (minimum 1)",
+            tokens.len()
+        ));
     }
     Ok(tokens)
 }

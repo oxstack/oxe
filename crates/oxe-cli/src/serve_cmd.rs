@@ -72,7 +72,7 @@ Concurrent chats take turns every 250 ms by default. Use --fair-quantum-ms 0 for
 Serve every model in ~/.config/oxe/models.toml behind one OpenAI-compatible listener.
 Use --allow-empty to start before installing models. POST /_control/v1/reload refreshes the local catalog.
 GET /health, GET /v1/models, POST /v1/chat/completions, POST /v1/completions,
-POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations and POST /v1/images/edits.
+POST /v1/messages, POST /v1/messages/count_tokens, POST /v1/responses, POST /v1/images/generations, POST /v1/images/edits and POST /v1/images/prompt.
 Text defaults to Exact. Images default to Fast. Use MODEL:strict for reference images.
 See oxe models --help for speed, memory and quality trade-offs.
 GET /slots and /metrics read the ready chat engine.
@@ -1146,11 +1146,13 @@ async fn chat(
     };
     let mut image_job = None;
     let model = if image {
-        let parsed = image_flow::images::parse(
-            &ct,
-            &body,
-            path.ends_with("/edits") || path.ends_with("/prompt") && request_edit,
-        );
+        let parsed = tokio::task::block_in_place(|| {
+            image_flow::images::parse(
+                &ct,
+                &body,
+                path.ends_with("/edits") || path.ends_with("/prompt") && request_edit,
+            )
+        });
         match parsed {
             Ok(job) => {
                 let id = job.model.clone();
@@ -1217,13 +1219,10 @@ async fn chat(
         forwarded_headers.push(("X-Oxe-Mode", mode.to_owned()));
     }
     let acquired = if let Some(mut job) = image_job {
-        if job.wants_magic() || path.ends_with("/prompt") {
-            if let Err(e) = image_prompt::prepare(&host, &base_id, &mut job).await {
-                return error_response(messages, ServeError::InvalidImage(e));
-            }
-        }
-        if path.ends_with("/prompt") {
-            return json_response(StatusCode::OK, job.preview());
+        match image_prompt::prepare(&host, &base_id, &mut job, path.ends_with("/prompt")).await {
+            Err(e) => return error_response(messages, ServeError::InvalidImage(e)),
+            Ok(Some(preview)) => return json_response(StatusCode::OK, preview),
+            Ok(None) => {}
         }
         if let Some(report) = job.worker_report() {
             forwarded_headers.push(("X-Oxe-Image-Report", report));
@@ -3361,6 +3360,8 @@ impl Host {
                     edit,
                     self.declarative_images.contains(&r.base),
                 );
+                entry["capabilities"]["magic_prompt_ready"] =
+                    json!(edit && image_prompt::ready(self));
             }
             if self.declarative_images.contains(&r.base) {
                 entry["max_image_side"] = json!(1024);
@@ -5289,6 +5290,7 @@ margin_bytes = 1
                         | "OXE_CLUSTER_JOIN_KEY_FILE"
                         | "OXE_CLUSTER_RELAY_URL"
                         | "OXE_DESKTOP_RECLAIM"
+                        | "OXE_MCP_IMAGE_TIMEOUT_SECS"
                         | "OXE_MODELS_DIR"
                         | "OXE_MODEL_DIR"
                         | "OXE_MODEL_SHA256"
@@ -5306,6 +5308,7 @@ margin_bytes = 1
             "OXE_API_KEY",
             "OXE_API_KEY_FILE",
             "OXE_CLUSTER_IROH_KEY",
+            "OXE_MCP_IMAGE_TIMEOUT_SECS",
             "OXE_METAL_SECRET",
             "OXE_MESH_SECRET",
             "OXN_TOKEN",

@@ -426,3 +426,118 @@ fn local_bearer_preserves_http_error() {
     worker.join().unwrap();
     assert!(String::from_utf8_lossy(&out.stdout).contains("busy, retry later"));
 }
+
+#[test]
+fn image_batch_progress_and_workspace() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let worker = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let len = reader
+                .by_ref()
+                .lines()
+                .map(|l| l.unwrap())
+                .take_while(|s| !s.is_empty())
+                .filter_map(|s| {
+                    s.to_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|n| n.parse::<usize>().unwrap())
+                })
+                .last()
+                .unwrap();
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["caption"]["high_level_description"], "sky");
+            assert!(body["prompt"].is_null() && body["overwrite"].is_null());
+            assert_eq!(body["prompt_seed"], 13);
+            assert_eq!(body["quality"], "high");
+            assert_eq!(body["partial_images"], 0);
+            assert_eq!(body["n"], 2);
+            assert_eq!(body["oxe_progress"], true);
+            let conditions = json!({"type":"oxe.image.progress","stage":"conditioning"});
+            let steps =
+                json!({"type":"oxe.image.progress","stage":"denoising","current":6,"total":12});
+            let done = json!({"type":"image_generation.completed","b64_json":STANDARD.encode(&*PNG),
+                "additional_images":[{"b64_json":STANDARD.encode(&*PREVIEW)}],"oxe":{"steps":12}});
+            let data = format!("data: {conditions}\n\ndata: {steps}\n\ndata: {done}\n\n");
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                data.len()
+            )
+            .unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("escape")).unwrap();
+    let mut child = mcp()
+        .current_dir(dir.path())
+        .env("OXE_MCP_IMAGE_TIMEOUT_SECS", "45")
+        .args(["--endpoint", &url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut call = |out: &str, overwrite: bool, n: usize| {
+        let args = json!({"model":"art","caption":{"high_level_description":"sky"},"prompt_seed":13,
+             "quality":"high","partial_images":0,"n":n,"output":out,"preview":false,"overwrite":overwrite});
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"tools/call","id":7,
+          "params":{"name":"oxe_generate_image","_meta":{"progressToken":19},"arguments":args}})
+        )
+        .unwrap();
+        let mut progress = vec![];
+        loop {
+            let v: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            if v.get("id").is_some() {
+                return (v, progress);
+            }
+            assert_eq!(v["method"], "notifications/progress");
+            assert_eq!(v["params"]["progressToken"], 19);
+            assert_eq!(v["params"]["progress"], progress.len() + 1);
+            progress.push(v["params"]["message"].as_str().unwrap().to_owned());
+        }
+    };
+    for bad in [
+        "escape/file.png",
+        "../file.png",
+        "/file.png",
+        "C:/file.png",
+        "a//file.png",
+        "sub/../file.png",
+        r"sub\file.png",
+    ] {
+        assert_eq!(call(bad, true, 2).0["result"]["isError"], true, "{bad}");
+    }
+    assert!(!outside.path().join("file.png").exists());
+    let out = "sub/test.png";
+    assert!(call(out, false, 5).0["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("n must be 1..4"));
+    for overwrite in [false, true] {
+        let (v, events) = call(out, overwrite, 2);
+        assert_eq!(events, ["conditioning", "denoising 6/12"]);
+        assert_eq!(
+            v["result"]["structuredContent"]["output_paths"],
+            json!([out, "sub/test_2.png"])
+        );
+        assert_eq!(fs::read(dir.path().join(out)).unwrap(), *PNG);
+        assert_eq!(
+            fs::read(dir.path().join("sub/test_2.png")).unwrap(),
+            *PREVIEW
+        );
+        assert_eq!(call(out, false, 2).0["result"]["isError"], true);
+    }
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    worker.join().unwrap();
+}

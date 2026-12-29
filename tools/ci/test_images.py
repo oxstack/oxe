@@ -174,6 +174,9 @@ model="{root}/image.json"
         caps = next(m["capabilities"] for m in request("models")["data"] if m["id"] == "ideogram")
         assert caps["edit"] and caps["max_references"] == 4 and caps["max_side"] == 4096
         assert "16:9" in caps["presets"]
+        assert caps["mask_modes"] == ["alpha", "luma"] and caps["supports_caption_object"]
+        assert caps["output_formats"] == ["png", "jpeg"] and caps["max_images"] == 4
+        assert caps["streaming"] and caps["step_limits"]["strict"] == [12, 12]
         assert {"art", "art:strict", "art:fast", "art:turbo", "chat"} <= ids
         assert "chat:fast" in ids and "chat:turbo" not in ids
         assert "chat:strict" not in ids and "reference:fast" in ids
@@ -203,6 +206,11 @@ model="{root}/image.json"
                                 "compositional_deconstruction": {"background": "a", "elements": []}})
         rejected = request(gen, {"model": "ideogram:strict", "caption": oversized}, status=400)
         assert "2048" in rejected["error"]["message"]
+        for route in ("images/prompt", gen):
+            over = request(route, {"model": "ideogram", "prompt": "a " * 2400}, status=400)
+            assert "framed tokens" in over["error"]["message"] and "2048" in over["error"]["message"]
+        for name, bad in (("quality", "wrong"), ("n", -3), ("magic_prompt", True), ("background", "pink")):
+            assert name in request(gen, dict(job, **{name: bad}), status=400)["error"]["message"]
         request(gen, dict(job, partial_images=4), status=400)
         request("images/prompt", dict(job, model="ideogram:strict", magic_prompt="off"), status=400)
         unsupported = request("images/prompt", dict(job, model="flux1-dev", magic_prompt="auto"))
@@ -237,7 +245,14 @@ model="{root}/image.json"
         assert "東京" in replay
         assert "東京" not in json.dumps(supplied["oxe"]["decision"], ensure_ascii=False)
         assert png(request(gen, dict(fixed, prompt=replay, magic_prompt="off")), "strict") == png(supplied, "strict")
+        obj = request("images/prompt", dict(model="art", caption=json.loads(caption), prompt_seed=12))
+        assert obj["oxe"]["effective_caption"] == replay
+        assert obj["oxe"]["effective"]["prompt_seed"] == 12
         ref = base64.b64encode(raw).decode()
+        over = request(edit, dict(model="ideogram", image=ref, prompt="a " * 2400), status=400)
+        assert "framed tokens" in over["error"]["message"] and "2048" in over["error"]["message"]
+        opaque = request(edit, dict(job, image=ref, mask=ref), status=400)
+        assert "transparent" in opaque["error"]["message"] and "luma" in opaque["error"]["message"]
         request(edit, dict(job, image=ref, images=[ref]), status=400)
         request(edit, dict(job, images=[{"image_url": "https://example.invalid/ref.png"}]), status=400)
         job2 = dict(job, model="art:strict", size="auto", snapback=False)

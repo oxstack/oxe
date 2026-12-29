@@ -3,11 +3,12 @@ use serde_json::json;
 
 const HELP: &str = "usage: oxe setup --list [--json]
        oxe setup <claude-code|codex|cursor|opencode|continue>
-         [--apply] [--dry-run] [--check [--live]] [--no-mcp]
+         [--apply] [--dry-run] [--check [--live]] [--no-mcp | --mcp-only]
          [--url http://127.0.0.1:8090] [--model qwen4] [--fast-model ID | --no-fast] [--json]
        oxe setup <agent> --uninstall [--json]
 Preview by default. --dry-run prevents writes even with --apply.
---live checks local /health and confirms the configured model in /v1/models.";
+--mcp-only registers tools without changing the chat provider or model.
+--live checks /health and /v1/models, including the selected model for chat setups.";
 
 fn print_help() {
     println!("{HELP}\n\n{}\nUse the base model ID for Exact. Copy the route ID as listed by `oxe models list`.\nOpenCode and Continue also show the configured Fast route unless you use --no-fast.", oxe_control::opt_ins::mode_guide());
@@ -56,6 +57,7 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
     let (mut apply, mut dry, mut remove, mut check, mut live, mut explicit) =
         (false, false, false, false, false, false);
     let mut fast_explicit = false;
+    let mut model_explicit = false;
     while let Some(flag) = args.next() {
         match flag {
             "--help" | "-h" => {
@@ -67,6 +69,10 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
             "--uninstall" => remove = true,
             "--check" => check = true,
             "--live" => live = true,
+            "--mcp-only" => {
+                opts.mcp_only = true;
+                explicit = true;
+            }
             "--no-mcp" => {
                 opts.mcp = false;
                 explicit = true
@@ -79,6 +85,7 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
             "--model" | "--url" | "--fast-model" => {
                 let value = args.next().filter(|s| !s.starts_with("--")).ok_or(HELP)?;
                 if flag == "--model" {
+                    model_explicit = true;
                     opts.model = value.into()
                 } else if flag == "--fast-model" {
                     opts.fast_model = Some(value.into());
@@ -91,7 +98,13 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
             _ => return Err(HELP.into()),
         }
     }
-    if !remove && !fast_explicit && matches!(agent, setup::Agent::Opencode | setup::Agent::Continue)
+    if opts.mcp_only && (!opts.mcp || fast_explicit || model_explicit) {
+        return Err("--mcp-only cannot be combined with --no-mcp or chat model flags".into());
+    }
+    if !opts.mcp_only
+        && !remove
+        && !fast_explicit
+        && matches!(agent, setup::Agent::Opencode | setup::Agent::Continue)
     {
         if let Ok(cfg) = crate::models_cmd::Config::load(&crate::models_cmd::default_config_path())
         {

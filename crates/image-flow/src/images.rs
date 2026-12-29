@@ -86,39 +86,94 @@ impl<'de> Deserialize<'de> for Files {
         d.deserialize_any(Visitor)
     }
 }
+// Serde type errors otherwise identify only the unexpected value. Never echo
+// a potentially large prompt, mask or image in a type error.
+mod field {
+    macro_rules! typed {
+        ($($name:ident => $expected:literal),* $(,)?) => {$(
+            pub(super) fn $name<'de, D:serde::Deserializer<'de>,T:serde::Deserialize<'de>>(d:D)
+                -> std::result::Result<T,D::Error> {
+                T::deserialize(d).map_err(|_|serde::de::Error::custom(concat!(stringify!($name)," requires ",$expected)))
+            }
+        )*}
+    }
+    typed! {
+        stream => "true or false",
+        partial_images => "an integer in 0..3",
+        oxe_progress => "true or false",
+        magic_prompt => "off, auto or on",
+        magic_prompt_seed => "a non-negative prompt_seed integer",
+        magic_prompt_strict => "true or false",
+        prompt => "a string",
+        model => "a model ID string",
+        fallback_prompt => "a string",
+        size => "auto, a ratio or WIDTHxHEIGHT",
+        style => "natural or vivid",
+        quality => "auto, standard, low, medium, high or hd",
+        response_format => "b64_json",
+        output_format => "png or jpeg",
+        n => "an integer in 1..4",
+        seed => "a non-negative integer",
+        steps => "an integer in 1..32",
+        snapback => "true or false",
+        image => "1..4 base64 images",
+        mask => "a base64 PNG",
+        mask_mode => "alpha or luma",
+    }
+}
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct Fields {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "field::stream")]
     stream: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "field::partial_images")]
     partial_images: Option<usize>,
     oxe_mesh_cfg: Option<MeshCfg>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "field::oxe_progress")]
     oxe_progress: bool,
+    #[serde(deserialize_with = "field::model")]
     model: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "field::magic_prompt")]
     magic_prompt: magic::Mode,
+    #[serde(alias = "prompt_seed")]
+    #[serde(default, deserialize_with = "field::magic_prompt_seed")]
     magic_prompt_seed: Option<u64>,
+    #[serde(default, deserialize_with = "field::magic_prompt_strict")]
+    magic_prompt_strict: bool,
+    #[serde(default, deserialize_with = "caption::input")]
     caption: Option<String>,
+    #[serde(default, deserialize_with = "field::fallback_prompt")]
     fallback_prompt: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "field::prompt")]
     prompt: String,
+    #[serde(default, deserialize_with = "field::size")]
     size: Option<String>,
-    // SDK compatibility only. These hints do not change local inference.
+    // SDK attribution is accepted but never forwarded to inference.
     #[serde(rename = "user")]
     _user: Option<String>,
+    #[serde(default, deserialize_with = "field::style")]
     style: Option<String>,
+    #[serde(default, deserialize_with = "field::quality")]
     quality: Option<String>,
+    #[serde(default, deserialize_with = "field::response_format")]
     response_format: Option<String>,
+    #[serde(default, deserialize_with = "field::output_format")]
     output_format: Option<String>,
+    #[serde(default, deserialize_with = "field::n")]
     n: Option<usize>,
+    #[serde(default, deserialize_with = "field::seed")]
     seed: Option<u64>,
+    #[serde(default, deserialize_with = "field::steps")]
     steps: Option<usize>,
+    #[serde(default, deserialize_with = "field::snapback")]
     snapback: Option<bool>,
     #[serde(alias = "images", alias = "image[]", alias = "images[]")]
+    #[serde(default, deserialize_with = "field::image")]
     image: Option<Files>,
+    #[serde(default, deserialize_with = "field::mask")]
     mask: Option<String>,
+    #[serde(default, deserialize_with = "field::mask_mode")]
+    mask_mode: Option<String>,
 }
 struct Reference {
     bytes: Vec<u8>,
@@ -160,6 +215,11 @@ pub struct Job {
     pub model: String,
     magic_prompt: magic::Mode,
     magic_seed: u64,
+    magic_strict: bool,
+    quality: Option<String>,
+    output_format: String,
+    mask_mode: String,
+    style: Option<String>,
     caption: Option<String>,
     fallback_prompt: Option<String>,
     size: Option<String>,
@@ -224,27 +284,31 @@ fn multipart(ct: &str, body: &[u8]) -> Result<Fields> {
             Value::String(STANDARD.encode(bytes))
         } else {
             if bytes.len() > 16384 {
-                return Err("field too long".into());
+                return Err(format!("{name} exceeds 16384 bytes"));
             }
             let text = std::str::from_utf8(bytes).map_err(|_| "invalid field")?;
             match name {
-                "partial_images" | "n" | "steps" | "seed" | "magic_prompt_seed" => {
-                    json!(text.parse::<u64>().map_err(|_| "invalid integer")?)
+                "partial_images" | "n" | "steps" | "seed" | "magic_prompt_seed" | "prompt_seed" => {
+                    json!(text
+                        .parse::<u64>()
+                        .map_err(|_| format!("{name} requires a non-negative integer"))?)
                 }
-                "stream" | "oxe_progress" | "snapback" => {
-                    json!(text.parse::<bool>().map_err(|_| "invalid boolean")?)
+                "stream" | "oxe_progress" | "snapback" | "magic_prompt_strict" => {
+                    json!(text
+                        .parse::<bool>()
+                        .map_err(|_| format!("{name} must be true or false"))?)
                 }
                 _ => json!(text),
             }
         };
-        if fields.len() > 18 || fields.insert(name.into(), val).is_some() {
+        if fields.len() >= 32 || fields.insert(name.into(), val).is_some() {
             return Err("duplicate or excessive fields".into());
         }
     }
     if !files.is_empty() {
         fields.insert("image".into(), json!(files));
     }
-    serde_json::from_value(Value::Object(fields)).map_err(|_| "invalid multipart fields".into())
+    serde_json::from_value(Value::Object(fields)).map_err(|e| e.to_string())
 }
 fn reader(bytes: &[u8]) -> Result<ImageReader<Cursor<&[u8]>>> {
     let mut r = ImageReader::new(Cursor::new(bytes))
@@ -289,18 +353,21 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
         return Err("body too large".into());
     }
     let f: Fields = match ct.split(';').next().unwrap_or("").trim() {
-        "application/json" => {
-            serde_json::from_slice(body).map_err(|_| "invalid image request fields")?
-        }
+        "application/json" => serde_json::from_slice(body).map_err(|e| e.to_string())?,
         "multipart/form-data" if edit => multipart(ct, body)?,
         _ => return Err("unsupported media type".into()),
     };
-    if f.model.is_empty()
-        || f.model.len() > 128
-        || (f.prompt.trim().is_empty() && f.caption.is_none())
-        || f.prompt.len() > 16384
-    {
-        return Err("model and non-empty prompt required".into());
+    if f.model.trim().is_empty() || f.model.len() > 128 {
+        return Err("model requires 1..128 bytes".into());
+    }
+    if f.prompt.trim().is_empty() && f.caption.is_none() {
+        return Err("provide a non-empty prompt or caption".into());
+    }
+    if f.prompt.len() > 16384 {
+        return Err("prompt exceeds 16384 bytes".into());
+    }
+    if f.magic_prompt_strict && f.magic_prompt == magic::Mode::Off && f.caption.is_none() {
+        return Err("magic_prompt_strict requires magic_prompt on or auto, or a caption".into());
     }
     if f.caption.as_ref().is_some_and(|s| s.len() > 16384) {
         return Err("caption exceeds 16 KiB".into());
@@ -317,8 +384,19 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
                 .into(),
         );
     }
-    if f.output_format.as_deref().unwrap_or("png") != "png" {
-        return Err("unsupported output_format: use png".into());
+    let output_format = f.output_format.unwrap_or_else(|| "png".into());
+    if !matches!(output_format.as_str(), "png" | "jpeg") {
+        return Err("output_format must be png or jpeg".into());
+    }
+    if f.mask.is_some() && output_format == "jpeg" {
+        return Err("mask requires output_format png to preserve protected pixels exactly".into());
+    }
+    if f.mask.is_none() && f.mask_mode.is_some() {
+        return Err("mask_mode requires a mask".into());
+    }
+    let mask_mode = f.mask_mode.unwrap_or_else(|| "alpha".into());
+    if !matches!(mask_mode.as_str(), "alpha" | "luma") {
+        return Err("mask_mode must be alpha or luma".into());
     }
     if !matches!(f.style.as_deref(), None | Some("natural" | "vivid")) {
         return Err("unsupported style: use natural or vivid".into());
@@ -327,14 +405,17 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
         f.quality.as_deref().unwrap_or("auto"),
         "auto" | "standard" | "low" | "medium" | "high" | "hd"
     ) {
-        return Err("unsupported quality".into());
+        return Err("quality must be auto, standard, low, medium, high or hd".into());
     }
     if f.partial_images.unwrap_or(1) > 3 {
         return Err("partial_images must be 0..3".into());
     }
     let n = f.n.unwrap_or(1);
-    if !(1..=4).contains(&n) || f.steps.is_some_and(|s| !(1..=32).contains(&s)) {
-        return Err("expected n 1..4 and steps 1..32".into());
+    if !(1..=4).contains(&n) {
+        return Err("n must be 1..4".into());
+    }
+    if f.steps.is_some_and(|s| !(1..=32).contains(&s)) {
+        return Err("steps must be 1..32".into());
     }
     let files = f.image.map(|v| v.0).unwrap_or_default();
     if files.len() > 4
@@ -347,7 +428,7 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
     let mut total = 0;
     let mut biggest_reference = 0;
     for s in files {
-        let b = file(&s)?;
+        let b = file(&s).map_err(|e| format!("image: {e}"))?;
         total += b.len();
         if total > 20 << 20 {
             return Err("references exceed 20 MiB".into());
@@ -362,21 +443,34 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
     }
     let rows = geometry::reference_rows(refs.iter().map(|r| r.geometry))?;
     let first = refs.first().map(|r| r.geometry);
-    let output = OutputGeometry::new(f.size.as_deref(), first)?;
+    let output = OutputGeometry::new(f.size.as_deref(), first)
+        .map_err(|e| format!("size: {e} (use auto, a ratio, or WIDTHxHEIGHT)"))?;
     let (width, height) = output.inference;
     let first = first.map(|g| g.original);
-    let mask = f.mask.as_deref().map(file).transpose()?;
+    let mask = f
+        .mask
+        .as_deref()
+        .map(file)
+        .transpose()
+        .map_err(|e| format!("mask: {e}"))?;
     let aligned = first == Some(output.delivered);
     if (mask.is_some() || f.snapback == Some(true)) && !aligned {
-        return Err("restoration requires matching dimensions".into());
+        return Err("mask and snapback require size matching image 1".into());
     }
     if let Some(m) = &mask {
         if m.len() > 4 << 20
             || !m.starts_with(b"\x89PNG")
-            || reader(m)?.into_dimensions().ok() != first
-            || !matches!(m.get(25), Some(4 | 6))
+            || reader(m)
+                .map_err(|_| "invalid mask PNG")?
+                .into_dimensions()
+                .ok()
+                != first
         {
-            return Err("expected matching PNG mask".into());
+            return Err("mask must be a PNG up to 4 MiB matching image 1 dimensions".into());
+        }
+        let decoded = decode(m).map_err(|_| "invalid mask PNG")?;
+        if mask_mode == "alpha" && decoded.pixels().all(|p| p[3] == 255) {
+            return Err(r#"mask is opaque. OpenAI alpha masks require a transparent hole (alpha 0 edits, 255 keeps). Use mask_mode="luma" for white-on-black masks."#.into());
         }
     }
     if let Some(cfg) = f.oxe_mesh_cfg {
@@ -396,6 +490,11 @@ fn parse_bounded(ct: &str, body: &[u8], edit: bool, limit: usize) -> Result<Job>
         size: f.size,
         magic_prompt: f.magic_prompt,
         magic_seed: f.magic_prompt_seed.unwrap_or(0),
+        magic_strict: f.magic_prompt_strict,
+        quality: f.quality,
+        style: f.style,
+        output_format,
+        mask_mode,
         caption: f.caption,
         fallback_prompt: f.fallback_prompt,
         report: None,
@@ -809,6 +908,30 @@ fn preview_tokens((h, w): (usize, usize), z: &[f32]) -> (usize, usize, Vec<f32>)
     }
     (h.div_ceil(stride), w.div_ceil(stride), out)
 }
+// Ideogram integrates from noise at t=0 to the image at t=1. Midway
+// through the step count t can still be below 0.25. Estimate the endpoint
+// on the preview grid only, leaving the sampler's state untouched.
+fn ideogram_preview(
+    grid: (usize, usize),
+    z: &[f32],
+    velocity: &[f32],
+    t: f32,
+) -> (usize, usize, Vec<f32>) {
+    let (h, w, mut tokens) = preview_tokens(grid, z);
+    let (_, _, v) = preview_tokens(grid, velocity);
+    for (x, dx) in tokens.iter_mut().zip(v) {
+        *x += dx * (1.0 - t);
+    }
+    (h, w, tokens)
+}
+
+fn composite(pixel: &mut [u8], original: &[u8], keep: u8) {
+    let keep = u32::from(keep);
+    for (v, &src) in pixel.iter_mut().zip(original) {
+        *v = ((u32::from(src) * keep + u32::from(*v) * (255 - keep) + 127) / 255) as u8;
+    }
+}
+
 fn restore(
     out: &mut Rgb,
     src: &RgbaImage,
@@ -843,13 +966,8 @@ fn restore(
             let mut blur = image::imageops::blur(&delta, 8.).into_raw();
             drop(delta);
             let local = &mut blur[(top - start) * w..(bottom - start) * w];
-            for (j, p) in local.iter_mut().enumerate() {
-                let i = top * w + j;
-                *p = if *p < 15. / 255. && mask.is_none_or(|m| m.as_raw()[4 * i + 3] >= 128) {
-                    60.
-                } else {
-                    0.
-                };
+            for p in local.iter_mut() {
+                *p = if *p < 15. / 255. { 60. } else { 0. };
             }
             chamfer(local, w, bottom - top);
             band.copy_from_slice(&local[(row - top) * w..(end - top) * w]);
@@ -860,12 +978,13 @@ fn restore(
         for (i, p) in rgb.chunks_mut(3).enumerate() {
             let i = i + row * w;
             let a = 1. - dist[i] / 60.;
-            let weight = a
-                * a
-                * (3. - 2. * a)
-                * (1. - mask.map_or(0., |m| m.as_raw()[4 * i + 3] as f32 / 255.));
-            for (v, &original) in p.iter_mut().zip(&src.as_raw()[i * 4..]) {
-                *v = (original as f32 + weight * (*v as f32 - original as f32)) as u8
+            let weight = a * a * (3. - 2. * a);
+            let original = &src.as_raw()[i * 4..];
+            for (v, &src) in p.iter_mut().zip(original) {
+                *v = (src as f32 + weight * (*v as f32 - src as f32)) as u8
+            }
+            if let Some(m) = mask {
+                composite(p, original, m.as_raw()[i * 4 + 3]);
             }
         }
     });
@@ -942,9 +1061,11 @@ impl Job {
             return;
         }
         let count = self.partial_images.min(total - 1);
-        // Reserve the first frame for step one even on long schedules.
-        let index = (current - 1) * count / (total - 1);
-        if current == 1 || index > (current - 2) * count / (total - 1) {
+        // Favor mid-to-late steps, reserving a distinct step for each
+        // remaining preview even on the shortest schedules.
+        if let Some(index) = (0..count)
+            .find(|i| ((i + 3) * total).div_ceil(count + 3).min(total - count + i) == current)
+        {
             if let Ok(png) = decode().and_then(|rgb| {
                 let side = rgb.width.max(rgb.height);
                 let mut rgb = if side > 512 {
@@ -961,13 +1082,7 @@ impl Job {
                         let x = (i % rgb.width) * src.width() as usize / rgb.width;
                         let y = (i / rgb.width) * src.height() as usize / rgb.height;
                         let k = 4 * (y * src.width() as usize + x);
-                        let keep = u32::from(mask.as_raw()[k + 3]);
-                        for (channel, &original) in pixel.iter_mut().zip(&src.as_raw()[k..]) {
-                            *channel = ((u32::from(original) * keep
-                                + u32::from(*channel) * (255 - keep)
-                                + 127)
-                                / 255) as u8;
-                        }
+                        composite(pixel, &src.as_raw()[k..], mask.as_raw()[k + 3]);
                     }
                 }
                 image_vae::png::encode_png(&rgb)
@@ -1111,7 +1226,18 @@ impl Job {
         }
     }
     fn sample_steps(&self, manifest: &Manifest, mode: &str) -> usize {
-        self.steps.unwrap_or(match manifest {
+        if let Some(steps) = self.steps {
+            return steps;
+        }
+        if mode != "strict" && matches!(manifest, Manifest::Ideogram { .. }) {
+            match self.quality.as_deref() {
+                Some("low") => return 6,
+                Some("medium" | "standard") => return 8,
+                Some("high" | "hd") => return 12,
+                _ => {}
+            }
+        }
+        match manifest {
             Manifest::Klein { .. } if mode == "turbo" => 3,
             Manifest::Klein { .. } => 4,
             Manifest::Schnell { .. } | Manifest::ZImageTurbo { .. } | Manifest::Dev { .. } => {
@@ -1127,7 +1253,7 @@ impl Job {
                 }
             }
             _ => 12,
-        })
+        }
     }
 
     pub fn run(
@@ -1217,7 +1343,7 @@ impl Job {
             _ => 0.,
         };
         let mut data = vec![];
-        let mut png_time = std::time::Duration::ZERO;
+        let mut encode_time = std::time::Duration::ZERO;
         #[cfg(target_arch = "aarch64")]
         let packed_cpu = threshold > 0. && std::arch::is_aarch64_feature_detected!("i8mm");
         #[cfg(not(target_arch = "aarch64"))]
@@ -1229,15 +1355,20 @@ impl Job {
         let mut drift = 0.;
         let start = std::time::Instant::now();
         let refs = &self.refs;
-        let edit_roi = !refs.is_empty()
-            && ((self.mask.is_some() && matches!(mode, "fast" | "turbo"))
-                || (mode == "turbo" && self.snapback));
-        let original = if self.snapback || self.mask.is_some() || edit_roi {
+        let original = if self.snapback || self.mask.is_some() {
             Some(decode(&refs[0].bytes)?)
         } else {
             None
         };
-        let mask = self.mask.as_deref().map(decode).transpose()?;
+        let mut mask = self.mask.as_deref().map(decode).transpose()?;
+        if self.mask_mode == "luma" {
+            use image::Pixel;
+            if let Some(m) = &mut mask {
+                for p in m.pixels_mut() {
+                    p[3] = 255 - p.to_luma()[0];
+                }
+            }
+        }
         if !matches!(manifest, Manifest::Klein{npu_dit:true,..} if packed_cpu) {
             stages.release_npu();
         }
@@ -1364,22 +1495,6 @@ impl Job {
                 return Err("image job cancelled".into());
             }
             let seed = self.seed.wrapping_add(sample as u64);
-            let mut regions = if edit_roi {
-                let dirty = mask.as_ref().map(|m| {
-                    let mut dirty = vec![false; count];
-                    for (x, y, p) in m.enumerate_pixels() {
-                        if p[3] < 255 {
-                            let col = x as usize * grid.1 / m.width() as usize;
-                            let row = y as usize * grid.0 / m.height() as usize;
-                            dirty[row * grid.1 + col] = true;
-                        }
-                    }
-                    dirty
-                });
-                Some(crate::roi::Regions::new(grid.1, dirty)?)
-            } else {
-                None
-            };
             let mut rgb = match manifest {
                 Manifest::ZImageTurbo { .. } | Manifest::Schnell { .. } | Manifest::Dev { .. } => {
                     manifest
@@ -1568,8 +1683,8 @@ impl Job {
                                 &packed,
                                 &grids,
                                 seed,
-                                (regions.as_mut(), self.guidance.as_deref()),
-                                |current, z| {
+                                self.guidance.as_deref(),
+                                |current, z, velocity, t| {
                                     self.step(
                                         current,
                                         steps,
@@ -1580,7 +1695,8 @@ impl Job {
                                             if !decoder.fits_flux2_budget() {
                                                 return Err("VAE shape".into());
                                             }
-                                            let (h, w, tokens) = preview_tokens(grid, z);
+                                            let (h, w, tokens) =
+                                                ideogram_preview(grid, z, velocity, t);
                                             let planes = decoder.decode_fast(
                                                 &stats.unpack(&tokens),
                                                 128,
@@ -2211,8 +2327,8 @@ impl Job {
                         &packed,
                         &grids,
                         seed,
-                        (regions.as_mut(), None),
-                        |current, z| {
+                        None,
+                        |current, z, _, _| {
                             self.step(current, steps, original.as_ref().zip(mask.as_ref()), || {
                                 Ok(Rgb {
                                     width,
@@ -2252,61 +2368,30 @@ impl Job {
                                 .ok();
                     }
                 }
-                if let Some(r) = regions
-                    .as_ref()
-                    .filter(|r| mask.is_none() && self.snapback && !r.active.is_empty())
-                {
-                    let source =
-                        geometry::resize(reference_rgb(src), (rgb.width as u32, rgb.height as u32));
-                    let patch_alpha = r.alpha();
-                    let gh = grid.0.max(1);
-                    let gw = grid.1.max(1);
-                    for (i, p) in rgb.data.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                        let py = i / rgb.width;
-                        let px = i % rgb.width;
-                        let row = (py * gh / rgb.height).min(gh - 1);
-                        let col = (px * gw / rgb.width).min(gw - 1);
-                        if !r.active[row * gw + col] {
-                            p.copy_from_slice(&source.data[3 * i..][..3]);
-                            continue;
-                        }
-                        let fy = (py as f32 + 0.5) * gh as f32 / rgb.height as f32 - 0.5;
-                        let fx = (px as f32 + 0.5) * gw as f32 / rgb.width as f32 - 0.5;
-                        let y0 = fy.floor().clamp(0., (gh - 1) as f32) as usize;
-                        let x0 = fx.floor().clamp(0., (gw - 1) as f32) as usize;
-                        let y1 = (y0 + 1).min(gh - 1);
-                        let x1 = (x0 + 1).min(gw - 1);
-                        let ty = (fy - y0 as f32).clamp(0., 1.);
-                        let tx = (fx - x0 as f32).clamp(0., 1.);
-                        let a00 = patch_alpha[y0 * gw + x0];
-                        let a01 = patch_alpha[y0 * gw + x1];
-                        let a10 = patch_alpha[y1 * gw + x0];
-                        let a11 = patch_alpha[y1 * gw + x1];
-                        let w = (a00 * (1. - tx) + a01 * tx) * (1. - ty)
-                            + (a10 * (1. - tx) + a11 * tx) * ty;
-                        if w <= 0. {
-                            p.copy_from_slice(&source.data[3 * i..][..3]);
-                        } else if w < 1. {
-                            for (dst, &orig) in p.iter_mut().zip(&source.data[3 * i..][..3]) {
-                                *dst = (orig as f32 + w * (*dst as f32 - orig as f32))
-                                    .round()
-                                    .clamp(0., 255.) as u8;
-                            }
-                        }
-                    }
-                } else {
-                    restore(
-                        &mut rgb,
-                        src,
-                        mask.as_ref(),
-                        self.snapback,
-                        stages.pool.as_ref().map(|p| p as &dyn sched::Team),
-                    )
-                }
+                restore(
+                    &mut rgb,
+                    src,
+                    mask.as_ref(),
+                    self.snapback,
+                    stages.pool.as_ref().map(|p| p as &dyn sched::Team),
+                );
             }
             self.stage("encoding");
-            let png = std::time::Instant::now();
-            let encoded = image_vae::png::encode_png(&rgb)?;
+            let encoding = std::time::Instant::now();
+            let encoded = if self.output_format == "jpeg" && raw.is_none() {
+                let mut jpeg = Vec::new();
+                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+                    .encode(
+                        &rgb.data,
+                        rgb.width as u32,
+                        rgb.height as u32,
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| e.to_string())?;
+                jpeg
+            } else {
+                image_vae::png::encode_png(&rgb)?
+            };
             if let Some(dst) = raw.take() {
                 *dst = encoded;
                 return Ok(Value::Null);
@@ -2314,10 +2399,10 @@ impl Job {
             let mut entry = serde_json::Map::new();
             entry.insert("b64_json".into(), Value::String(STANDARD.encode(encoded)));
             data.push(Value::Object(entry));
-            png_time += png.elapsed();
-            profile_time("png", png);
+            encode_time += encoding.elapsed();
+            profile_time(&self.output_format, encoding);
         }
-        let png_ms = png_time.as_secs_f64() * 1000.;
+        let encode_ms = encode_time.as_secs_f64() * 1000.;
         let mut response = json!({
             "created":std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_secs(),
             "data":null,
@@ -2327,15 +2412,19 @@ impl Job {
                 "reference_cache_hits":reference_cache_hits,
                 "timings":{
                     "total_ms":start.elapsed().as_secs_f64()*1000.,
-                    "reference_ms":reference_ms, "png_ms":png_ms
+                    "reference_ms":reference_ms, (format!("{}_ms",self.output_format)):encode_ms
                 },
-                "png_ms":png_ms, "stage_cache":std::mem::take(&mut stages.events),
+                "stage_cache":std::mem::take(&mut stages.events),
                 "skips":skips, "rejected":rejected, "pruned_patches":pruned,
                 "frozen_patches":frozen, "last_relative_l1":drift, "snapback":self.snapback
             }
         });
         response["data"] = Value::Array(data);
+        if self.output_format == "png" {
+            response["oxe"]["png_ms"] = json!(encode_ms);
+        }
         self.annotate(&mut response);
+        self.settings(&mut response, manifest, mode);
         Ok(response)
     }
 }
@@ -2438,10 +2527,28 @@ fn ideogram_generation_schedules_are_scoped() {
     assert_eq!(job.sample_steps(&manifest, "strict"), 12);
     assert_eq!(job.sample_steps(&manifest, "fast"), 8);
     assert_eq!(job.sample_steps(&manifest, "turbo"), 6);
+    for (quality, steps) in [
+        ("low", 6),
+        ("medium", 8),
+        ("standard", 8),
+        ("high", 12),
+        ("hd", 12),
+        ("auto", 6),
+    ] {
+        job.quality = Some(quality.into());
+        assert_eq!(job.sample_steps(&manifest, "turbo"), steps);
+        assert_eq!(
+            job.sample_steps(&manifest, "fast"),
+            if quality == "auto" { 8 } else { steps }
+        );
+        assert_eq!(job.sample_steps(&manifest, "strict"), 12);
+    }
+    job.quality = Some("high".into());
     job.steps = Some(7);
     assert!(job.validate(&manifest, "strict").is_err());
     assert_eq!(job.sample_steps(&manifest, "fast"), 7);
     job.steps = None;
+    job.quality = None;
     job.refs.push(Reference {
         bytes: vec![],
         geometry: ReferenceGeometry::new((512, 512)).unwrap(),
@@ -2564,9 +2671,94 @@ mod edit_tests {
             true,
         )
     }
+    #[test]
+    fn bad_fields_name_the_control() {
+        for (field, value) in [
+            ("magic_prompt", json!(true)),
+            ("quality", json!("best")),
+            ("n", json!(0)),
+            ("steps", json!(-1)),
+            ("caption", json!([])),
+            ("output_format", json!("webp")),
+            ("background", json!("blue")),
+            ("snapback", json!(1)),
+        ] {
+            let mut body = json!({"model":"art","prompt":"sky"});
+            body[field] = value;
+            let err = parse(
+                "application/json",
+                &serde_json::to_vec(&body).unwrap(),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(err.contains(field), "{err}");
+        }
+    }
+
     #[cfg(debug_assertions)]
     #[test]
-    fn live_mask_compacts_and_restores() {
+    fn luma_alpha_and_partial_blends() {
+        let src = STANDARD.encode(png(50, 256, 256));
+        let mut body = json!({"model":"art","image":src,"mask":src,"prompt":"sky","seed":17,"steps":1,"snapback":false});
+        let error = edit(body.clone()).err().unwrap();
+        assert!(error.contains("transparent") && error.contains("luma"));
+        let render = |body| {
+            let job = edit(body).unwrap();
+            let result = job
+                .run(&Manifest::Test, "fast", &Default::default())
+                .unwrap();
+            decode(&first_png(&serde_json::to_vec(&result).unwrap()).unwrap()).unwrap()
+        };
+        let mut full = body.clone();
+        full.as_object_mut().unwrap().remove("mask");
+        let canvas = render(full);
+        let alpha = RgbaImage::from_fn(256, 256, |x, _| image::Rgba([0, 0, 0, x as u8]));
+        let mut bytes = Cursor::new(vec![]);
+        alpha.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        body["mask"] = json!(STANDARD.encode(bytes.into_inner()));
+        let output = render(body.clone());
+        for (x, y, p) in output.enumerate_pixels() {
+            for c in 0..3 {
+                let expected = (50 * x + (255 - x) * u32::from(canvas[(x, y)][c]) + 127) / 255;
+                assert_eq!(u32::from(p[c]), expected);
+            }
+        }
+        let gray = image::GrayImage::from_fn(256, 256, |x, _| image::Luma([255 - x as u8]));
+        let mut bytes = Cursor::new(vec![]);
+        gray.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        body["mask_mode"] = json!("luma");
+        body["mask"] = json!(STANDARD.encode(bytes.into_inner()));
+        assert_eq!(output, render(body.clone()));
+        body["output_format"] = json!("jpeg");
+        assert!(edit(body).err().unwrap().contains("png"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn jpeg_batch_effective_metadata() {
+        let job=parse("application/json",br#"{"model":"art","prompt":"sky","seed":11,"size":"256x256","steps":1,"quality":"high","output_format":"jpeg","n":2}"#,false).unwrap();
+        let result = job
+            .run(&Manifest::Test, "turbo", &Default::default())
+            .unwrap();
+        let meta = &result["oxe"];
+        assert_eq!(meta["effective"]["steps"], 1);
+        assert_eq!(meta["effective"]["size"], "256x256");
+        assert_eq!(meta["effective"]["timings"], meta["timings"]);
+        assert_eq!(meta["effective"]["magic_prompt_status"], "off");
+        assert_eq!(meta["ignored_fields"], json!(["quality"]));
+        assert!(meta["timings"]["jpeg_ms"].is_number());
+        assert_eq!(result["data"].as_array().unwrap().len(), 2);
+        for item in result["data"].as_array().unwrap() {
+            let bytes = file(item["b64_json"].as_str().unwrap()).unwrap();
+            assert!(bytes.starts_with(b"\xff\xd8\xff"));
+            assert_eq!(decode(&bytes).unwrap().dimensions(), (256, 256));
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn live_mask_restores_full_canvas() {
         let src = STANDARD.encode(png(41, 256, 256));
         let mut mask = RgbaImage::from_pixel(256, 256, image::Rgba([255; 4]));
         for y in 96..112 {
@@ -2592,7 +2784,17 @@ mod edit_tests {
                 assert_eq!(cache.retained(), retained);
                 assert_eq!(std::sync::Arc::strong_count(&cancel), 1);
             }
-            assert_eq!(result["oxe"]["pruned_patches"], 4 * (256 - 9));
+            let full = edit(json!({"model":"art","image":src,"prompt":"sky","steps":4,
+                    "snapback":false,"seed":job.seed}))
+            .unwrap()
+            .run(&Manifest::Test, mode, &cancel)
+            .unwrap();
+            assert_eq!(
+                result["oxe"]["pruned_patches"],
+                full["oxe"]["pruned_patches"]
+            );
+            let canvas =
+                decode(&file(full["data"][0]["b64_json"].as_str().unwrap()).unwrap()).unwrap();
             let out =
                 decode(&file(result["data"][0]["b64_json"].as_str().unwrap()).unwrap()).unwrap();
             let mut changed = false;
@@ -2600,6 +2802,7 @@ mod edit_tests {
                 if mask[(x, y)][3] == 255 {
                     assert_eq!(&p.0[..3], &[41; 3]);
                 } else {
+                    assert_eq!(*p, canvas[(x, y)]);
                     changed |= p.0[..3] != [41; 3];
                 }
             }
@@ -2607,7 +2810,7 @@ mod edit_tests {
         }
     }
     #[test]
-    fn progressive_defaults_to_first_step() {
+    fn progressive_previews_favor_later_steps() {
         let mut job = parse(
             "application/json",
             br#"{"model":"art","prompt":"sky","stream":true,"size":"1024x1024"}"#,
@@ -2618,7 +2821,9 @@ mod edit_tests {
         job.events = Some(Box::new(move |e| tx.send(e).unwrap()));
         let (h, w, x) = preview_tokens((64, 64), &vec![0.; 64 * 64 * 128]);
         assert_eq!((h, w, x.len()), (32, 32, 32 * 32 * 128));
-        job.step(1, 4, None, || {
+        job.step(1, 4, None, || panic!("early preview"));
+        job.step(2, 4, None, || panic!("early preview"));
+        job.step(3, 4, None, || {
             Ok(Rgb {
                 width: 512,
                 height: 512,
@@ -2630,7 +2835,34 @@ mod edit_tests {
         };
         assert_eq!(index, 0);
         assert_eq!(decode(&png).unwrap().dimensions(), (512, 512));
-        job.step(2, 4, None, || panic!("duplicate preview"));
+        job.step(4, 4, None, || panic!("duplicate preview"));
+        for (total, partials, expected) in [
+            (12, 1, vec![9]),
+            (12, 2, vec![8, 10]),
+            (6, 3, vec![3, 4, 5]),
+            (3, 3, vec![1, 2]),
+            (1, 3, vec![]),
+        ] {
+            job.partial_images = partials;
+            let mut decoded = vec![];
+            for i in 1..=total {
+                job.step(i, total, None, || {
+                    decoded.push(i);
+                    Err("skip".into())
+                });
+            }
+            assert_eq!(decoded, expected);
+        }
+    }
+    #[test]
+    fn ideogram_preview_projects_to_clean_endpoint_on_subsampled_grid() {
+        let z = vec![0.25; 64 * 64 * 128];
+        let mut velocity = vec![1.; z.len()];
+        velocity[2 * 128] = -1.;
+        let (h, w, pixels) = ideogram_preview((64, 64), &z, &velocity, 0.25);
+        assert_eq!((h, w, pixels.len()), (32, 32, 32 * 32 * 128));
+        assert_eq!((pixels[0], pixels[128]), (1., -0.5));
+        assert_eq!(z[128], 0.25);
     }
     #[test]
     fn ordered_inline_references_match_multipart() {
@@ -2743,7 +2975,7 @@ mod edit_tests {
         src.write_to(&mut buf, image::ImageFormat::Png).unwrap();
         let image = STANDARD.encode(buf.into_inner());
         let job = edit(json!({
-            "model":"art", "prompt":"sky", "image":image, "mask":image,
+            "model":"art", "prompt":"sky", "image":image, "mask": STANDARD.encode(png(0,269,259)), "mask_mode":"luma",
             "seed":71, "steps":1, "snapback":false
         }))
         .unwrap();
@@ -2952,7 +3184,7 @@ mod photon_tests {
                 );
                 let blur = image::imageops::blur(&delta, 8.);
                 for (i, p) in blur.into_raw().into_iter().enumerate() {
-                    if p < 15. / 255. && mask.is_none_or(|m| m.as_raw()[i * 4 + 3] >= 128) {
+                    if p < 15. / 255. {
                         dist[i] = 60.
                     }
                 }
@@ -2981,12 +3213,12 @@ mod photon_tests {
             }
             for (i, p) in out.data.chunks_mut(3).enumerate() {
                 let a = 1. - dist[i] / 60.;
-                let weight = a
-                    * a
-                    * (3. - 2. * a)
-                    * (1. - mask.map_or(0., |m| m.as_raw()[4 * i + 3] as f32 / 255.));
+                let weight = a * a * (3. - 2. * a);
+                let keep = mask.map_or(0, |m| m.as_raw()[4 * i + 3] as u32);
                 for (v, &original) in p.iter_mut().zip(&src.as_raw()[i * 4..]) {
-                    *v = (original as f32 + weight * (*v as f32 - original as f32)) as u8
+                    let edited = (original as f32 + weight * (*v as f32 - original as f32)) as u8;
+                    *v =
+                        ((original as u32 * keep + edited as u32 * (255 - keep) + 127) / 255) as u8;
                 }
             }
         }

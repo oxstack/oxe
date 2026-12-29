@@ -27,7 +27,7 @@ oxe-mesh = { path = "../oxe-mesh" }
 tempfile = "3"
 base64 = "0.22"
 iroh = { version = "1.7", default-features = false, features = ["tls-ring-ml-kem"] }
-nix = { version = "0.30", features = ["user"] }
+nix = { version = "0.30", features = ["user", "fs"] }
 oxe-ane = { path = "../oxe-ane" }
 server = {path="../server"}
 image-flow = {path="../image-flow"}

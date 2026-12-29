@@ -67,6 +67,8 @@ pub struct Options {
     pub model: String,
     pub mcp: bool,
     #[serde(default)]
+    pub mcp_only: bool,
+    #[serde(default)]
     pub mcp_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast_model: Option<String>,
@@ -77,6 +79,7 @@ impl Default for Options {
             url: "http://127.0.0.1:8090".into(),
             model: "qwen4".into(),
             mcp: true,
+            mcp_only: false,
             mcp_command: None,
             fast_model: None,
         }
@@ -163,6 +166,12 @@ fn specs(agent: Agent, o: &Options, plain_fast_label: bool) -> Result<Vec<Spec>>
             json!({"models": entries})
         }
     };
+    if o.mcp_only {
+        if !o.mcp {
+            return Err("--mcp-only conflicts with --no-mcp".into());
+        }
+        add = json!({});
+    }
     let mut files = vec![];
     if o.mcp {
         match agent {
@@ -172,7 +181,7 @@ fn specs(agent: Agent, o: &Options, plain_fast_label: bool) -> Result<Vec<Spec>>
             }),
             Agent::Cursor => add["mcpServers"] = json!({"oxe":server}),
             Agent::Codex => {
-                server["tool_timeout_sec"] = json!(900);
+                server["tool_timeout_sec"] = json!(1800);
                 add["mcp_servers"] = json!({"oxe":server});
             }
             Agent::Opencode => {
@@ -496,6 +505,8 @@ struct Snapshot {
     originals: Vec<Option<String>>,
     #[serde(default)]
     plain_fast_label: bool,
+    #[serde(default)]
+    long_mcp_timeout: bool,
 }
 fn home() -> Result<PathBuf> {
     std::env::home_dir()
@@ -590,14 +601,16 @@ fn normalize_spec(a: Agent, options: &Options, before: &str, spec: &mut Spec) ->
                 .as_object()
                 .is_some_and(|m| !m.is_empty() && !m.contains_key("servers"))
         {
-            let legacy = spec
-                .add
-                .as_object_mut()
-                .unwrap()
-                .remove("provider")
-                .unwrap();
-            let provider = &legacy["oxe"];
-            spec.add["providers"] = json!({"oxe":{"package":"aisdk:@ai-sdk/openai-compatible","name":"OXE","settings":provider["options"],"models":provider["models"]}});
+            if !options.mcp_only {
+                let legacy = spec
+                    .add
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("provider")
+                    .unwrap();
+                let provider = &legacy["oxe"];
+                spec.add["providers"] = json!({"oxe":{"package":"aisdk:@ai-sdk/openai-compatible","name":"OXE","settings":provider["options"],"models":provider["models"]}});
+            }
             if options.mcp {
                 spec.add["mcp"] = json!({"servers":spec.add["mcp"]});
             }
@@ -625,7 +638,11 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
     }
     // Keep the managed names recorded by older installs so check and uninstall still match.
     let plain_fast_label = snapshot.as_ref().is_none_or(|s| s.plain_fast_label);
-    let files = specs(a, &options, plain_fast_label)?;
+    let mut files = specs(a, &options, plain_fast_label)?;
+    // Older snapshots own a 900-second timeout. Uninstall must match it exactly.
+    if a == Agent::Codex && options.mcp && snapshot.as_ref().is_some_and(|s| !s.long_mcp_timeout) {
+        files[0].add["mcp_servers"]["oxe"]["tool_timeout_sec"] = json!(900);
+    }
     if snapshot
         .as_ref()
         .is_some_and(|s| s.originals.len() != files.len())
@@ -638,7 +655,7 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         changes: vec![],
         note: String::new(),
     };
-    if a == Agent::Cursor {
+    if a == Agent::Cursor && !options.mcp_only {
         report.note=format!("Cursor model {} requires manual Override OpenAI Base URL {}/v1. Cursor cloud cannot reach loopback. Only local MCP can be automated.",options.model,format_args!("http://{}",endpoint(&options.url)?));
     }
     let mut updates = vec![];
@@ -714,6 +731,7 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
             options: options.clone(),
             originals,
             plain_fast_label,
+            long_mcp_timeout: true,
         })
         .map_err(|_| INVALID)?;
         if data.len() as u64 > LIMIT {
@@ -837,6 +855,12 @@ fn check_live(options: &Options) -> Result<()> {
         .limit(LIMIT)
         .read_to_vec()
         .map_err(|_| "could not read /v1/models response (4 MiB limit)")?;
+    if options.mcp_only {
+        if !serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| v["data"].is_array()) {
+            return Err("invalid /v1/models response".into());
+        }
+        return Ok(());
+    }
     check_model(&bytes, &options.model)
 }
 
@@ -1027,6 +1051,7 @@ mod tests {
             options,
             originals: vec![Some(raw.into())],
             plain_fast_label: false,
+            long_mcp_timeout: false,
         };
         write(
             &marker(dir, agent),
@@ -1077,6 +1102,45 @@ mod tests {
     }
 
     #[test]
+    fn mcp_only_round_trips_without_provider_edits() {
+        let opts = Options {
+            mcp_only: true,
+            ..Default::default()
+        };
+        for agent in AGENTS {
+            let home = tempfile::tempdir().unwrap();
+            let dir = home.path();
+            let path = dir.join(agent.path());
+            let before = if agent == Agent::Codex {
+                "model = 'kept'\nmodel_provider = 'other'\n"
+            } else if agent == Agent::Continue {
+                "models: []\n"
+            } else {
+                "{}"
+            };
+            write(&path, Some(before)).unwrap();
+            let tx = prepare(dir, agent, Some(&opts), false).unwrap();
+            assert_eq!(tx.report.changes.len(), 1);
+            let add = &tx.report.changes[0].additions;
+            for key in [
+                "models",
+                "model",
+                "model_provider",
+                "provider",
+                "providers",
+                "model_providers",
+                "env",
+            ] {
+                assert!(add.get(key).is_none());
+            }
+            tx.commit().unwrap();
+            prepare(dir, agent, None, false).unwrap();
+            prepare(dir, agent, None, true).unwrap().commit().unwrap();
+            assert_eq!(fs::read_to_string(path).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn codex_config_allows_long_local_calls() {
         let spec = specs(Agent::Codex, &Options::default(), true)
             .unwrap()
@@ -1085,7 +1149,7 @@ mod tests {
         let doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(
             doc["mcp_servers"]["oxe"]["tool_timeout_sec"].as_integer(),
-            Some(900)
+            Some(1800)
         );
     }
 

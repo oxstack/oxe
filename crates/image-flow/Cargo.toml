@@ -16,7 +16,7 @@ base64 = "0.22"
 sha2.workspace = true
 libm = "0.2"
 serde = { version="1", features=["derive"] }
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 gguf = { path = "../gguf" }
 sched = { path = "../sched" }
 int8-gemm = { path = "../int8-gemm" }
