@@ -356,6 +356,7 @@ int fg_step_winners(fg_ctx **ctxs,const int32_t *tokens,int count,int nth,int32_
 int fg_step_ragged(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int count,int nth,float **logits,int *kept,float **hidden);
 int fg_step_multi(fg_ctx ** ctxs, const int32_t * tokens, int count, int nth, float ** logits);
 int fg_decode_argmax(fg_ctx * c, int32_t token, int n_threads, float * fallback, int32_t * winner);
+int fg_prefill_layer_major(fg_ctx * c, const int32_t * tokens, int nt, int nth, float * logits, float * hidden);
 int fg_decode(fg_ctx * c, const int32_t * tokens, int n_tokens, int n_threads, float * logits, const fg_dump * dump);
 
 // Speculative tree verification & batched top-K MTP drafting (flash_mtp.inc)

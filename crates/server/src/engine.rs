@@ -314,6 +314,10 @@ pub trait Engine: Send + 'static {
     fn can_extend_prefix(&self, _prompt_len: usize) -> bool {
         true
     }
+    /// A single-sequence graph that checks for cancellation inside the pass.
+    fn layer_major_chunk(&self, _remaining: usize) -> Option<usize> {
+        None
+    }
     /// Maximum prompt rows between cancellation checks.
     fn prefill_limit(&self) -> usize {
         usize::MAX
@@ -820,6 +824,8 @@ pub trait Engine: Send + 'static {
 /// has something to show). It records every call so tests can check the prefix cache.
 pub struct StubEngine {
     #[cfg(test)]
+    pub layer_windows: Option<Vec<usize>>,
+    #[cfg(test)]
     pub pressure_fallback: bool,
     #[cfg(test)]
     pub isolate_turbo_prompt: bool,
@@ -884,6 +890,8 @@ pub struct StubSnapshot {
 impl StubEngine {
     pub fn new(n_ctx: usize, n_vocab: usize, eos: u32, default_script: Vec<u32>) -> StubEngine {
         StubEngine {
+            #[cfg(test)]
+            layer_windows: None,
             n_ctx,
             n_vocab,
             eos,
@@ -969,6 +977,20 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn layer_major_chunk(&self, remaining: usize) -> Option<usize> {
+        (self.layer_windows.is_some() && remaining > 2048).then_some(remaining.min(8192))
+    }
+    #[cfg(test)]
+    fn turn_ladder_enabled(&self) -> bool {
+        self.layer_windows.is_some()
+    }
+    #[cfg(test)]
+    fn checkpoint_prefix(&mut self, _: bool) {
+        if let Some(windows) = &mut self.layer_windows {
+            windows.push(self.tokens.len());
+        }
+    }
     #[cfg(test)]
     fn approximate_prompt(&self, mode: FastMode) -> bool {
         self.isolate_turbo_prompt && mode.is_turbo()

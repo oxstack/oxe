@@ -2687,7 +2687,19 @@ impl<E: Engine> Worker<E> {
         }
     }
 
-    fn prompt_chunk(&self, cur: usize, mut take: usize, n: usize, p: &GenParams) -> usize {
+    fn prompt_chunk(
+        &self,
+        cur: usize,
+        mut take: usize,
+        remaining: usize,
+        n: usize,
+        p: &GenParams,
+    ) -> usize {
+        // The segment already ends at the next explicit anchor. Keep the
+        // progress/cancel/checkpoint path after every admitted window.
+        if let Some(rows) = self.engine.layer_major_chunk(remaining) {
+            return self.engine.checkpoint_chunk(rows);
+        }
         if !p.cache_prompt || p.ephemeral || self.cache.strict_taint_pos().is_some() {
             return take;
         }
@@ -2745,7 +2757,7 @@ impl<E: Engine> Worker<E> {
         } else {
             (next - next_cur).min(rem)
         };
-        let take = self.prompt_chunk(next_cur, take, prompt_len, p);
+        let take = self.prompt_chunk(next_cur, take, rem, prompt_len, p);
         (take > 0).then_some(take)
     }
 
@@ -2787,7 +2799,7 @@ impl<E: Engine> Worker<E> {
             } else {
                 (next - cur).min(seg.len() - i)
             };
-            let take = self.prompt_chunk(cur, take, prompt_len, p);
+            let take = self.prompt_chunk(cur, take, seg.len() - i, prompt_len, p);
             let chunk = &seg[i..i + take];
             let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let resident =
@@ -2929,7 +2941,7 @@ impl<E: Engine> Worker<E> {
             } else {
                 (next - cur).min(seg.len() - i)
             };
-            let take = self.prompt_chunk(cur, take, prompt_len, p);
+            let take = self.prompt_chunk(cur, take, seg.len() - i, prompt_len, p);
             let chunk = &seg[i..i + take];
             let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let is_last = i + take == seg.len();
@@ -7255,6 +7267,36 @@ mod v055_ttft_tests {
             assert_eq!(r.timings.cache_n, 1100);
             assert!(w.cache.snapshot_info().len() <= 12);
         }
+    }
+
+    #[test]
+    fn layer_major_cancel_preserves_checkpoint_and_resumes_on_window_boundary() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let mut w = Worker::new(StubEngine::new(20000, 64, 1, vec![2]), 2);
+        w.engine.layer_windows = Some(Vec::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let p = GenParams {
+            cancel: Some(cancel.clone()),
+            cache_prompt: true,
+            ..greedy()
+        };
+        let ids = vec![10; 16384];
+        let result = w.prefill_chunks(&ids, 0, 2048, ids.len(), (&p, None), &mut |_| {
+            cancel.store(true, Ordering::Relaxed);
+            false
+        });
+        assert!(matches!(result, Err(GenError::Cancelled)));
+        assert_eq!(w.engine.tokens, ids[..8192]);
+        assert_eq!(w.cache.tokens, w.engine.tokens);
+        assert_eq!(w.cache.prompt_len, 8192);
+        cancel.store(false, Ordering::Relaxed);
+        w.prefill_chunks(&ids[8192..], 0, 2048, ids.len(), (&p, None), &mut |_| false)
+            .unwrap();
+        assert_eq!(w.engine.layer_windows.unwrap(), [8192, 16384]);
+        assert_eq!(w.cache.tokens, ids);
     }
 
     #[test]

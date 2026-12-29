@@ -560,6 +560,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_QWEN4_STQ", Kind::Word(&["auto", "on", "off"])),
     ("OXE_QWEN4_STQ_PATH", QWEN4_STQ),
     ("OXE_QWEN4_STQ_SIDECAR", QWEN4_STQ),
+    ("OXE_QWEN4_LAYER_MAJOR", Kind::Word(&["auto", "0", "1"])),
     ("OXE_QWEN4_PROFILE", Kind::Bool01),
     ("OXE_SPIRV_RESIDENT", Kind::Bool01),
     ("OXE_EV_DEPTH", Kind::Bool01),

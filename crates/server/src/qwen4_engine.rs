@@ -3208,6 +3208,16 @@ fn admitted_w4a8(experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>) -> boo
     experts.is_some_and(|e| e.w4a8_mask() != 0)
 }
 
+// Shared suffix for the persisted state and the portable prefix identity.
+// Preserve the existing namespace on hosts using the ordinary schedule.
+fn layer_major_tag(enabled: bool) -> &'static str {
+    if enabled {
+        ":lm=v1"
+    } else {
+        ""
+    }
+}
+
 fn format_qwen4_arith_id(
     npu_mode: Option<&str>,
     gpu_mode: Option<&str>,
@@ -3471,6 +3481,21 @@ fn graph_width(npu: bool, strict_w4a8: bool) -> usize {
     }
 }
 
+// Budget in addition to the resident model. Includes graph arena, FP32
+// residuals, routed output, and deferred MTP history. Fail closed on missing
+// host or cgroup telemetry.
+fn layer_major_rows(remaining: usize, available: Option<u64>) -> Option<usize> {
+    let free = available?.checked_sub(2560 << 20)?;
+    [8192usize, 4096]
+        .into_iter()
+        .find(|&width| {
+            remaining > 2048
+                && (width == 4096 || remaining >= width)
+                && free >= (640 << 20) + width as u64 * (128 << 10)
+        })
+        .map(|width| width.min(remaining))
+}
+
 fn graph_passes(tokens: &[u32], npu: bool, strict_w4a8: bool) -> std::slice::Chunks<'_, u32> {
     tokens.chunks(graph_width(npu, strict_w4a8))
 }
@@ -3517,6 +3542,7 @@ pub struct Qwen4Engine {
     _compute: sched::ComputeReservation,
     // Fields drop in order: ctx first (before experts / npu / gpu / model backing buffers are freed).
     ctx: GraphCtx,
+    layer_major: bool,
     profile_graph: Option<FgOptions>,
     graph_options: FgOptions,
     kv_v_q4: bool,
@@ -4531,6 +4557,21 @@ impl Qwen4Engine {
                 split(threads_prompt)
             ));
         }
+        let layer_major = cfg!(all(
+            feature = "flash-npu",
+            target_os = "linux",
+            target_arch = "aarch64"
+        )) && std::env::var("OXE_QWEN4_LAYER_MAJOR")
+            .is_ok_and(|v| v.trim() == "1")
+            && matches!(effective_npu_mode, Some("auto" | "device"))
+            && experts.as_ref().is_some_and(|e| !e.oxq2h_configured())
+            && !w4a8_moe_active
+            && !profile_graph
+            && dflash2.is_none()
+            && crate::generate::turbo_skip_moe_keep_pct().is_none()
+            && std::env::var("OXE_NPU_CAL_DYN").as_deref() != Ok("1")
+            && std::env::var("OXE_MOE_MULTIWAVE").as_deref() != Ok("0");
+        tag.push_str(layer_major_tag(layer_major));
         if lab {
             eprintln!("qwen4: experimental Metal prompt schedule may change strict outputs");
             tag.push_str(&format!(":m3-seg={segmented}:ladder={budget}"));
@@ -4646,6 +4687,7 @@ impl Qwen4Engine {
             threads_batch,
             logits: vec![0.; qwen4exp::model::N_VOCAB],
             logits_dirty_row: None,
+            layer_major,
             profile_graph: profile_graph.then_some(graph_options),
             graph_options,
             kv_v_q4,
@@ -5164,9 +5206,14 @@ impl Qwen4Engine {
             experts.set_allow_routed_w4a8(self.fast_w4a8);
         }
         let strict_w4a8 = self.w4a8_available() && !self.fast_w4a8;
-        let passes: Vec<&[u32]> = graph_passes(tokens, npu, strict_w4a8).collect();
+        let lm = self.layer_major_chunk(tokens.len()).filter(|_| rank == 0);
+        let passes: Vec<&[u32]> = if let Some(rows) = lm {
+            tokens.chunks(rows).collect()
+        } else {
+            graph_passes(tokens, npu, strict_w4a8).collect()
+        };
         let count = passes.len();
-        let ple_on = self._model.ple_lookahead_enabled();
+        let ple_on = lm.is_none() && self._model.ple_lookahead_enabled();
         let result = passes
             .iter()
             .copied()
@@ -5191,12 +5238,25 @@ impl Qwen4Engine {
                         }
                     }
                 }
-                self.prefill_pass(
+                let layer_pass = lm.is_some() && pass.len() > 2048;
+                let result = self.prefill_pass(
                     pass,
                     quiet || !last,
                     if last { winner.take() } else { None },
                     rank,
-                )?;
+                    layer_pass,
+                );
+                if layer_pass
+                    && result
+                        .as_ref()
+                        .is_err_and(|e| e.0 == qwen4exp::graph::DECODE_ABORTED)
+                {
+                    return Err(EngineError(format!(
+                        "{} Qwen4 prefill",
+                        crate::engine::CANCELLED_MARK
+                    )));
+                }
+                result?;
                 #[cfg(feature = "flash-npu")]
                 if let Some(npu) = &self._npu {
                     npu.check_moe_arithmetic().map_err(EngineError)?;
@@ -5244,6 +5304,7 @@ impl Qwen4Engine {
         quiet: bool,
         mut winner: Option<&mut u32>,
         rank: i32,
+        lm: bool,
     ) -> Result<()> {
         if let Some(d) = &mut self.vdraft {
             d.settle(self.ctx.pos());
@@ -5255,7 +5316,7 @@ impl Qwen4Engine {
         // and flush if any non-contiguous catch-up exists.
         let need_flush = self.mtp.as_ref().is_some_and(|m| {
             m.pending_catchup.as_ref().is_some_and(|(p0, ids, _)| {
-                *p0 + ids.len() != cur_pos || ids.len() >= MTP_CATCHUP_CHUNK
+                *p0 + ids.len() != cur_pos || ids.len() >= MTP_CATCHUP_CHUNK || lm
             })
         });
         if need_flush {
@@ -5267,6 +5328,12 @@ impl Qwen4Engine {
         #[cfg(feature = "flash-npu")]
         let _npu_lease =
             Self::prefill_lease(self._npu.as_deref(), self._experts.as_deref(), ids.len());
+        if lm {
+            eprintln!(
+                "qwen4: layer-major prefill rows={} start={cur_pos}",
+                ids.len()
+            );
+        }
         if let Some(m) = self.mtp.as_mut().filter(|m| m.synced) {
             let pos0 = self.ctx.pos();
             let n = ids.len();
@@ -5283,7 +5350,16 @@ impl Qwen4Engine {
                 self.spec_hbuf.resize(n * h_dim, 0.0);
                 &mut self.spec_hbuf[..]
             };
-            if quiet {
+            if lm {
+                self.ctx
+                    .decode_layer_major(
+                        &ids,
+                        n_threads,
+                        (!quiet).then_some(&mut self.logits),
+                        Some(hidden),
+                    )
+                    .map_err(EngineError)?;
+            } else if quiet {
                 self.ctx
                     .decode_h_quiet(&ids, n_threads, hidden)
                     .map_err(EngineError)?;
@@ -5340,6 +5416,10 @@ impl Qwen4Engine {
                 hh.extend_from_slice(parents);
                 m.pending_h.copy_from_slice(last);
             }
+        } else if lm {
+            self.ctx
+                .decode_layer_major(&ids, n_threads, (!quiet).then_some(&mut self.logits), None)
+                .map_err(EngineError)?;
         } else if quiet {
             self.ctx
                 .decode_quiet(&ids, n_threads)
@@ -9236,7 +9316,8 @@ impl Engine for Qwen4Engine {
         self.prefill_inner(tokens, true, None)
     }
     fn hint_next_prefill_chunk(&mut self, _current_tokens: &[u32], next_tokens: &[u32]) {
-        if !self._model.ple_lookahead_enabled()
+        if self.layer_major
+            || !self._model.ple_lookahead_enabled()
             || next_tokens.is_empty()
             || next_tokens.iter().any(|&t| t as usize >= self.n_vocab())
         {
@@ -9573,6 +9654,29 @@ impl Engine for Qwen4Engine {
     fn hot_position(&self, prefix: &[u32]) -> usize {
         self.hot.nearest(prefix)
     }
+    fn layer_major_chunk(&self, remaining: usize) -> Option<usize> {
+        if !self.layer_major
+            || remaining <= 2048
+            || !self.npu_active()
+            || self.w4a8_available()
+            || self.profile_graph.is_some()
+            || self.dflash2.is_some()
+        {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        let available = crate::cache::meminfo()
+            .1
+            .and_then(crate::cache::launch_available_memory);
+        #[cfg(not(target_os = "linux"))]
+        let available = None;
+        let pending = self._experts.as_ref()?.pending_arena_bytes() as u64;
+        layer_major_rows(
+            remaining,
+            available.and_then(|free| free.checked_sub(pending)),
+        )
+    }
+
     fn turn_ladder_enabled(&self) -> bool {
         self.ladder.budget > 0
             && self.ctx.pos() < 32768
@@ -10481,6 +10585,111 @@ mod tests {
         }
         assert_eq!(horizon_copy_cap(&h, LiveSam, 15), 15);
         assert_eq!(horizon_copy_cap(&h, WorkspaceSam, 15), 7);
+    }
+
+    #[test]
+    fn layer_major_cache_identity_preserves_legacy_keys() {
+        let legacy = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
+        assert_eq!(legacy.clone() + layer_major_tag(false), legacy);
+        assert_ne!(legacy.clone() + layer_major_tag(true), legacy);
+    }
+
+    #[test]
+    fn layer_major_reserves_os_floor_and_rejects_missing_telemetry() {
+        let small = (2560 + 640 + 512) << 20;
+        let large = (2560 + 640 + 1024) << 20;
+        assert_eq!(layer_major_rows(8192, None), None);
+        assert_eq!(layer_major_rows(8192, Some(0)), None);
+        assert_eq!(layer_major_rows(2048, Some(u64::MAX)), None);
+        assert_eq!(layer_major_rows(2049, Some(small)), Some(2049));
+        assert_eq!(layer_major_rows(4112, Some(large)), Some(4096));
+        assert_eq!(layer_major_rows(16384, Some(small - 1)), None);
+        assert_eq!(layer_major_rows(16384, Some(small)), Some(4096));
+        assert_eq!(layer_major_rows(16384, Some(large - 1)), Some(4096));
+        assert_eq!(layer_major_rows(16384, Some(large)), Some(8192));
+    }
+
+    #[cfg(all(feature = "flash-npu", target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "requires native Qwen4 on Hexagon, OXE_MODEL_QWEN4 and OXE_QWEN4_LAYER_MAJOR=1"]
+    fn layer_major_device_parity() {
+        let path = std::env::var_os("OXE_MODEL_QWEN4").unwrap();
+        let tok = tokenizer::Tokenizer::from_gguf(Path::new(&path)).unwrap();
+        let mut engine = Qwen4Engine::open_with_mtp_and_npu(
+            Path::new(&path),
+            17408,
+            6,
+            7,
+            0,
+            &[],
+            Some("device"),
+        )
+        .unwrap();
+        assert!(engine.layer_major && engine.npu_active());
+        let mut matched = 0;
+        let mut max_kl = 0f64;
+        for (n, text) in [
+            (4096, include_str!("service.rs")),
+            (10357, include_str!("generate.rs")),
+            (16384, include_str!("cache.rs")),
+        ] {
+            let mut ids = tok.encode(text, false, false);
+            ids.truncate(n);
+            assert_eq!(ids.len(), n);
+            let mut baseline = Vec::new();
+            let mut wins = Vec::new();
+            let mut kld = 0.;
+            for enabled in [false, true] {
+                engine.reset();
+                engine.layer_major = enabled;
+                let chunk = engine.layer_major_chunk(n).unwrap_or(4096);
+                assert_eq!(engine.layer_major_chunk(n).is_some(), enabled);
+                let mut calls = ids.chunks(chunk);
+                let tail = calls.next_back().unwrap();
+                for c in calls {
+                    engine.prefill_quiet(c).unwrap();
+                }
+                let mut row = engine.prefill(tail).unwrap();
+                for i in 0..128 {
+                    assert!(row.iter().all(|x| x.is_finite()));
+                    let winner = crate::sampling::argmax(row);
+                    if !enabled {
+                        baseline.push(row.to_vec());
+                        wins.push(winner);
+                    } else {
+                        matched += usize::from(wins[i] == winner);
+                        let log_z = |r: &[f32]| {
+                            let m = r.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+                            m + r.iter().map(|&x| (x as f64 - m).exp()).sum::<f64>().ln()
+                        };
+                        let a = &baseline[i];
+                        let za = log_z(a);
+                        let zb = log_z(row);
+                        kld += a
+                            .iter()
+                            .zip(row)
+                            .map(|(&x, &y)| {
+                                let p = x as f64 - za;
+                                p.exp() * (p - (y as f64 - zb))
+                            })
+                            .sum::<f64>();
+                    }
+                    // Teacher force identical history so every KL is conditional
+                    // on the same prefix, even after a failed greedy comparison.
+                    if i < 127 {
+                        row = engine.decode(wins[i]).unwrap();
+                    }
+                }
+            }
+            assert!(kld.is_finite());
+            max_kl = max_kl.max(kld / 128.);
+            eprintln!(
+                "layer-major gate n={n} mean_kl={:.10} cumulative_matched={matched}",
+                kld / 128.
+            );
+        }
+        assert_eq!(matched, 384);
+        assert!(max_kl <= 1e-6);
     }
 
     #[cfg(feature = "flash-npu")]

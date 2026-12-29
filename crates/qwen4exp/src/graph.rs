@@ -523,6 +523,8 @@ kernel_decls! {
     fn fg_step_winners(ctxs: *mut *mut FgCtx, tokens: *const i32, count: c_int, nth: c_int, winners: *mut i32) -> c_int;
     fn fg_step_multi(ctxs: *mut *mut FgCtx, tokens: *const i32, count: c_int, nth: c_int, logits: *mut *mut f32) -> c_int;
     fn fg_decode_argmax(c: *mut FgCtx, token: i32, n_threads: c_int, fallback: *mut f32, winner: *mut i32) -> c_int;
+    fn fg_prefill_layer_major(c: *mut FgCtx, tokens: *const i32, n: c_int, nth: c_int,
+        logits: *mut f32, hidden: *mut f32) -> c_int;
     fn fg_decode(
         c: *mut FgCtx,
         tokens: *const i32,
@@ -2973,6 +2975,51 @@ impl GraphCtx {
             .collect())
     }
 
+    /// Run one admitted single-sequence prompt window. Hidden rows are the
+    /// complete FP32 HC residuals consumed by deferred MTP catch-up.
+    pub fn decode_layer_major(
+        &mut self,
+        tokens: &[i32],
+        n_threads: usize,
+        logits: Option<&mut [f32]>,
+        hidden: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        if !(1..=8192).contains(&tokens.len())
+            || !(1..=64).contains(&n_threads)
+            || logits
+                .as_ref()
+                .is_some_and(|v| v.len() < crate::model::N_VOCAB)
+            || hidden
+                .as_ref()
+                .is_some_and(|v| v.len() / tokens.len() < self.h_dim())
+        {
+            return Err("invalid layer-major prefill extent".into());
+        }
+        self.set_phase_width(usize::MAX);
+        let rollback = self.abort.as_ref().map(|_| self.save_recurrent());
+        // SAFETY: the graph runs synchronously under the exclusive context
+        // borrow. Both optional output extents and C integer bounds are checked.
+        match unsafe {
+            fg_prefill_layer_major(
+                self.c,
+                tokens.as_ptr(),
+                tokens.len() as c_int,
+                n_threads as c_int,
+                logits.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr),
+                hidden.map_or(std::ptr::null_mut(), <[f32]>::as_mut_ptr),
+            )
+        } {
+            0 => Ok(()),
+            -6 => {
+                if let Some((pos, state)) = rollback {
+                    self.restore_recurrent(pos, &state)?;
+                }
+                Err(DECODE_ABORTED.into())
+            }
+            r => Err(format!("fg_prefill_layer_major: {r}")),
+        }
+    }
+
     pub fn decode(
         &mut self,
         tokens: &[i32],
@@ -4441,6 +4488,18 @@ mod s1_tests {
             .enumerate()
         {
             assert_eq!(signature(a), signature(b), "row {i}");
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn layer_major_parity() {
+        unsafe extern "C" {
+            fn fg_selftest_layer_major_parity(nth: i32) -> i32;
+        }
+        for nth in [1, 6] {
+            // SAFETY: the fixture owns all buffers and checks the thread count.
+            assert_eq!(unsafe { fg_selftest_layer_major_parity(nth) }, 0);
         }
     }
 

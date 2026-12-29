@@ -11357,6 +11357,8 @@ struct G {
     std::vector<int> pend_gdn_two_bank; // layer indices using 2-bank zero-copy GDN verify
     struct PConv { ggml_tensor * state; ggml_tensor * input; int64_t cols, ch; };
     std::vector<PConv> pend_conv;
+    // Only the first strip of a fresh layer can start from zero.
+    bool continued = false;
     // Two-microbatch CPU<->HMX pipelining (DeepSeek-style DualPipe overlap across Layers 2..layers-1)
     bool dual_mb = false;
     int64_t n_a = 0, n_b = 0;
@@ -12836,8 +12838,9 @@ struct G {
                             use_two_bank = true;
                             ggml_tensor * ga[6] = {q_p, k_p, v_p, g_p, b_p, state};
                             const int64_t total_out = head_v_dim * num_v_heads * nt * n_seqs;
-                            fg_ctx::GdnOpUd * ud_p = is_verify ? &c.gdn_ud_v[il] : &c.gdn_ud[il];
-                            *ud_p = {&c, il, (uint8_t) (is_verify ? 1 : 0), 0};
+                            fg_ctx::GdnOpUd * ud_p = is_verify ? &c.gdn_ud_v[il] :
+                                continued ? &c.gdn_ud_b[il] : &c.gdn_ud[il];
+                            *ud_p = {&c, il, (uint8_t) (is_verify ? 1 : 0), (uint8_t)continued};
                             result = ggml_custom_4d(ctx0, GGML_TYPE_F32, total_out, 1, 1, 1, ga, 6, fg_gdn_x4_op,
                                                     GGML_N_TASKS_MAX, (void *) ud_p);
                             cb(result, "gdn_x4", il);
@@ -13144,8 +13147,9 @@ struct G {
                 use_two_bank = true;
                 ggml_tensor * ga[6] = {q_conv, k_conv, v_conv, gate, beta, state};
                 const int64_t total_out = head_v_dim * num_v_heads * n_seq_tokens * n_seqs;
-                fg_ctx::GdnOpUd * ud_p = (vmode == 1) ? &c.gdn_ud_v[il] : &c.gdn_ud[il];
-                *ud_p = {&c, il, (uint8_t) (vmode == 1 ? 1 : 0), 0};
+                fg_ctx::GdnOpUd * ud_p = (vmode == 1) ? &c.gdn_ud_v[il] :
+                    continued ? &c.gdn_ud_b[il] : &c.gdn_ud[il];
+                *ud_p = {&c, il, (uint8_t) (vmode == 1 ? 1 : 0), (uint8_t)continued};
                 result = ggml_custom_4d(ctx0, GGML_TYPE_F32, total_out, 1, 1, 1, ga, 6, fg_gdn_x4_op,
                                         GGML_N_TASKS_MAX, (void *) ud_p);
                 cb(result, "gdn_x4", il);
@@ -13555,12 +13559,12 @@ struct G {
         return npu_fits(T, K, R);
     }
 
-    NpuAsyncOp launch_mm_full(ggml_tensor * w, ggml_tensor * x, const char * name, int il) {
+    NpuAsyncOp launch_mm_full(ggml_tensor * w, ggml_tensor * x, const char * name, int il, bool full_hmx = true) {
         if (can_npu_dense(w, x)) {
             ggml_tensor * la[2] = {w, x};
             ggml_tensor * tok = ggml_custom_4d(ctx0, GGML_TYPE_F32, 1, 1, 1, 1, la, 2,
                                                npu_mm_launch_op, GGML_N_TASKS_MAX, &c);
-            ((int32_t *) tok->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = 1; // full_hmx = true
+            ((int32_t *) tok->op_params)[GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1] = full_hmx;
             cb(tok, name, il);
             ggml_build_forward_expand(gf, tok);
             return {true, false, w, nullptr, x, tok, nullptr};
@@ -14404,8 +14408,8 @@ struct G {
             use_two_bank = true;
             ggml_tensor * ga[6] = {q_conv, k_conv, v_conv, gate, beta, state};
             const int64_t total_out = head_v_dim * num_v_heads * n_seq_tokens * n_seqs;
-            fg_ctx::GdnOpUd * ud_p = s.is_second ? &c.gdn_ud_b[il] : &c.gdn_ud[il];
-            *ud_p = {&c, il, 0, (uint8_t) (s.is_second ? 1 : 0)};
+            fg_ctx::GdnOpUd * ud_p = (continued || s.is_second) ? &c.gdn_ud_b[il] : &c.gdn_ud[il];
+            *ud_p = {&c, il, 0, (uint8_t)(continued || s.is_second)};
             result = ggml_custom_4d(ctx0, GGML_TYPE_F32, total_out, 1, 1, 1, ga, 6, fg_gdn_x4_op,
                                     GGML_N_TASKS_MAX, (void *) ud_p);
             cb(result, "gdn_x4", il);
@@ -14451,7 +14455,8 @@ struct G {
         ggml_tensor * res, const MicroSlice & s, int il,
         ggml_tensor ** out_cur_opt = nullptr, ggml_tensor ** out_inj_opt = nullptr,
         PreHcNorm * next_hc_out = nullptr, ggml_tensor * next_w_norm = nullptr,
-        ggml_tensor * next_w_inject = nullptr, int next_il = -1) {
+        ggml_tensor * next_w_inject = nullptr, int next_il = -1,
+        bool dual_projection = false) {
         const Layer & L = m.layers[il];
         const int64_t hc_dim = HC * m.shape.embedding;
         ggml_tensor * xn = nullptr;
@@ -14529,7 +14534,9 @@ struct G {
             }
             auto [qkv_mixed, z] = wait_qkv_gate_full(qg_op, s.nt, il);
             ggml_tensor * final_out = build_gdn_cpu_slice(qkv_mixed, z, beta, gate, s, il);
-            attn_out = mm(L.ssm_out, final_out);
+            attn_out = dual_projection
+                ? wait_mm_full(launch_mm_full(L.ssm_out, final_out, "npu_ssm_out_launch", il), "linear_attn_out", il)
+                : mm(L.ssm_out, final_out);
             cb(attn_out, "linear_attn_out", il);
         } else {
             int sections[4] = {11, 11, 10, 0};
@@ -14577,7 +14584,9 @@ struct G {
             } else {
                 gated = build_mul_sigmoid(kqv, gate);
             }
-            attn_out = mm(L.wo, gated);
+            attn_out = dual_projection
+                ? wait_mm_full(launch_mm_full(L.wo, gated, "npu_wo_launch", il), "attn_output", il)
+                : mm(L.wo, gated);
             cb(attn_out, "attn_output", il);
         }
         if (out_cur_opt && out_inj_opt) {
@@ -15168,7 +15177,7 @@ struct G {
         }
     }
 
-    ggml_tensor * build(G ** slots = nullptr) {
+    ggml_tensor * build_ple_input() {
         // inputs (created in the order llama creates them; inputs carry no arithmetic)
         // PLE input (build_inp_ple)
         ple_rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, PLE_HEADS * n_tokens);
@@ -15197,6 +15206,11 @@ struct G {
             cb(ple_emb, "ple_embd", -1);
             ggml_build_forward_expand(gf, ple_emb);
         }
+        return ple_emb;
+    }
+
+    ggml_tensor * build(G ** slots = nullptr) {
+        ggml_tensor * ple_emb = build_ple_input();
         // token embeddings (build_inp_embd; the token path)
         inp_tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
         ggml_set_name(inp_tokens, "inp_tokens");
@@ -18840,6 +18854,254 @@ static void fg_multi_inputs(G & g, unsigned pos) {
     }
 }
 
+// One graph per layer. Only the FP32 residual crosses graph lifetimes. The
+// caller may lend us its MTP history buffer, including every final-layer row.
+static int layer_major_pass(fg_ctx & c, const int32_t * tokens, int nt, int nth,
+                            float * logits, float * hidden, int strip) {
+    auto & m = *c.m;
+    const uint32_t base = (uint32_t)c.toks.size();
+    const size_t width = (size_t)m.shape.embedding * HC;
+    constexpr size_t nodes = 4096;
+    const size_t bytes = ggml_tensor_overhead() * nodes * 2 + ggml_graph_overhead_custom(nodes, false);
+    std::unique_ptr<uint8_t[]> meta(new (std::nothrow) uint8_t[bytes]);
+    std::unique_ptr<float[]> scratch(hidden ? nullptr : new (std::nothrow) float[width * nt]);
+    float * res = hidden ? hidden : scratch.get();
+    // Flat staging avoids copying the accumulated prefix at every concat.
+    std::unique_ptr<float[]> ffn(new (std::nothrow) float[width / HC * nt]);
+    if (!meta || !res || !ffn) return -2;
+
+    c.finish_recurrent();
+    c.pend.rewind_ok = false;
+    c.pend.committed = 0;
+    c.lane_drop_enabled = c.lane_drop_armed = 0;
+    c.fused_am.active = c.tree.active = c.ple_prelaunched = false;
+    if (c.qwen4_attn) c.qwen4_attn->tree_active = false;
+    c.active_lanes.store(nt, std::memory_order_relaxed);
+    c.skipped_head = 0;
+    c.attn_gate = 0;
+    c.bind_active_lanes = false;
+    c.toks.insert(c.toks.end(), tokens, tokens + nt);
+    c.allow_fast_decode = false;
+    // A partial layer cannot be resumed at a token boundary. Require the
+    // ordinary snapshot restore or reset before accepting another decode.
+    struct Pass {
+        fg_ctx & c;
+        uint32_t base;
+        const unsigned char * abort;
+        bool done = false;
+        ~Pass() {
+            fg_ctx_set_abort(&c, abort);
+            c.allow_fast_decode = true;
+            if (!done) {
+                c.toks.resize(base);
+                c.rs_dirty = true;
+            }
+        }
+    } pass{c, base, c.abort_flag};
+    // A cancellation between a launch and its wait would strand the
+    // single async slot. Poll only after a whole layer has drained.
+    fg_ctx_set_abort(&c, nullptr);
+    ggml_backend_cpu_set_n_threads(c.backend, nth);
+
+    for (int il = 0; il < m.shape.layers; ++il) {
+        if (fg_cancelled(pass.abort)) return -6;
+        const auto & L = m.layers[il];
+        const bool last = il + 1 == m.shape.layers;
+        c.fuse_bars.clear();
+        c.cur_bars = &c.fuse_bars;
+        auto * ctx = ggml_init({bytes, meta.get(), true});
+        if (!ctx) return -2;
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> guard(ctx, ggml_free);
+        auto * gf = ggml_new_graph_custom(ctx, nodes, false);
+        const int64_t e = m.shape.embedding;
+        auto * hc = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, e, HC, nt);
+        hc->data = res;
+        struct Strip {
+            int off;
+            std::unique_ptr<G> graph;
+            ggml_tensor * dst;
+            ggml_tensor * inject = nullptr;
+            ggml_tensor * shared = nullptr;
+            ggml_tensor * gate = nullptr;
+        };
+        std::vector<Strip> strips;
+        auto * all_x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, e, nt);
+        all_x->data = ffn.get();
+        ggml_tensor * output = nullptr;
+        for (int off = 0; off < nt;) {
+            const int window = std::min(strip, nt - off);
+            const int a = (window / 2) & ~31;
+            const bool dual = il > PLE_LAYER && c.dual_microbatch && window >= 128 &&
+                              a >= c.npu_min_tokens && window - a >= c.npu_min_tokens;
+            for (int part = 0; part < (dual ? 2 : 1); ++part) {
+                const int n = dual ? (part ? window - a : a) : window;
+                const uint32_t pos = base + off, cells = pos + n;
+                const uint32_t kv = std::min(c.n_ctx, GGML_PAD(cells, 256u));
+                const uint32_t pools = kpool_pad(cells / KPOOL);
+                const uint32_t top = std::min<uint32_t>(pools, IDX_TOP_K / KPOOL);
+                const uint32_t count = std::max<uint32_t>(1, cells / KPOOL - pos / KPOOL);
+                auto * dst = ggml_view_3d(ctx, hc, e, HC, n, hc->nb[1], hc->nb[2], off * hc->nb[2]);
+                strips.push_back({off, std::unique_ptr<G>(new G{m, c, ctx, gf, n, 1, kv, pools,
+                                  count, uint32_t(KPOOL * top + KPOOL - 1)}), dst});
+                auto & s = strips.back();
+                auto & g = *s.graph;
+                g.continued = off != 0;
+                g.rs_z = c.fresh && !off ? 0 : -1;
+                g.skip_index_q = fg_qsa_skip_iq_enabled() && cells / KPOOL <= top;
+                g.build_state_inputs();
+                auto * r = dst;
+                if (!il) {
+                    g.inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+                    ggml_set_input(g.inp_tokens);
+                    auto * x = g.build_tok_embd(g.inp_tokens);
+                    r = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, x, e, 1, n), e, HC, n, 1);
+                } else if (il == PLE_LAYER) {
+                    r = g.build_ple(g.build_ple_input(), r, il, nullptr);
+                }
+                const bool final_row = last && !hidden && logits && off + n == nt;
+                ggml_tensor * last_out = nullptr;
+                ggml_tensor * last_inject = nullptr;
+                if (dual) {
+                    G::MicroSlice slice{n, part != 0, 0, g.inp_pos, g.k_idxs, g.v_idxs, g.idx_k_idxs,
+                        g.pool_mask, g.tail_idxs, g.new_pool_idxs, g.new_pool_flat, g.new_pool_rep,
+                        g.new_pool_pos, count, g.skip_index_q};
+                    // DualPipe's prologue A and final logits-only B use the
+                    // synchronous hybrid projection. All other slices run
+                    // their output projection entirely on HMX.
+                    const bool full_projection = !(il == PLE_LAYER + 1 && !part)
+                                              && !(last && part && !hidden);
+                    r = g.build_single_slice_attn(r, slice, il, final_row ? &last_out : nullptr,
+                            final_row ? &last_inject : nullptr, nullptr, nullptr, nullptr, -1, full_projection);
+                } else {
+                    auto mix = g.build_hc_mix(r, L.hc_attn_norm, L.hc_attn_down,
+                                              L.hc_attn_up, L.hc_attn_inject, il, true);
+                    auto * attn = is_recr(il) ? g.build_layer_attn_linear(mix.cur, il)
+                                              : g.build_layer_attn(mix.cur, il);
+                    if (final_row) {
+                        last_out = attn;
+                        last_inject = mix.inject;
+                    } else {
+                        r = g.build_hc_combine(r, attn, mix.inject, il);
+                    }
+                }
+                if (final_row) {
+                    // Match the ordinary logits-only graph's width-one HC post.
+                    dst = ggml_view_3d(ctx, hc, e, HC, 1, hc->nb[1], hc->nb[2], (nt - 1) * hc->nb[2]);
+                    r = g.build_hc_combine(dst, ggml_cont(ctx, g.column(last_out, n-1)),
+                                            ggml_cont(ctx, g.column(last_inject, n-1)), il);
+                }
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, r, dst));
+                off += n;
+                if (last && !hidden) continue;
+                // Async dense calls are always bounded by this strip. Only
+                // the routed experts below receive the entire FFN window.
+                auto mix = g.build_hc_mix(dst, L.hc_ffn_norm, L.hc_ffn_down,
+                                          L.hc_ffn_up, L.hc_ffn_inject, il);
+                s.inject = mix.inject;
+                auto chain = dual && !(last && part) ? g.launch_shexp_chain_full(L, mix.cur, il) : G::NpuShexpChainOp{};
+                auto gu = chain.launched ? G::NpuAsyncOp{} : g.launch_shexp_gu_full(L, mix.cur, il);
+                s.gate = g.build_sigmoid(g.mm(L.ffn_gate_inp_shexp, mix.cur));
+                ggml_build_forward_expand(gf, s.gate);
+                if (chain.launched) {
+                    s.shared = g.wait_shexp_chain_full(chain, n, il);
+                } else {
+                    auto * act = g.wait_shexp_gu_full(gu, n, il);
+                    // A synchronous mm would change the CPU/HMX cutoff.
+                    auto down = g.launch_mm_full(L.ffn_down_shexp, act, "npu_shexp_dn_launch", il, dual);
+                    s.shared = g.wait_mm_full(down, "ffn_shexp", il);
+                }
+                ggml_build_forward_expand(gf, s.shared);
+                auto * dest = ggml_view_2d(ctx, all_x, e, n, all_x->nb[1], s.off * all_x->nb[1]);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx, mix.cur, dest));
+            }
+        }
+        G full{m, c, ctx, gf, nt, 1, 0, 0, 0, 0};
+        if (!last || hidden) {
+            // Retain router-slot summation order. A 4096-row FFN window
+            // bounds the temporary FP32 expert tensor at 256 MiB. Both
+            // windows consume this layer before the next layer can evict it.
+            constexpr int ffn_rows = 4096;
+            for (int start = 0; start < nt; start += ffn_rows) {
+                const int rows = std::min(ffn_rows, nt - start);
+                auto * cur = ggml_view_2d(ctx, all_x, e, rows, all_x->nb[1], start * all_x->nb[1]);
+                auto [sel, weights] = full.build_router_slice(cur, rows, il);
+                auto * x = ggml_reshape_3d(ctx, cur, e, 1, rows);
+                auto * experts = full.build_moe_sync_slice(x, sel, rows, il);
+                auto * routed = full.build_moe_combine_slice(experts, weights, rows, il);
+                ggml_build_forward_expand(gf, routed);
+                for (auto & s : strips) {
+                    if (s.off < start || s.off >= start + rows) continue;
+                    auto * y = ggml_view_2d(ctx, routed, e, s.graph->n_tokens, routed->nb[1],
+                                            (s.off - start) * routed->nb[1]);
+                    auto * post = s.graph->build_hc_combine_ffn(s.dst, y, s.shared, s.gate, s.inject, il);
+                    ggml_build_forward_expand(gf, ggml_cpy(ctx, post, s.dst));
+                }
+            }
+        }
+        if (last && logits) {
+            auto * row = ggml_view_3d(ctx, hc, e, HC, 1, hc->nb[1], hc->nb[2], (nt - 1) * hc->nb[2]);
+            full.n_tokens = 1;
+            if (!hidden) {
+                auto mix = full.build_hc_mix(row, L.hc_ffn_norm, L.hc_ffn_down,
+                                             L.hc_ffn_up, L.hc_ffn_inject, il);
+                row = full.build_hc_combine(row, full.build_layer_ffn(mix.cur, il), mix.inject, il);
+            }
+            auto head = full.build_hc_mix(row, m.hc_head_norm, m.hc_head_down, m.hc_head_up, nullptr, -1);
+            output = full.expand_head(full.mm(m.output, head.cur));
+            ggml_build_forward_expand(gf, output);
+            ggml_set_output(output);
+        }
+        if (!ggml_gallocr_alloc_graph(c.galloc, gf)) return -2;
+        for (auto & s : strips) {
+            auto & g = *s.graph;
+            fg_multi_inputs(g, base + s.off);
+            if (!il) std::copy_n(tokens + s.off, g.n_tokens, (int32_t *)g.inp_tokens->data);
+            if (il == PLE_LAYER)
+                fg_compute_ple_rows(m, c, tokens + s.off, g.n_tokens, base + s.off, false,
+                                    (int32_t *)g.ple_rows->data);
+        }
+        bool executed = false;
+        if (fg_prefill_ex_run_enabled() && !c.force_ggml_compute) {
+            auto * previous = c.cur_dc;
+            c.cur_dc = &c.prefill_ex;
+            ex_build(&c, gf, nth);
+            executed = c.prefill_ex.ex_ok;
+            const bool ok = !executed || ex_run(&c, gf);
+            c.cur_dc = previous;
+            if (!ok) return -3;
+        }
+        if (!executed && ggml_backend_graph_compute(c.backend, gf) != GGML_STATUS_SUCCESS) return -3;
+        if (c.npu_failed) return -3;
+        if (fg_cancelled(pass.abort)) return -6;
+        if (output) std::memcpy(logits, output->data, N_VOCAB * sizeof(float));
+    }
+    c.fresh = false;
+    pass.done = true;
+    return 0;
+}
+
+int fg_prefill_layer_major(fg_ctx * c, const int32_t * tokens, int nt, int nth,
+                           float * logits, float * hidden) {
+    if (!c || !tokens || nt < 1 || nt > 8192 || nth < 1 ||
+        c->toks.size() + size_t(nt) > c->n_ctx) return -1;
+    if (c->restore_failed || c->rs_dirty) return -7;
+    if (c->pend.active) return -4;
+    if (fg_cancelled(c->abort_flag)) return -6;
+    if (nt <= 2048 || !c->npu_mm_fn || !c->expert_fn || c->npu_failed || c->trace ||
+        c->opts.profile || c->dflash_taps.active || c->m->shape.layers != 40) {
+        for (int i = 0; i < nt; i += 2048) {
+            const int n = std::min(2048, nt - i);
+            fg_ext ext{2, nullptr, hidden ? hidden + i * HC * c->m->shape.embedding : nullptr,
+                       nullptr, nullptr};
+            const int rc = fg_decode_impl(c, tokens + i, n, nth, i+n == nt ? logits : nullptr,
+                                          nullptr, hidden ? &ext : nullptr);
+            if (rc) return rc;
+        }
+        return 0;
+    }
+    return layer_major_pass(*c, tokens, nt, nth, logits, hidden, 2048);
+}
+
 #if defined(__linux__)
 // Called only after the strict multi-chat checks, under the engine lock.
 // The recurrent bank, raw index ring and partial four-token pool stay private.
@@ -20832,7 +21094,7 @@ int fg_selftest_fuse_barrier(void) {
 //   - Pass 2 (vmode=0, non-fresh p0=131 [p0%4==3], nt=137 -> n_a=64, n_b=73): logits + argmax + states
 //   - Pass 3 (vmode=0, non-fresh p0=268, nt=161 -> n_a=64, n_b=97, total 429 > 256): logits + argmax
 static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse = 63,
-                           fg_ex_pool_run_fn pool = nullptr, void * pool_ud = nullptr) {
+                           fg_ex_pool_run_fn pool = nullptr, void * pool_ud = nullptr, bool layer_major = false) {
     if (nth < 1) nth = 1;
     // Synthetic 8-layer Qwen4-shaped model: L0 GDN, L1 GDN+PLE, L2 GDN, L3 QSA, L4-6 GDN, L7 QSA.
     constexpr ModelShape S{64, 8, 4, 16, 4, 64, 16, 16, 262144};
@@ -21542,6 +21804,35 @@ static int synthetic_graph(int nth, float * solo, float * packed, int multi_fuse
     bool ok = true;
     std::vector<float> logits_ref((size_t) N_VOCAB), logits_dual((size_t) N_VOCAB);
 
+    if (layer_major) {
+        fg_ctx_set_dual_microbatch(ctx_ref, 1);
+        // Two unequal strips, then a continuation from an unaligned pool tail.
+        for (bool all : {true, false}) {
+            constexpr int step = 131, total = step + 128;
+            std::vector<int32_t> ids(total);
+            for (int i = 0; i < total; ++i) ids[i] = (i * 37 + 11) % VOC_TOK;
+            std::vector<float> h0(total * HC_DIM), h1(total * HC_DIM);
+            for (int i = 0; i < total; i += step) {
+                int n = std::min(step, total - i);
+                fg_ext ext{2, nullptr, h0.data() + i * HC_DIM, nullptr, nullptr};
+                ok &= !fg_decode_impl(ctx_ref, ids.data()+i, n, nth,
+                    i+n == total ? logits_ref.data() : nullptr, nullptr, all ? &ext : nullptr);
+            }
+            ok &= !layer_major_pass(*ctx_dual, ids.data(), total, nth, logits_dual.data(),
+                                    all ? h1.data() : nullptr, step);
+            double dh = max_diff_f32(h0.data(), h1.data(), h0.size());
+            double dl = max_diff_f32(logits_ref.data(), logits_dual.data(), N_VOCAB);
+            ok &= dh == 0 && dl == 0 && check_states("layer-major") &&
+                  !npu_dual.protocol_err && !npu_dual.dense_in_flight && !npu_dual.moe_in_flight;
+            if (!ok) std::fprintf(stderr, "layer-major all=%d dh=%.6g dl=%.6g\n", all, dh, dl);
+        }
+        fg_ctx_free(ctx_ref);
+        fg_ctx_free(ctx_dual);
+        fg_ctx_free(ctx_chain);
+        fg_model_free(m);
+        return ok ? 0 : 1;
+    }
+
     // Pass 1: fresh p0=0, nt=131 (n_a=64, n_b=67), vmode=2 (checks ALL 131 rows of h_all + logits + argmax + states!)
     {
         constexpr int NT1 = 131;
@@ -22197,6 +22488,10 @@ int fg_selftest_adaptive_threads(fg_ex_pool_run_fn fn, void * pool_ud) {
     if (!fn) return -1;
     const int rc = synthetic_graph(4, nullptr, nullptr, 63, fn, pool_ud);
     return rc ? rc : synthetic_graph(2, nullptr, nullptr, 63, fn, pool_ud);
+}
+
+extern "C" int fg_selftest_layer_major_parity(int nth) {
+    return synthetic_graph(nth, nullptr, nullptr, 63, nullptr, nullptr, true);
 }
 
 int fg_selftest_dual_microbatch(int nth) { return synthetic_graph(nth, nullptr, nullptr); }

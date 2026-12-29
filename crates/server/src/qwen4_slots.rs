@@ -1044,7 +1044,8 @@ mod continuous {
         fn chat_prefill_fits(&self, prompt: usize, step: usize) -> bool {
             // A large cold Metal submission can cross the worker's normal
             // cancellation grid. Keep that schedule on the resident path.
-            (!self.use_metal_steps() || prompt <= step)
+            self.layer_major_chunk(prompt).is_none()
+                && (!self.use_metal_steps() || prompt <= step)
                 && prompt.min(step).min(self.chat_pass_width()) <= MAX_JOIN_ROWS
         }
 
