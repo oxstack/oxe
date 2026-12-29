@@ -170,3 +170,27 @@ fn live_check_uses_installed_origin() {
     probe.join().unwrap();
     run(home.path(), &["codex", "--check", "--live"], false);
 }
+
+#[test]
+fn codex_mcp_only_preserves_chat_configuration() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let path = home.join(".codex/config.toml");
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let original = "model='kept'\nmodel_provider='other'\n[model_providers.other]\nname='other'\n";
+    fs::write(&path, original).unwrap();
+    for conflict in ["--no-mcp", "--no-fast"] {
+        run(home, &["codex", "--mcp-only", conflict], false);
+    }
+    run(home, &["codex", "--mcp-only", "--apply", "--dry-run"], true);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    run(home, &["codex", "--mcp-only", "--apply", "--check"], true);
+    let text = fs::read_to_string(&path).unwrap();
+    let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+    assert_eq!(doc["model"].as_str(), Some("kept"));
+    assert_eq!(doc["model_provider"].as_str(), Some("other"));
+    assert!(doc["model_providers"].get("oxe").is_none());
+    assert_eq!(doc["mcp_servers"]["oxe"]["command"].as_str(), Some("oxe"));
+    run(home, &["codex", "--uninstall"], true);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+}

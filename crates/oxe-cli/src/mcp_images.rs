@@ -24,29 +24,37 @@ pub(super) fn prompt(params: &Value) -> Option<Value> {
 pub(super) fn definitions() -> [Value; 6] {
     let string = json!({"type":"string","minLength":1});
     let refs = json!({"type":"array","items":string,"minItems":1,"maxItems":4});
-    let mut props = json!({"model":string,"prompt":string,"size":string,"seed":{"type":"integer","minimum":0},"caption":string});
+    let mut props = json!({"model":string,"prompt":string,"size":string,"seed":{"type":"integer","minimum":0},
+        "caption":{"type":["string","object"],"description":"Ordered Ideogram caption, as JSON or a JSON string. May replace prompt."},
+        "fallback_prompt":string,"prompt_seed":{"type":"integer","minimum":0},"magic_prompt_strict":{"type":"boolean"}});
+
     let mut magic = props.clone();
     magic["images"] = refs.clone();
-    props["output"] = json!({"type":"string","description":"New PNG filename in the workspace, no path separators"});
+    props["output"] = json!({"type":"string","description":"Relative workspace path such as renders/poster.png or renders/photo.jpg"});
     props["steps"] = json!({"type":"integer","minimum":1,"maximum":32});
     props["stream"] = json!({"type":"boolean","description":"Send step previews through notifications/oxe/image_preview"});
     props["preview"] = json!({"type":"boolean","default":true});
     props["magic_prompt"] = json!({"type":"string","enum":["off","auto","on"]});
     props["quality"] =
         json!({"type":"string","enum":["auto","standard","low","medium","high","hd"]});
-    let required = &["model", "prompt", "output"];
+    props["n"] = json!({"type":"integer","minimum":1,"maximum":4});
+    props["partial_images"] = json!({"type":"integer","minimum":0,"maximum":3});
+    props["overwrite"] = json!({"type":"boolean","default":false});
+    props["output_format"] = json!({"type":"string","enum":["png","jpeg"]});
+    let required = &["model", "output"];
     let generate = tool(
         "oxe_generate_image",
-        "Choose an installed image route. Quote exact lettering and specify layout. Save to a new workspace PNG and inspect the inline preview before editing.",
+        "Choose an installed image route. Quote exact lettering and specify layout. Save to a workspace image and inspect the inline preview before editing.",
         props.clone(), required,
     );
     props["image"] = string.clone();
     props["images"] = refs;
     props["mask"] = string;
+    props["mask_mode"] = json!({"type":"string","enum":["alpha","luma"],"description":"Alpha (default): transparent edits, opaque keeps. Luma: white edits, black keeps. Use PNG output."});
     props["snapback"] = json!({"type":"boolean"});
     let mut edit = tool(
         "oxe_edit_image",
-        "Use a workspace PNG or JPEG as image 1 (canvas), then number up to three references by role. Request one focused change, preserve other details, save to a new PNG and compare previews.",
+        "Use a workspace PNG or JPEG as image 1 (canvas), then number up to three references by role. Request one focused change, preserve other details, save to a workspace image and compare previews.",
         props, required,
     );
     edit["inputSchema"]["oneOf"] = json!([{"required":["image"]},{"required":["images"]}]);
@@ -58,7 +66,7 @@ pub(super) fn definitions() -> [Value; 6] {
         .as_array_mut()
         .unwrap()
         .push(json!("mask"));
-    [
+    let mut tools = [
         alias,
         paint,
         tool(
@@ -73,29 +81,91 @@ pub(super) fn definitions() -> [Value; 6] {
             "oxe_magic_prompt",
             "Expand a brief or verify a structured caption without diffusion.",
             magic,
-            &["model", "prompt"],
+            &["model"],
         ),
-    ]
+    ];
+    for t in &mut tools {
+        if t["inputSchema"]["properties"].get("caption").is_some() {
+            t["inputSchema"]["anyOf"] = json!([{"required":["prompt"]},{"required":["caption"]}]);
+        }
+    }
+    tools
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Args {
-    model: String,
-    prompt: String,
-    output: Option<String>,
-    size: Option<String>,
-    seed: Option<u64>,
-    steps: Option<u8>,
-    magic_prompt: Option<String>,
-    quality: Option<String>,
-    caption: Option<String>,
-    preview: Option<bool>,
-    stream: Option<bool>,
-    image: Option<String>,
-    images: Option<Vec<String>>,
-    mask: Option<String>,
-    snapback: Option<bool>,
+pub(super) fn timeout() -> Result<Duration> {
+    let seconds = std::env::var("OXE_MCP_IMAGE_TIMEOUT_SECS").unwrap_or_else(|_| "1800".into());
+    seconds
+        .parse::<u64>()
+        .ok()
+        .filter(|s| (1..=86400).contains(s))
+        .map(Duration::from_secs)
+        .ok_or_else(|| "OXE_MCP_IMAGE_TIMEOUT_SECS must be 1..86400".into())
+}
+
+pub(super) enum Event<'a> {
+    Preview(&'a str),
+    Progress(String),
+}
+
+struct Destination {
+    name: String,
+    dir: std::fs::File,
+    leaf: String,
+    overwrite: bool,
+}
+impl Destination {
+    fn new(name: String, jpeg: bool, overwrite: bool) -> Result<Self> {
+        use nix::{errno::Errno, fcntl::AtFlags, sys::stat::fstatat};
+        let (dir, leaf) = workspace(&name, if jpeg { &["jpg", "jpeg"] } else { &["png"] }, true)
+            .map_err(|e| format!("output: {e}"))?;
+        match fstatat(&dir, leaf.as_str(), AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Err(Errno::ENOENT)=>{},
+            Ok(info) if overwrite && (info.st_mode & nix::libc::S_IFMT)==nix::libc::S_IFREG=>{},
+            Ok(_)=> {
+                return Err(format!("output {name} exists. Choose a new output filename or set overwrite for a regular file"))
+            }
+            Err(e)=>return Err(format!("output: {e}")),
+        }
+        Ok(Self {
+            name,
+            dir,
+            leaf,
+            overwrite,
+        })
+    }
+
+    fn publish(&self, tmp: tempfile::NamedTempFile) -> Result<()> {
+        use nix::fcntl::{renameat, AtFlags, AT_FDCWD};
+        if self.overwrite {
+            renameat(AT_FDCWD, tmp.path(), &self.dir, self.leaf.as_str())
+        } else {
+            // Atomic no-clobber even if the file appeared during inference.
+            nix::unistd::linkat(
+                AT_FDCWD,
+                tmp.path(),
+                &self.dir,
+                self.leaf.as_str(),
+                AtFlags::empty(),
+            )
+        }
+        .map_err(|e| format!("output {}: {e}", self.name))
+    }
+}
+
+fn destinations(out: &str, n: usize, jpeg: bool, overwrite: bool) -> Result<Vec<Destination>> {
+    let (stem, ext) = out
+        .rsplit_once('.')
+        .ok_or("output requires a .png or .jpeg extension")?;
+    (1..=n)
+        .map(|i| {
+            let name = if i == 1 {
+                out.to_owned()
+            } else {
+                format!("{stem}_{i}.{ext}")
+            };
+            Destination::new(name, jpeg, overwrite)
+        })
+        .collect()
 }
 
 fn result(data: Value) -> Value {
@@ -136,43 +206,31 @@ pub(super) fn call(
     server: &Server,
     name: &str,
     args: &Value,
-    notify: &mut dyn FnMut(&str) -> Result<()>,
+    progress: bool,
+    notify: &mut dyn FnMut(Event<'_>) -> Result<()>,
 ) -> Result<Value> {
     if name == "oxe_list_image_models" {
         return image_models(server);
     }
-    let a: Args = serde_json::from_value(args.clone()).map_err(|_| "invalid image arguments")?;
-    if a.steps.is_some_and(|v| !(1..=32).contains(&v))
-        || !matches!(
-            a.magic_prompt.as_deref(),
-            None | Some("auto" | "on" | "off")
-        )
-        || !matches!(
-            a.quality.as_deref(),
-            None | Some("auto" | "standard" | "low" | "medium" | "high" | "hd")
-        )
-    {
-        return Err("invalid generation options".into());
+    if args.get("prompt").is_none() && args.get("caption").is_none() {
+        return Err("provide a prompt or a structured caption".into());
     }
     let magic = name == "oxe_magic_prompt";
-    if name == "inpaint" && a.mask.is_none() {
-        return Err("inpaint requires a PNG mask".into());
-    }
-    let files = match (a.image, a.images) {
-        (None, None) if !matches!(name, "oxe_edit_image" | "edit_image" | "inpaint") => vec![],
-        (Some(f), None) => vec![f],
-        (None, Some(v)) if (1..=4).contains(&v.len()) => v,
+    let files: Vec<String> = match (args["image"].as_str(), args["images"].as_array()) {
+        (None, None) if magic || name == "oxe_generate_image" => vec![],
+        (Some(f), None) => vec![f.to_owned()],
+        (None, Some(v)) if (1..=4).contains(&v.len()) => {
+            v.iter().map(|s| s.as_str().unwrap().to_owned()).collect()
+        }
         _ => return Err("choose exactly one image or 1..4 images".into()),
     };
-    if let Some(out) = &a.output {
-        new_output(out, "png")?
+    let mut body = args.clone();
+    for key in ["output", "images", "image", "preview", "overwrite", "mask"] {
+        body.as_object_mut().unwrap().remove(key);
     }
-    let mut body = json!({
-        "model":a.model,"prompt":a.prompt,"size":a.size,"seed":a.seed,"steps":a.steps,
-        "quality":a.quality,"caption":a.caption,"snapback":a.snapback,
-        "magic_prompt":a.magic_prompt.as_deref().unwrap_or(if magic{"on"}else{"off"})
-    });
-    body.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+    if magic {
+        body["magic_prompt"] = json!("on");
+    }
     let mut remaining = 20 << 20;
     if !files.is_empty() {
         body["image"] = json!(files
@@ -180,8 +238,8 @@ pub(super) fn call(
             .map(|f| reference(f, &mut remaining, false))
             .collect::<Result<Vec<_>>>()?)
     }
-    if let Some(mask) = a.mask {
-        body["mask"] = json!(mask_png(&mask)?)
+    if let Some(mask) = args["mask"].as_str() {
+        body["mask"] = json!(mask_png(mask)?)
     }
     if magic {
         let path = if files.is_empty() {
@@ -199,16 +257,30 @@ pub(super) fn call(
     } else {
         "images/edits"
     };
-    let out = a.output.ok_or("missing output")?;
-    let bytes = if a.stream == Some(true) {
+    let jpeg = args["output_format"] == "jpeg";
+    let n = args["n"].as_u64().unwrap_or(1) as usize;
+    let outputs = destinations(
+        args["output"].as_str().ok_or("missing output")?,
+        n,
+        jpeg,
+        args["overwrite"] == true,
+    )?;
+    let stream = args["stream"] == true;
+    let partials = args["partial_images"]
+        .as_u64()
+        .unwrap_or(if stream { 1 } else { 0 });
+    let limit = (n as u64 * 80 + 20) << 20;
+    let bytes = if stream || progress || partials > 0 {
         body["stream"] = json!(true);
-        body["partial_images"] = json!(3);
+        body["partial_images"] = json!(partials);
+        body["oxe_progress"] = json!(progress);
         let mut req = server.http.post(format!("{}/v1/{path}", server.base));
         if let Some(key) = &server.bearer {
             req = req.header("Authorization", key.as_str());
         }
         let response = req
             .config()
+            .timeout_global(Some(timeout()?))
             .http_status_as_error(false)
             .build()
             .content_type("application/json")
@@ -224,42 +296,14 @@ pub(super) fn call(
             response
                 .into_body()
                 .into_with_config()
-                .limit(96 << 20)
+                .limit(limit)
                 .reader(),
         );
         read_events(&mut reader, notify)?
     } else {
-        server.post(path, body, 96 << 20)?
+        server.post(path, body, limit)?
     };
-    #[derive(Deserialize)]
-    struct Item<'a> {
-        b64_json: &'a str,
-        revised_prompt: Option<String>,
-    }
-    #[derive(Deserialize)]
-    struct Reply<'a> {
-        #[serde(borrow)]
-        data: [Item<'a>; 1],
-        oxe: Value,
-    }
-    let Reply {
-        data: [Item {
-            b64_json,
-            revised_prompt,
-        }],
-        oxe,
-    } = serde_json::from_slice(&bytes).map_err(|_| "invalid image response")?;
-    let png = STANDARD.decode(b64_json).map_err(|_| "invalid base64")?;
-    drop(bytes);
-    finish(
-        &out,
-        &png,
-        &a.model,
-        oxe,
-        revised_prompt,
-        files,
-        a.preview.unwrap_or(true),
-    )
+    finish(args, files, outputs, &bytes, jpeg)
 }
 
 fn stream_error(status: u16, reader: impl std::io::Read) -> String {
@@ -315,46 +359,101 @@ fn dimensions_need_only_ihdr() {
 }
 
 fn finish(
-    out: &str,
-    png: &[u8],
-    model: &str,
-    oxe: Value,
-    revised_prompt: Option<String>,
+    args: &Value,
     files: Vec<String>,
-    preview: bool,
+    outputs: Vec<Destination>,
+    bytes: &[u8],
+    jpeg: bool,
 ) -> Result<Value> {
-    let (width, height) = png_dimensions(png)?;
-    let mut data = json!({"output_path":out,"path":out,"bytes":png.len(),"model":model,"metadata":oxe,"width":width,"height":height});
-    for key in ["seed", "mode", "steps", "timings"] {
-        data[key] = oxe[key].clone()
+    #[derive(Deserialize)]
+    struct Item<'a> {
+        b64_json: &'a str,
+        revised_prompt: Option<String>,
     }
-    if let Some(prompt) = revised_prompt {
-        data["revised_prompt"] = json!(prompt)
+    #[derive(Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        data: Vec<Item<'a>>,
+        oxe: Value,
+    }
+    let Reply { data: items, oxe } =
+        serde_json::from_slice(bytes).map_err(|_| "invalid image response")?;
+    if items.len() != outputs.len() {
+        return Err("unexpected image batch length".into());
+    }
+    let mut data = json!({"model":args["model"],"metadata":oxe,"output_paths":[]});
+    for key in [
+        "seed",
+        "mode",
+        "steps",
+        "timings",
+        "effective",
+        "prompt_seed",
+        "magic_prompt_status",
+        "effective_caption",
+        "output_format",
+    ] {
+        if let Some(value) = oxe.get(key) {
+            data[key] = value.clone();
+        }
     }
     if !files.is_empty() {
-        data["images"] = json!(files)
+        data["images"] = json!(files);
     }
-    let thumbnail = if preview {
-        let mut reader = image::ImageReader::with_format(Cursor::new(png), image::ImageFormat::Png);
+    let mut staged = vec![];
+    let mut thumb = None;
+    for (i, (out, item)) in outputs.into_iter().zip(items).enumerate() {
+        let encoded = STANDARD
+            .decode(item.b64_json)
+            .map_err(|_| "invalid image base64")?;
+        let format = if jpeg {
+            if !encoded.starts_with(b"\xff\xd8\xff") || !encoded.ends_with(b"\xff\xd9") {
+                return Err("invalid JPEG response".into());
+            }
+            image::ImageFormat::Jpeg
+        } else {
+            png_dimensions(&encoded)?;
+            image::ImageFormat::Png
+        };
+        let mut reader = image::ImageReader::with_format(Cursor::new(&encoded), format);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(8192);
         limits.max_image_height = Some(8192);
         limits.max_alloc = Some(160 << 20);
         reader.limits(limits);
-        let img = reader.decode().map_err(|_| "invalid PNG response")?;
-        let (dimensions, encoded) = thumbnail(&img)?;
-        data["preview"] = dimensions;
-        Some(encoded)
-    } else {
-        None
-    };
-    save(out, png)?;
+        let img = reader.decode().map_err(|_| "invalid image response")?;
+        if i == 0 {
+            data["path"] = json!(out.name);
+            data["output_path"] = json!(out.name);
+            data["width"] = json!(img.width());
+            data["height"] = json!(img.height());
+            data["bytes"] = json!(encoded.len());
+            if let Some(prompt) = item.revised_prompt {
+                data["revised_prompt"] = json!(prompt);
+            }
+            if args["preview"] != false {
+                let (size, png) = thumbnail(&img)?;
+                data["preview"] = size;
+                thumb = Some(png);
+            }
+        }
+        data["output_paths"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(out.name));
+        let mut tmp = tempfile::NamedTempFile::new_in(".").map_err(|e| e.to_string())?;
+        tmp.write_all(&encoded).map_err(|e| e.to_string())?;
+        staged.push((out, tmp));
+    }
+    for (out, tmp) in staged {
+        out.publish(tmp)?;
+    }
     let mut response = result(data);
-    if let Some(encoded) = thumbnail {
+    if let Some(encoded) = thumb {
         response["content"]
             .as_array_mut()
             .unwrap()
-            .push(json!({"type":"image","mimeType":"image/png","data":encoded}))
+            .push(json!({"type":"image","mimeType":"image/png","data":encoded}));
     }
     Ok(response)
 }
@@ -462,7 +561,7 @@ fn large_rgba_preview_keeps_aspect_and_alpha() {
 
 fn read_events(
     reader: &mut impl BufRead,
-    notify: &mut dyn FnMut(&str) -> Result<()>,
+    notify: &mut dyn FnMut(Event<'_>) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let mut line = String::new();
     loop {
@@ -484,12 +583,17 @@ fn read_events(
                 if w > 512 || h > 512 {
                     return Err("oversized preview".into());
                 }
-                notify(png)?;
+                notify(Event::Preview(png))?;
             }
             Some("image_edit.completed" | "image_generation.completed") => {
                 let mut item = event;
                 let metadata = item["oxe"].take();
-                return serde_json::to_vec(&json!({"data":[item],"oxe":metadata}))
+                let extra = item["additional_images"].take();
+                let mut data = vec![item];
+                if let Value::Array(items) = extra {
+                    data.extend(items);
+                }
+                return serde_json::to_vec(&json!({"data":data,"oxe":metadata}))
                     .map_err(|e| e.to_string());
             }
             Some("error") => {
@@ -498,7 +602,14 @@ fn read_events(
                     .unwrap_or("image inference failed")
                     .to_owned())
             }
-            Some("oxe.image.progress") => {}
+            Some("oxe.image.progress") => {
+                let stage = event["stage"].as_str().unwrap_or("image");
+                let message = match (event["current"].as_u64(), event["total"].as_u64()) {
+                    (Some(i), Some(n)) => format!("{stage} {i}/{n}"),
+                    _ => stage.to_owned(),
+                };
+                notify(Event::Progress(message))?;
+            }
             _ => return Err("image stream failed".into()),
         }
     }

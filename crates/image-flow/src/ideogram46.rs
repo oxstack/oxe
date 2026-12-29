@@ -242,7 +242,7 @@ impl Sampling<'_> {
         grids: &[(usize, usize)],
         seed: u64,
     ) -> Result<(Vec<f32>, Cache), String> {
-        self.run_observed(text, refs, grids, seed, (None, None), |_, _| {})
+        self.run_observed(text, refs, grids, seed, None, |_, _, _, _| {})
     }
     pub(crate) fn run_observed(
         &self,
@@ -250,8 +250,8 @@ impl Sampling<'_> {
         refs: &[f32],
         grids: &[(usize, usize)],
         seed: u64,
-        (mut roi, guidance): (Option<&mut crate::roi::Regions>, Option<&dyn Guidance>),
-        mut observe: impl FnMut(usize, &[f32]),
+        guidance: Option<&dyn Guidance>,
+        mut observe: impl FnMut(usize, &[f32], &[f32], f32),
     ) -> Result<(Vec<f32>, Cache), String> {
         let (h, w) = self.grid;
         let graph = if self.threshold >= 0.03 {
@@ -259,7 +259,7 @@ impl Sampling<'_> {
         } else {
             self.graph
         };
-        let mut ctx = self
+        let ctx = self
             .graph
             .prepare(self.weights, text, refs, grids, self.grid)?;
         let mut z = crate::noise::gaussian(seed, h * w * 128);
@@ -278,50 +278,15 @@ impl Sampling<'_> {
             Cache::default()
         };
         let threshold = if short_schedule { 0.13 } else { self.threshold };
-        if let Some(r) = roi.as_ref().filter(|r| r.explicit) {
-            graph.restrict_outputs(&mut ctx, &r.active)?;
-            let rows: Vec<_> = r
-                .active
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &active)| active.then_some(i))
-                .collect();
-            let mut packed = Vec::with_capacity(rows.len() * 128);
-            for &i in &rows {
-                packed.extend_from_slice(&z[i * 128..][..128]);
-            }
-            for (step, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
-                state.pruned += r.active.len() - rows.len();
-                if !rows.is_empty() {
-                    let v = graph.velocity(self.weights, &ctx, &packed, t[0], None)?;
-                    if v.len() != packed.len() {
-                        return Err("edit velocity shape".into());
-                    }
-                    for (a, b) in packed.iter_mut().zip(v) {
-                        *a += b * (t[1] - t[0]);
-                        if !a.is_finite() {
-                            return Err("non-finite edit latent".into());
-                        }
-                    }
-                    for (&i, row) in rows.iter().zip(packed.as_chunks::<128>().0) {
-                        z[i * 128..][..128].copy_from_slice(row);
-                    }
-                }
-                observe(step + 1, &z);
-            }
-            return Ok((z, state));
-        }
+        // Reference edits use the same full canvas as an unmasked request.
+        // Never leave unselected output latents at their initial noise.
         for (i, t) in schedule(w * 16, h * 16, self.steps)?.windows(2).enumerate() {
-            let is_refresh = roi.is_some() && i == self.steps / 2;
             let margin = 2;
-            let limit = if !is_refresh && i >= margin && i + margin < self.steps {
+            let limit = if i >= margin && i + margin < self.steps {
                 threshold
             } else {
                 0.
             };
-            if let Some(r) = roi.as_ref() {
-                state.edit_regions(if is_refresh { &[] } else { &r.active });
-            }
             let cache = (self.threshold > 0.).then_some((&mut state, limit));
             let v = if let Some(cfg) = guidance {
                 cfg.combine(i as u32, &z, &mut |x| {
@@ -333,9 +298,7 @@ impl Sampling<'_> {
             if v.len() != z.len() {
                 return Err("invalid velocity shape".into());
             }
-            if let Some(r) = roi.as_mut() {
-                r.select(&v)?;
-            } else if early_ras {
+            if early_ras {
                 if self.steps == 3 {
                     state.select_top_regions(&v, 416);
                 } else {
@@ -351,16 +314,13 @@ impl Sampling<'_> {
                     },
                 );
             }
-            for (j, (a, b)) in z.iter_mut().zip(v).enumerate() {
-                if roi.as_ref().is_some_and(|r| !r.active[j / 128]) {
-                    continue;
-                }
+            for (a, &b) in z.iter_mut().zip(&v) {
                 *a += b * (t[1] - t[0]);
             }
             if !z.iter().all(|x| x.is_finite()) {
                 return Err("non-finite latent".into());
             }
-            observe(i + 1, &z);
+            observe(i + 1, &z, &v, t[1]);
         }
         Ok((z, state))
     }

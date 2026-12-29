@@ -105,7 +105,7 @@ fn event_bytes(event: ImageEvent, edit: bool) -> Bytes {
         }
         ImageEvent::Completed(mut v) => {
             v["type"] = json!(format!("{prefix}.completed"));
-            v["output_format"] = json!("png");
+            v["output_format"] = v["oxe"]["output_format"].clone();
             v["size"] = json!(format!("{}x{}", v["oxe"]["width"], v["oxe"]["height"]));
             v
         }
@@ -200,6 +200,7 @@ impl Service {
         {
             return error(status, msg);
         }
+        let preview = path == "/v1/images/prompt";
         let edit = match (req.method().as_str(), path) {
             ("GET", "/_control/v1/decisions") if !self.loopback => {
                 return error(403, "loopback only");
@@ -210,6 +211,7 @@ impl Service {
             }
             ("GET", "/health" | "/v1/health") => return response(200, json!({"status":"ok"})),
             ("GET", "/v1/models" | "/models") => return self.models_response(),
+            ("POST", "/v1/images/prompt") => req.uri().query() == Some("edit=1"),
             ("POST", "/v1/images/generations") => false,
             ("POST", "/v1/images/edits") => true,
             _ => return error(404, "unknown image route"),
@@ -285,6 +287,11 @@ impl Service {
             }
             if let Some(raw) = report {
                 job.accept_report(&raw)
+            }
+            if preview {
+                let mut result = job.preview();
+                job.settings(&mut result, &self.manifest, mode);
+                return response(200, result);
             }
             let Ok(required) = job.required(&self.manifest, mode) else {
                 return error(503, "image weights unavailable");

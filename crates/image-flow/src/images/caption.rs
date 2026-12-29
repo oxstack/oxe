@@ -7,6 +7,25 @@ use serde::{
 };
 use std::collections::BTreeSet;
 
+// Deserialize directly so object input keeps conditioning order and duplicate checks
+// even when serde_json is built without preserve_order.
+pub(super) fn input<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    // Bound the object before allocating one Node per field or array element.
+    let Some(raw) = Option::<Box<serde_json::value::RawValue>>::deserialize(d)? else {
+        return Ok(None);
+    };
+    match raw.get().as_bytes().first() {
+        Some(b'"') => serde_json::from_str(raw.get())
+            .map(Some)
+            .map_err(de::Error::custom),
+        Some(b'{') if raw.get().len() <= 16384 => Ok(Some(raw.get().to_owned())),
+        Some(b'{') => Err(de::Error::custom("caption exceeds 16 KiB")),
+        _ => Err(de::Error::custom("caption must be a JSON object or string")),
+    }
+}
+
 enum Node {
     Object(Vec<(String, Node)>),
     Array(Vec<Node>),
@@ -229,12 +248,12 @@ impl Node {
         };
         for item in items {
             let Self::Object(fields) = item else { continue };
-            fields.retain(|(k, _)| k != "bbox");
             fields.sort_by_key(|(k, _)| match k.as_str() {
                 "type" => 0,
-                "text" => 1,
-                "desc" => 2,
-                _ => 3,
+                "bbox" => 1,
+                "text" => 2,
+                "desc" => 3,
+                _ => 4,
             });
         }
     }
@@ -249,6 +268,10 @@ pub fn verify(raw: &str, edit: bool, generated: bool) -> Result<Verified> {
     if raw.len() > 16384 {
         return Err("caption exceeds 16 KiB".into());
     }
+    validate(raw, edit, generated, None)
+}
+
+fn validate(raw: &str, edit: bool, generated: bool, brief: Option<&str>) -> Result<Verified> {
     let mut root: Node = serde_json::from_str(raw).map_err(|e| {
         format!(
             "invalid caption JSON or duplicate key at line {} column {}",
@@ -265,6 +288,12 @@ pub fn verify(raw: &str, edit: bool, generated: bool) -> Result<Verified> {
         root.generation()?
     }
     let canonical = serde_json::to_string(&root).map_err(|_| "invalid caption value")?;
+    if canonical.len() > 16384 {
+        return Err("canonical caption exceeds 16 KiB".into());
+    }
+    if let Some(brief) = brief.filter(|s| !s.is_empty()) {
+        intent(&root, brief, edit, &canonical)?;
+    }
     let mut warnings = vec![];
     if raw.is_ascii() && !canonical.is_ascii() {
         warnings.push("converted Unicode escapes to literal UTF-8")
@@ -273,6 +302,180 @@ pub fn verify(raw: &str, edit: bool, generated: bool) -> Result<Verified> {
         canonical,
         warnings,
     })
+}
+
+/// Only provider output may have prose, markdown fences or a stray closer.
+/// Track JSON strings so literal brackets and escaped quotes remain untouched.
+fn extract(raw: &str) -> Result<String> {
+    if raw.len() > 16384 {
+        return Err("caption exceeds 16 KiB".into());
+    }
+    let start = raw.find('{').ok_or("expected a JSON caption object")?;
+    let mut stack = Vec::new();
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut result = String::new();
+    let mut skipped = false;
+    for c in raw[start..].chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else {
+            match c {
+                '"' => quoted = true,
+                '{' => stack.push('}'),
+                '[' => stack.push(']'),
+                '}' | ']' if stack.last() == Some(&c) => {
+                    stack.pop();
+                }
+                '}' | ']' if !skipped => {
+                    skipped = true;
+                    continue;
+                }
+                '}' | ']' => return Err("unbalanced caption JSON".into()),
+                _ => {}
+            }
+        }
+        result.push(c);
+        if stack.is_empty() {
+            return Ok(result);
+        }
+    }
+    Err("unterminated caption JSON".into())
+}
+
+fn literals(brief: &str) -> Vec<&str> {
+    let mut start = None;
+    let mut escaped = false;
+    let mut strings = vec![];
+    for (i, c) in brief.char_indices() {
+        if !escaped && matches!(c, '"' | '“' | '”') {
+            if let Some(begin) = start.take() {
+                if begin < i {
+                    strings.push(&brief[begin..i]);
+                }
+            } else {
+                start = Some(i + c.len_utf8());
+            }
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    strings
+}
+
+fn intent(root: &Node, brief: &str, edit: bool, canonical: &str) -> Result<()> {
+    let words = literals(brief);
+    let lower = brief.to_lowercase();
+    if edit {
+        let ic = root.field("instruction_caption")?;
+        let changes = ic.array("content_change_instructions")?;
+        let mut instructions = ic.text("high_level_instruction")?.to_owned();
+        for change in changes.iter().chain(ic.array("style_change_instructions")?) {
+            instructions.push('\n');
+            instructions.push_str(change.text("desc")?);
+        }
+        if words.iter().any(|s| !instructions.contains(s)) {
+            return Err("caption dropped quoted edit text".into());
+        }
+        let replacement = lower.contains("replace")
+            || lower.contains("substitute")
+            || (words.len() >= 2 && (lower.contains(" to ") || lower.contains("→")));
+        if replacement
+            && !changes.iter().any(|change| {
+                let kind = change.text("type").unwrap_or("").to_ascii_lowercase();
+                let desc = change.text("desc").unwrap_or("");
+                let action = ["replace", "change", "modify", "edit", "substitut", "swap"]
+                    .iter()
+                    .any(|k| kind.contains(k));
+                action
+                    && match words.as_slice() {
+                        [from, to, ..] => desc
+                            .split_once(from)
+                            .is_some_and(|(_, rest)| rest.contains(to)),
+                        _ => true,
+                    }
+            })
+        {
+            return Err(
+                "caption must describe the replacement, including source and target, as a change"
+                    .into(),
+            );
+        }
+    } else {
+        let items = root
+            .field("compositional_deconstruction")?
+            .array("elements")?;
+        for word in words {
+            if !items
+                .iter()
+                .any(|item| item.text("text").is_ok_and(|t| t == word))
+            {
+                return Err("caption must preserve each quoted literal as exact text".into());
+            }
+        }
+    }
+    // Require explicit positional constraints even when the response is valid JSON.
+    let canonical = canonical.to_lowercase().replace('-', " ");
+    let lower = lower.replace('-', " ");
+    for cue in [
+        "top left",
+        "top right",
+        "bottom left",
+        "bottom right",
+        "left aligned",
+        "right aligned",
+        "centered",
+        "upper left",
+        "upper right",
+        "lower left",
+        "lower right",
+        "above",
+        "below",
+        "left of",
+        "right of",
+    ] {
+        if lower.contains(cue) && !canonical.contains(cue) {
+            return Err(format!("caption dropped layout guidance: {cue}"));
+        }
+    }
+    let compact = canonical.replace(' ', "");
+    for part in brief.split('[').skip(1) {
+        let Some((coords, _)) = part.split_once(']') else {
+            continue;
+        };
+        if let Ok(bbox) = serde_json::from_str::<[u16; 4]>(&format!("[{coords}]")) {
+            let coords = serde_json::to_string(&bbox).unwrap();
+            let expected = if edit {
+                coords
+            } else {
+                format!("\"bbox\":{coords}")
+            };
+            if !compact.contains(&expected) {
+                return Err("caption dropped an explicit bbox".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn checked(
+    raw: &str,
+    brief: &str,
+    edit: bool,
+    generated: bool,
+) -> Result<(String, bool)> {
+    let extracted = if generated {
+        extract(raw)?
+    } else {
+        raw.to_owned()
+    };
+    let verified = validate(&extracted, edit, generated, Some(brief))?;
+    Ok((verified.canonical, generated && extracted != raw.trim()))
 }
 
 #[cfg(test)]
@@ -293,11 +496,41 @@ mod tests {
             .replacen('{', r#"{"aspect_ratio":"1:1","#, 1)
             .replace(r#""type":"text","#, "")
             .replace(r#""desc":"ink""#, r#""desc":"ink","type":"text""#);
-        assert_eq!(
-            verify(&raw, false, true).unwrap().canonical,
-            GEN.replace(r#""bbox":[0,1,999,1000],"#, "")
-        );
+        assert_eq!(verify(&raw, false, true).unwrap().canonical, GEN);
     }
+    #[test]
+    fn provider_extraction_and_intent() {
+        let raw = GEN
+            .replace("東京 مرحبا", "MOON")
+            .replace("sky", r#"sky \"[brackets]\""#);
+        let malformed = format!(
+            "Here is the result\n~~~json\n{}]}}\n~~~",
+            &raw[..raw.len() - 1]
+        );
+        let brief = r#"Draw "MOON" in [0, 1, 999, 1000]"#;
+        let (result, repaired) = checked(&malformed, brief, false, true).unwrap();
+        assert!(repaired);
+        assert_eq!(result, raw);
+        assert!(checked(&malformed, brief, false, false).is_err());
+        assert!(checked(&raw, r#""MOON" and "STAR""#, false, true).is_err());
+        assert!(checked(&raw, r#""MOON" top-left"#, false, true).is_err());
+        assert!(checked(&raw, r#""MOON" bbox [0,1,20,30]"#, false, true).is_err());
+        assert!(checked(&raw.replace("MOON", "Moon"), brief, false, true).is_err());
+        let brief = r#"replace "MOON" with "NOON""#;
+        let bad = EDIT.replace("tree", "Change MOON to NOON");
+        assert!(checked(&bad, brief, true, true).is_err());
+        let good = bad.replace("object_add", "text_replace");
+        assert!(checked(&good, brief, true, true).is_ok());
+        assert!(checked(
+            &good.replace("MOON to NOON", "NOON to MOON"),
+            brief,
+            true,
+            true
+        )
+        .is_err());
+        assert!(checked(&good.replace("MOON", ""), brief, true, false).is_err());
+    }
+
     #[test]
     fn invalid_fields() {
         for b in [

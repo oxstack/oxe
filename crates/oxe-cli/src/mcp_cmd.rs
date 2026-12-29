@@ -12,7 +12,7 @@ use std::{
 
 const HELP: &str = "usage: oxe mcp [--endpoint http://127.0.0.1:8090] [--fleet]
        oxe mcp print-config --client claude|codex
-Files are relative to the working directory. Use new filenames without directories.
+Image paths are relative to the workspace. Audio outputs use new flat filenames.
 --fleet also lists the local Arcade master's catalog on port 8095.";
 const PROTOCOL: &str = "2025-11-25";
 const MAX_LINE: u64 = 256 << 10;
@@ -42,7 +42,7 @@ pub fn run(args: &[String]) -> Result<()> {
                         json!({"mcpServers":{"oxe":{"command":"oxe","args":["mcp"]}}})
                     ),
                     ["--client", "codex"] => {
-                        println!("[mcp_servers.oxe]\ncommand = \"oxe\"\nargs = [\"mcp\"]\ntool_timeout_sec = 900")
+                        println!("[mcp_servers.oxe]\ncommand = \"oxe\"\nargs = [\"mcp\"]\ntool_timeout_sec = 1800")
                     }
                     _ => return Err(HELP.into()),
                 }
@@ -127,22 +127,80 @@ fn new_output(name: &str, extension: &str) -> Result<()> {
     }
 }
 
+// Hold each directory open while resolving the next component. Never
+// follow a client-controlled symlink or reopen an ancestor by path.
+fn workspace(name: &str, extensions: &[&str], create: bool) -> Result<(std::fs::File, String)> {
+    use nix::{
+        errno::Errno,
+        fcntl::{openat, OFlag},
+        sys::stat::{mkdirat, Mode},
+    };
+    let mut parts = name.split('/');
+    let leaf = parts.next_back().unwrap_or_default();
+    filename(leaf, extensions)?;
+    if name.len() > 1024
+        || parts.clone().any(|part| {
+            part.is_empty()
+                || part.starts_with('.')
+                || part.len() > 200
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._- ".contains(&b))
+        })
+    {
+        return Err(
+            "expected a relative workspace path without absolute, empty, dot or drive components"
+                .into(),
+        );
+    }
+    let mut parent = std::fs::File::open(".").map_err(|e| e.to_string())?;
+    for part in parts {
+        if create {
+            match mkdirat(&parent, part, Mode::S_IRWXU) {
+                Ok(()) | Err(Errno::EEXIST) => {}
+                Err(e) => return Err(format!("cannot create output directory: {e}")),
+            }
+        }
+        parent = openat(
+            &parent,
+            part,
+            OFlag::O_NOFOLLOW | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| format!("expected workspace directory without symlinks: {e}"))?
+        .into();
+    }
+    Ok((parent, leaf.to_owned()))
+}
+
 fn reference(name: &str, remaining: &mut u64, mask: bool) -> Result<String> {
     let invalid = if mask {
         "expected PNG up to 4 MiB"
     } else {
         "expected PNG or JPEG up to 20 MiB"
     };
-    if mask {
-        filename(name, &["png"]).map_err(|_| invalid)?;
-    } else {
-        filename(name, &["png", "jpg", "jpeg"])?;
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(name)
-        .map_err(|e| e.to_string())?;
+    use nix::{
+        fcntl::{openat, OFlag},
+        sys::stat::Mode,
+    };
+    let (dir, leaf) = workspace(
+        name,
+        if mask {
+            &["png"]
+        } else {
+            &["png", "jpg", "jpeg"]
+        },
+        false,
+    )
+    .map_err(|e| if mask { invalid.to_owned() } else { e })?;
+    let file: std::fs::File = openat(
+        &dir,
+        leaf.as_str(),
+        OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| format!("cannot read {name}: {e}"))?
+    .into();
     if !file.metadata().is_ok_and(|m| m.is_file()) {
         return Err("expected a regular image".into());
     }
@@ -202,6 +260,13 @@ impl Server {
         if let Some(key) = &self.bearer {
             req = req.header("Authorization", key.as_str());
         }
+        let req = if path.starts_with("images/") {
+            req.config()
+                .timeout_global(Some(visual::timeout()?))
+                .build()
+        } else {
+            req
+        };
         let response = req
             .content_type("application/json")
             .send(body.to_string())
@@ -373,34 +438,76 @@ fn dispatch(server: &Server, request: Value, output: &mut dyn Write) -> Option<V
             let Some(fields) = args.as_object() else {
                 return invalid();
             };
-            if schema["required"]
-                .as_array()?
-                .iter()
-                .any(|key| args.get(key.as_str().unwrap()).is_none())
-                || fields.iter().any(
-                    |(key, v)| match schema["properties"][key]["type"].as_str() {
-                        Some("string") => v.as_str().is_none_or(|s| s.trim().is_empty()),
-                        Some("integer") => !v.is_u64(),
-                        Some("boolean") => !v.is_boolean(),
-                        Some("array") => !v.is_array(),
-                        _ => true,
-                    },
-                )
-            {
-                return invalid();
+            let bad = |message: &str| Some(error(id, -32602, message));
+            for key in schema["required"].as_array()? {
+                if args.get(key.as_str()?).is_none() {
+                    return bad(&format!("missing required field {key}"));
+                }
             }
+            for (key, value) in fields {
+                let spec = &schema["properties"][key];
+                if spec.is_null() {
+                    return bad(&format!("unknown field {key} for {name}"));
+                }
+                let valid = match spec["type"].as_str() {
+                    Some("string") => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+                    Some("integer") => value.is_u64(),
+                    Some("boolean") => value.is_boolean(),
+                    Some("array") => value.as_array().is_some_and(|a| {
+                        a.iter()
+                            .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    }),
+                    _ => {
+                        key == "caption"
+                            && (value.is_object()
+                                || value.as_str().is_some_and(|s| !s.trim().is_empty()))
+                    }
+                };
+                if !valid {
+                    return bad(&format!("{key} requires {}", spec["type"]));
+                }
+                if let Some(allowed) = spec["enum"].as_array() {
+                    if !allowed.contains(value) {
+                        return bad(&format!("{key} must be one of {}", spec["enum"]));
+                    }
+                }
+                if let Some(n) = value.as_u64() {
+                    let min = spec["minimum"].as_u64().unwrap_or(0);
+                    let max = spec["maximum"].as_u64().unwrap_or(u64::MAX);
+                    if !(min..=max).contains(&n) {
+                        return bad(&format!("{key} must be {min}..{max}"));
+                    }
+                }
+            }
+            let token = params["_meta"].get("progressToken");
+            if token.is_some_and(|v| !v.is_number() && !v.is_string()) {
+                return bad("_meta.progressToken must be a number or string");
+            }
+            let mut progress = 0u64;
             let result = match name {
                 "oxe_generate_image"
                 | "oxe_edit_image"
                 | "edit_image"
                 | "inpaint"
                 | "oxe_magic_prompt"
-                | "oxe_list_image_models" => visual::call(server, name, args, &mut |png| {
-                    let notification = json!({"jsonrpc":"2.0","method":"notifications/oxe/image_preview","params":{"requestId":id,"mimeType":"image/png","data":png}});
-                    writeln!(output, "{notification}")
-                        .and_then(|_| output.flush())
-                        .map_err(|e| e.to_string())
-                }),
+                | "oxe_list_image_models" => {
+                    visual::call(server, name, args, token.is_some(), &mut |event| {
+                        let notification = match event {
+                            visual::Event::Preview(png) => {
+                                json!({"jsonrpc":"2.0","method":"notifications/oxe/image_preview","params":{"requestId":id,"mimeType":"image/png","data":png}})
+                            }
+                            visual::Event::Progress(message) => {
+                                let Some(token) = token else { return Ok(()) };
+                                // A batch restarts step numbering for every image.
+                                progress += 1;
+                                json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":progress,"message":message}})
+                            }
+                        };
+                        writeln!(output, "{notification}")
+                            .and_then(|_| output.flush())
+                            .map_err(|e| e.to_string())
+                    })
+                }
                 _ => server.call(name, args).map(|v| {
                     let text = match v {
                         Value::String(s) => s,

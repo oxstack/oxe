@@ -111,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
         if alias == "writer" and self.path == "/v1/chat/completions":
             assert not os.path.exists(os.path.join(run, "art.pid"))
             assert json.loads(body)["seed"] == 31
+            with open(os.path.join(run, "writer.calls"),"a") as calls:
+                calls.write("1")
             mark(".completed")
             return self.reply(200, b'{"choices":[{"message":{"content":"invalid"}}]}')
         if self.headers.get("X-Oxe-Image-Report"):
@@ -2315,6 +2317,11 @@ fn magic_prompt_releases_chat_before_image_admission() {
     );
     let value: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert_eq!(value["oxe"]["magic_prompt"]["provider"], "local_text");
+    assert_eq!(value["oxe"]["magic_prompt_status"], "fallback_invalid");
+    assert_eq!(
+        std::fs::read_to_string(f.marker("writer", ".calls")).unwrap(),
+        "11"
+    );
     assert_eq!(value["data"][0]["revised_prompt"], "sky");
     assert!(!f.marker("art", ".pid").exists());
     std::fs::remove_file(f.marker("writer", ".completed")).unwrap();
@@ -2332,6 +2339,10 @@ fn magic_prompt_releases_chat_before_image_admission() {
         serde_json::from_str(&response.body_mut().read_to_string().unwrap()).unwrap();
     assert_eq!(report["status"], "fallback");
     assert_eq!(report["reason"], "invalid_caption");
+    assert_eq!(
+        std::fs::read_to_string(f.marker("writer", ".calls")).unwrap(),
+        "1111"
+    );
     assert!(!report.to_string().contains("sky"));
 }
 #[test]
