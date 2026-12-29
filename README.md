@@ -1,8 +1,8 @@
 # oxe · Multi-Silicon Local AI Engine
 
-Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite and Snapdragon X Plus (Linux)** or **Apple Silicon (macOS and Linux)** with **oxe v0.11.1**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
+Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapdragon X Elite and Snapdragon X Plus (Linux)** or **Apple Silicon (macOS and Linux)** with **oxe v0.11.2**. On Snapdragon X Elite, MiniCPM5 reached **228.08 tok/s** on lossless `:strict` warm edits in the v0.10.0 benchmark (**48.84×** vs llama.cpp v1.2.0).
 
-[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
+[Download for Mac (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.2/OXE-Arcade-v0.11.2-darwin-aarch64.dmg) · [Why choose oxe?](#why-choose-oxe) · [Install](#quick-start) · [Compare hardware](#oxe-v0100-vs-llamacpp-v120) · [Generate images](#local-images-and-deep-hibernation) · [Serve models](docs/SERVE.md) · [MCP setup](docs/AI_SETUP.md)
 
 ## Choosing a mode
 
@@ -14,6 +14,12 @@ Run Qwen4-35B, MiniCPM5-15B, Nanbeige4.3-3B, and FLUX.2 Klein locally on **Snapd
 | **1M Context** · `:1m` | Whole repositories, large documents | Keeps exact math and supports a 1M-token context. Older parts of the conversation take longer to read back. | Moves older chat history to SSD to save RAM. Reloads the model on switch. |
 
 Run `oxe models list` for the configured route IDs, context limits and switch costs. Routes that share a loaded model switch instantly. [Serving and mode setup](docs/SERVE.md#choosing-a-mode)
+
+## What’s new in v0.11.2
+
+- **Snapdragon Qwen4 Hexagon MoE fallback fix (`2.7–3.5×`) & standalone DSP auto-probe:** Standalone `oxe-server --engine qwen4 --oxe-npu-prefill device` now auto-loads the bundled Hexagon v73 skeleton (`caps=0xffffffff`) without manual `ADSP_LIBRARY_PATH`, and empty 32 GiB `OXN_W4A8_MOE=1` admission cleanly falls back to native Hexagon HMX MoE (`12` hot rpcmem slots/layer, `ubatch=2048`) instead of dropping all 40 layers to CPU. On **Snapdragon X Plus** (32 GiB, ABBA), 4K `OXN_W4A8_MOE=1` fallback jumped **105.70 → 286.88 tok/s cold (2.71×)** and **114.62 → 398.08 tok/s warm (3.47×)**, and 10K jumped **104.30 → 320.00 tok/s cold (3.07×)** and **112.06 → 362.51 tok/s warm (3.23×)** (`384/384` strict parity, `0 B` swap; native non-fallback repeats stayed flat at `409.65` warm 4K `:fast` median). On **Snapdragon X Elite** (32 GiB, single-pass 65K `DFlash2-BF16` real-world check), 4K `OXN_W4A8_MOE=1` fallback jumped **69.3 → 149.8 tok/s cold (2.16×)** and **128.5 → 357.6 tok/s warm (2.78×)**, while default `:strict` reached **335.3 tok/s** warm 4K prefill / **73.9 tok/s** DFlash2 decode (vs `322.0 / 70.3` on `v0.11.1`) and **263.7 / 61.7 tok/s** at 10K (vs `260.3 / 59.8`). [#823](https://github.com/oxstack/oxe/pull/823) · [Track A X Plus lab note](docs/lab-notes/V012-MOE-TRACK-A-X-PLUS.md) · [X Elite single-pass check](docs/lab-notes/V0112-QWEN4-X-ELITE-CHECK.md)
+- **Plain-language mode selection everywhere:** Clear Exact (`:strict`), Fast (`:fast`), Turbo (`:turbo`), and 1M Context (`:1m`) guidance across `oxe models list`, `oxe status`, `oxe doctor`, `oxe setup`, `oxe use`, `/v1/models`, OXE Arcade, and docs, plus explicit `--model ID` selection for `:turbo`/`:1m` in `oxe use`. [#822](https://github.com/oxstack/oxe/pull/822)
+- **Prompt-repeat cache-taint isolation & archived MoE prefill lab notes:** Fixed `cache.rs` so exact prompt repeats never pair clean Token #1 logits with `:turbo`-tainted live or parked KV sessions, and archived physical Snapdragon X Plus negative-result measurements for layer-major super-batching, streaming grouped W4A8, and `:turbo` pyramid routing. [#827](https://github.com/oxstack/oxe/pull/827) · [Full v0.11.2 changelog](CHANGELOG.md#v0112)
 
 ## What’s new in v0.11.1
 
@@ -194,9 +200,9 @@ Start `oxe serve`, then run [`oxe use claude` or `oxe use codex`](docs/SERVE.md#
 
 ## Quick start
 
-**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
+**macOS (Apple Silicon · recommended)** · [Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.2/OXE-Arcade-v0.11.2-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required. Pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, or open **Settings** to choose **Install 'oxe' in Terminal**, enable login services, and install signed updates with **Install & Restart**.
 
-**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.11.1/oxe-arcade-v0.11.1-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
+**Linux Desktop** · Download the [OXE Arcade Linux ARM64 bundle](https://github.com/oxstack/oxe/releases/download/v0.11.2/oxe-arcade-v0.11.2-linux-aarch64.tar.gz) for Wayland/X11, or install the CLI and background service below.
 
 **Command line**
 
@@ -208,7 +214,7 @@ The installer selects the [latest stable release](https://github.com/oxstack/oxe
 curl -fsSL https://raw.githubusercontent.com/oxstack/oxe/main/install.sh | sh -s -- --with-model auto
 ```
 
-**Engine only** · [stable v0.11.1](https://github.com/oxstack/oxe/releases/tag/v0.11.1) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
+**Engine only** · [stable v0.11.2](https://github.com/oxstack/oxe/releases/tag/v0.11.2) or signed [rolling dev](https://github.com/oxstack/oxe/releases/tag/dev)
 
 ```sh
 # Stable
