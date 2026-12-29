@@ -1,0 +1,9 @@
+arm,step,cached_tokens,eligible_rows,kept_pairs,strict_logits_sha256
+strict,initial,0,0,0,2dbc884fce945eeb29ca97192588db3dc99dc02a78e800d95b2748e985a2fd9b
+0.80,turbo,0,120832,762257,
+fast,fast-repeat,0,0,0,
+strict,strict-repeat,4096,0,0,2dbc884fce945eeb29ca97192588db3dc99dc02a78e800d95b2748e985a2fd9b
+0.80,turbo-rearm,0,120832,762257,
+0.80,turbo-repeat,4096,0,0,
+strict,direct-strict,0,0,0,2dbc884fce945eeb29ca97192588db3dc99dc02a78e800d95b2748e985a2fd9b
+strict,fresh,0,0,0,2dbc884fce945eeb29ca97192588db3dc99dc02a78e800d95b2748e985a2fd9b
