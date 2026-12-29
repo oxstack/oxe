@@ -311,6 +311,8 @@ kernel_decls! {
     fn fg_ctx_set_expert_async(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_gdn_delta_replay(c: *mut FgCtx, on: c_int);
     fn fg_ctx_set_dual_microbatch(c: *mut FgCtx, on: c_int);
+    fn fg_ctx_set_prefill_mass_prune(c: *mut FgCtx, threshold: f32, prompt_len: i64, chunk_pos0: i64);
+    fn fg_ctx_prefill_mass_stats(c: *const FgCtx, rows: *mut u64, kept: *mut u64);
     fn fg_ctx_set_options(c: *mut FgCtx, o: *const FgOptions);
     fn fg_ctx_profile_text(c: *const FgCtx, buf: *mut c_char, cap: usize) -> usize;
     #[cfg(target_os = "macos")]
@@ -426,6 +428,8 @@ kernel_decls! {
     fn fg_selftest_router_6x8(nth: c_int, out4: *mut f64) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_qsa_skip_iq(nth: c_int) -> c_int;
+    #[allow(dead_code)]
+    fn fg_selftest_prefill_mass_prune(nth: c_int) -> c_int;
     #[allow(dead_code)]
     fn fg_selftest_verify_hmx_eligibility(nth: c_int) -> c_int;
     #[allow(dead_code)]
@@ -2011,6 +2015,22 @@ pub struct Dump {
 }
 
 impl GraphCtx {
+    /// Configure one synchronous prefill pass. Invalid extents or threshold zero disarm it.
+    pub fn set_prefill_mass_prune(&mut self, threshold: f32, prompt_len: usize, chunk_pos0: usize) {
+        let len = i64::try_from(prompt_len).unwrap_or(0);
+        let pos = i64::try_from(chunk_pos0).unwrap_or(-1);
+        // SAFETY: exclusive access to the live context. The setter copies only scalars.
+        unsafe { fg_ctx_set_prefill_mass_prune(self.c, threshold, len, pos) }
+    }
+
+    /// Eligible token-layer rows and retained expert pairs for the current pass.
+    pub fn prefill_mass_stats(&self) -> (u64, u64) {
+        let (mut rows, mut kept) = (0, 0);
+        // SAFETY: both outputs are distinct and borrowed only for this call.
+        unsafe { fg_ctx_prefill_mass_stats(self.c, &mut rows, &mut kept) };
+        (rows, kept)
+    }
+
     // The graph calls the executor synchronously. Choose once per graph,
     // outside the barrier loop. Include the anchor in a full Burst-24 graph.
     // Multi-token prefill and catchup use the normal wait policy.
@@ -4794,6 +4814,15 @@ mod s1_tests {
             0,
             "fg_selftest_qsa_skip_iq(4) failed"
         );
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn selftest_prefill_mass_prune() {
+        for nth in [1, 8] {
+            // SAFETY: model-free test owns its graph, tensors and worker pool.
+            assert_eq!(unsafe { super::fg_selftest_prefill_mass_prune(nth) }, 0);
+        }
     }
 
     #[test]

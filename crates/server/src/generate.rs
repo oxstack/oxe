@@ -225,6 +225,18 @@ pub const TURBO_SKIP_MOE_DEFAULT_KEEP_PCT: usize = 60;
 pub const TURBO_SKIP_MOE_MIN_PROMPT: usize = 4096;
 pub const TURBO_SKIP_MOE_MIN_CHUNK: usize = 512;
 
+/// Numeric thresholds opt in. Auto remains disabled until device qualification.
+pub fn parse_turbo_pyramid_mass(v: &str) -> Result<Option<f32>, String> {
+    let v = v.trim();
+    if v.is_empty() || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    match v.parse::<f32>() {
+        Ok(t) if (0.80..=0.95).contains(&t) => Ok(Some(t)),
+        _ => Err("expected off|auto|0.80..=0.95".into()),
+    }
+}
+
 /// Parse `OXE_TURBO_SKIP_MOE` (`off|auto|on|<keep_pct>`):
 /// - unset / `""` / `"off"` / `"auto"` / `"0"` / `"false"` / `"no"` / `"100"` -> `Ok(None)`
 ///   (default keeps prompt prefill 100% `FastMode::Strict` across `:strict`, `:fast`, and `:turbo`)
@@ -661,6 +673,7 @@ pub struct Worker<E: Engine> {
     /// Opt-in `:turbo` Skip-Token MoE keep percentage (`OXE_TURBO_SKIP_MOE`, default `None` so
     /// prompt prefill remains 100% `FastMode::Strict` unless explicitly opted in).
     pub turbo_skip_moe: Option<usize>,
+    pub turbo_pyramid_mass: Option<f32>,
     /// test hook (usize::MAX in production): the optional snapshot writes of one persist stop after
     /// this many files, as when a request arrives between them
     pub opt_write_limit: usize,
@@ -1436,6 +1449,9 @@ impl<E: Engine> Worker<E> {
                 .map(|v| v.trim() == "1")
                 .unwrap_or(false),
             turbo_skip_moe: turbo_skip_moe_keep_pct(),
+            turbo_pyramid_mass: std::env::var("OXE_TURBO_PYRAMID_MASS")
+                .ok()
+                .and_then(|v| parse_turbo_pyramid_mass(&v).ok().flatten()),
             restore_bps: (0.83e9, 0.64e9),
             prefill_ms_per_token: 2.0,
             restores: 0,
@@ -2749,6 +2765,23 @@ impl<E: Engine> Worker<E> {
         (take > 0).then_some(take)
     }
 
+    fn pyramid_mass(
+        &self,
+        mode: FastMode,
+        resident: bool,
+        prompt_len: usize,
+        rows: usize,
+    ) -> Option<f32> {
+        self.turbo_pyramid_mass.filter(|_| {
+            mode.is_turbo()
+                && !resident
+                && self.turbo_skip_moe.is_none()
+                && prompt_len >= 4096
+                && rows >= 256
+                && self.engine.supports_prefill_mass()
+        })
+    }
+
     fn prefill_chunks(
         &mut self,
         seg: &[Token],
@@ -2792,6 +2825,7 @@ impl<E: Engine> Worker<E> {
             let fast_experts = self.engine.prepare_fast_experts(p.fast_mode)?;
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
+            let mass = self.pyramid_mass(p.fast_mode, resident, prompt_len, chunk.len());
             let keep_pct_opt = if !resident
                 && p.fast_mode.is_turbo()
                 && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
@@ -2829,7 +2863,10 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.prefill_with_progress(p, step_down, |engine| engine.prefill_quiet(chunk))
+                self.prefill_with_progress(p, step_down, |engine| match mass {
+                    Some(t) => engine.prefill_mass(chunk, true, t, prompt_len).map(|_| ()),
+                    None => engine.prefill_quiet(chunk),
+                })
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
@@ -2853,7 +2890,11 @@ impl<E: Engine> Worker<E> {
                 self.cache.mark_fast_taint(cur);
                 self.cache.clean = false;
             }
-            if keep_pct_opt.is_some() || resident || (fast_experts && p.fast_mode.is_turbo()) {
+            if mass.is_some()
+                || keep_pct_opt.is_some()
+                || resident
+                || (fast_experts && p.fast_mode.is_turbo())
+            {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -2935,6 +2976,7 @@ impl<E: Engine> Worker<E> {
             let is_last = i + take == seg.len();
             let resident =
                 cur == 0 && p.fast_mode.is_turbo() && self.engine.resident_prompt(chunk.len());
+            let mass = self.pyramid_mass(p.fast_mode, resident, prompt_len, chunk.len());
             let keep_pct_opt = if !resident
                 && p.fast_mode.is_turbo()
                 && prompt_len >= TURBO_SKIP_MOE_MIN_PROMPT
@@ -2968,9 +3010,11 @@ impl<E: Engine> Worker<E> {
                 Ok(Some((logits, chunk.len())))
             } else if is_last {
                 self.prefill_with_progress(p, step_down, |engine| {
-                    engine
-                        .prefill(chunk)
-                        .map(|l| Some((l.to_vec(), chunk.len())))
+                    match mass {
+                        Some(t) => engine.prefill_mass(chunk, false, t, prompt_len),
+                        None => engine.prefill(chunk),
+                    }
+                    .map(|l| Some((l.to_vec(), chunk.len())))
                 })
             } else {
                 let seg_rest = &seg[i + take..];
@@ -2980,8 +3024,11 @@ impl<E: Engine> Worker<E> {
                     self.engine
                         .hint_next_prefill_chunk(chunk, &seg_rest[..next_take]);
                 }
-                self.prefill_with_progress(p, step_down, |engine| engine.prefill_quiet(chunk))
-                    .map(|()| None)
+                self.prefill_with_progress(p, step_down, |engine| match mass {
+                    Some(t) => engine.prefill_mass(chunk, true, t, prompt_len).map(|_| ()),
+                    None => engine.prefill_quiet(chunk),
+                })
+                .map(|()| None)
             };
             #[cfg(feature = "flash")]
             drop(_q4_skip_guard);
@@ -3007,7 +3054,11 @@ impl<E: Engine> Worker<E> {
                 self.cache.mark_fast_taint(cur);
                 self.cache.clean = false;
             }
-            if keep_pct_opt.is_some() || resident || (fast_experts && p.fast_mode.is_turbo()) {
+            if mass.is_some()
+                || keep_pct_opt.is_some()
+                || resident
+                || (fast_experts && p.fast_mode.is_turbo())
+            {
                 self.cache.mark_prefill_taint(cur);
                 self.cache.clean = false;
             }
@@ -8253,9 +8304,6 @@ mod v055_ttft_tests {
 
     #[test]
     fn v0519_turbo_prefill_taint_isolates_strict_fast_and_disk_stores() {
-        use crate::engine::{FastConfig, FastMode};
-        use crate::state_store::{Identity, StateStore};
-
         // 1. Validate OXE_TURBO_SKIP_MOE parser (default off/auto -> Strict prefill).
         assert_eq!(parse_turbo_skip_moe("auto").unwrap(), None);
         assert_eq!(parse_turbo_skip_moe("").unwrap(), None);
@@ -8268,6 +8316,18 @@ mod v055_ttft_tests {
         assert_eq!(parse_turbo_skip_moe("65").unwrap(), Some(65));
         assert!(parse_turbo_skip_moe("101").is_err());
         assert!(parse_turbo_skip_moe("bogus").is_err());
+
+        check_turbo_prefill_isolation(false);
+    }
+
+    #[test]
+    fn pyramid_prefill_isolates_strict_fast_and_disk_stores() {
+        check_turbo_prefill_isolation(true);
+    }
+
+    fn check_turbo_prefill_isolation(pyramid: bool) {
+        use crate::engine::{FastConfig, FastMode};
+        use crate::state_store::{Identity, StateStore};
 
         let tok = synth_tokenizer();
         let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
@@ -8289,7 +8349,16 @@ mod v055_ttft_tests {
             w.turbo_skip_moe, None,
             "default :turbo prompt prefill must stay 100% FastMode::Strict unless opted in"
         );
-        w.turbo_skip_moe = Some(60);
+        let turbo = FastMode::Turbo(FastConfig::default_turbo());
+        w.turbo_pyramid_mass = Some(0.88);
+        assert_eq!(w.pyramid_mass(turbo, false, 4096, 256), Some(0.88));
+        assert_eq!(w.pyramid_mass(turbo, false, 4095, 512), None);
+        assert_eq!(w.pyramid_mass(turbo, false, 4096, 255), None);
+        assert_eq!(w.pyramid_mass(turbo, true, 4096, 512), None);
+        if !pyramid {
+            w.turbo_skip_moe = Some(60);
+            assert_eq!(w.pyramid_mass(turbo, false, 4096, 512), None);
+        }
         w.ubatch = 1024;
         let sid = w.engine.state_id().unwrap();
         let ident = Identity::new("test-model", &sid, w.ubatch, "", "test-build", false);
@@ -8339,10 +8408,21 @@ mod v055_ttft_tests {
             FastMode::Strict,
             "engine fast_mode must always reset to Strict after completion"
         );
-        assert!(
-            w.engine.prefill_fast_modes.iter().any(|m| m.is_turbo()),
-            "long-prompt :turbo prefill chunks >= 512 must arm turbo prefill config"
-        );
+        if pyramid {
+            assert!(w
+                .engine
+                .prefill_fast_modes
+                .iter()
+                .all(|m| *m == FastMode::Strict));
+            assert_eq!(w.engine.mass_chunks[0], (0, 1024, true));
+            let &(pos, rows, quiet) = w.engine.mass_chunks.last().unwrap();
+            assert_eq!(pos + rows, prompt.len());
+            assert!(!quiet);
+        } else {
+            assert!(w.engine.prefill_fast_modes.iter().any(|m| m.is_turbo()));
+            assert!(w.engine.mass_chunks.is_empty());
+        }
+        w.engine.mass_chunks.clear();
 
         // 3. Disk persistence (StateStore AND PrefixStore) MUST NEVER persist :turbo-tainted prefill KV!
         assert!(w.stage_persist(Some("s_turbo")).is_none());
@@ -8393,6 +8473,7 @@ mod v055_ttft_tests {
             w.engine.prefill_fast_modes
         );
         assert_eq!(w.cache.prefill_taint_pos, None);
+        assert!(w.engine.mass_chunks.is_empty());
 
         // 6. Re-taint via fresh :turbo (uncached) with disk store cleared so we test pure-RAM
         //    :turbo -> :strict isolation on the exact same prompt: MUST clamp to 0, re-prefill
@@ -8402,6 +8483,7 @@ mod v055_ttft_tests {
         let _ = w.generate(&tok, &prompt, &gp_turbo, &mut |_| true).unwrap();
         assert_eq!(w.cache.prefill_taint_pos, Some(0));
         w.engine.prefill_fast_modes.clear();
+        w.engine.mass_chunks.clear();
         let r_strict = w
             .generate(&tok, &prompt, &gp_strict, &mut |_| true)
             .unwrap();
@@ -8418,6 +8500,7 @@ mod v055_ttft_tests {
         );
         assert_eq!(w.cache.prefill_taint_pos, None);
         assert_eq!(w.cache.fast_taint_pos, None);
+        assert!(w.engine.mass_chunks.is_empty());
         assert_eq!(
             r_strict.tokens, ref_strict.tokens,
             ":turbo -> :strict must produce bit-exact strict output"

@@ -828,6 +828,16 @@ struct fg_ctx {
     int   moe_prune_edge_first = 0;
     int   moe_prune_edge_last = 0;
 
+    // Per-pass state, read by the cached router nodes only during synchronous prefill.
+    struct PrefillMassPrune {
+        float mass_threshold = 0.0f;
+        int min_k = 4, max_k = 8;
+        int edge_first = 4, edge_last = 4;
+        int64_t prompt_len = 0, chunk_pos0 = 0;
+        int64_t sink_tokens = 64, tail_tokens = 256;
+    } prefill_mass;
+    std::atomic<uint64_t> mass_rows{0}, mass_kept{0};
+
     // Fast-mode QSA top-pool cap (decode/verify nt <= FG_GRAPH_SLOTS only; 0 = strict 2048 tokens / 512 pools!)
     int   qsa_fast_top_pools = 0;
 
@@ -13207,6 +13217,21 @@ struct G {
         return cur;
     }
 
+    void bind_prefill_router(FuseBarrier & bar, int64_t nt, int64_t tok_off) {
+#if defined(__ARM_NEON)
+        // Only the streaming batch callback understands -1. ggml_mul would
+        // read skipped expert slots even with zero weights. Require the
+        // zero-aware Qwen4 combine on both the full and DualPipe paths.
+        if (vmode == 0 && nt >= 256 && c.expert_fn && fg_is_qwen4_fast(m) &&
+            ((c.opts.batch_min_tokens > 0 && nt >= c.opts.batch_min_tokens) || nt > c.per_tok_cap)) {
+            bar.tap_ctx = &c;
+            bar.tap_tok_off = tok_off;
+        }
+#else
+        (void) bar; (void) nt; (void) tok_off;
+#endif
+    }
+
     ggml_tensor * build_moe_ffn(ggml_tensor * cur, int il, bool skip_fuse_comb = false) {
         const Layer & L = m.layers[il];
         ggml_tensor * cur_in = cur;
@@ -13216,6 +13241,7 @@ struct G {
             rbar->layer_idx = il;
             const bool allow_fast_decode = (vmode == 1) || (vmode == 0 && n_tokens == 1);
             if (c.expert_fn && allow_fast_decode && n_tokens <= FG_GRAPH_SLOTS) rbar->tap_ctx = &c;
+            else bind_prefill_router(*rbar, n_tokens, 0);
         }
         if (rbar && n_tokens == 1 && il >= 0 && il < N_LAYER)
             rbar->packed_router = m.packed[il].get();
@@ -14004,10 +14030,13 @@ struct G {
         return ggml_silu(ctx0, lo);
     }
 
-    std::pair<ggml_tensor *, ggml_tensor *> build_router_slice(ggml_tensor * cur, int64_t nt, int il) {
+    std::pair<ggml_tensor *, ggml_tensor *> build_router_slice(ggml_tensor * cur, int64_t nt, int il, int64_t tok_off) {
         const Layer & L = m.layers[il];
         FuseBarrier * rbar = (c.opts.fuse & FG_FUSE_ROUTER) ? c.fuse_barrier() : nullptr;
-        if (rbar) rbar->layer_idx = il;
+        if (rbar) {
+            rbar->layer_idx = il;
+            bind_prefill_router(*rbar, nt, tok_off);
+        }
         ggml_tensor * fr = rbar
             ? fuse_build_router(ctx0, rbar, cur, L.ffn_gate_inp, m.shape.active, cols_exact)
             : nullptr;
@@ -14664,7 +14693,7 @@ struct G {
             ffn_in = wait_hc_up_full(up_op, xn, "hc_up_mixed", il);
         }
         NpuAsyncOp sh_op = launch_shexp_gu_full(L, ffn_in, il);
-        auto [sel, weights] = build_router_slice(ffn_in, s.nt, il);
+        auto [sel, weights] = build_router_slice(ffn_in, s.nt, il, s.tok_off);
         ggml_tensor * cur3 = ggml_reshape_3d(ctx0, ffn_in, m.shape.embedding, 1, s.nt);
         ggml_tensor * experts = build_moe_sync_slice(cur3, sel, s.nt, il);
         ggml_tensor * moe_out = build_moe_combine_slice(experts, weights, s.nt, il);
@@ -14778,7 +14807,7 @@ struct G {
 
             // HMX #2: hc_attn_chain(M_attn) || CPU: router(M_ffn)
             NpuAsyncOp hch_attn_op = launch_hc_chain_full(La.hc_attn_down, La.hc_attn_up, xn_attn, "npu_hc_attn_chain_launch", il_attn);
-            auto [s_r, w_r] = build_router_slice(ffn_in, s_ffn.nt, il_ffn);
+            auto [s_r, w_r] = build_router_slice(ffn_in, s_ffn.nt, il_ffn, s_ffn.tok_off);
             sel_ffn = s_r;
             w_ffn = w_r;
             ggml_build_forward_expand(gf, sel_ffn);
@@ -14812,7 +14841,7 @@ struct G {
             ffn_in = wait_hc_up_full(hup_ffn_op, xn_ffn, "hc_ffn_mixed", il_ffn);
 
             NpuAsyncOp hup_attn_op = launch_hc_up_full(La.hc_attn_up, lo_attn, "npu_hc_attn_up_launch", il_attn);
-            auto [s_r, w_r] = build_router_slice(ffn_in, s_ffn.nt, il_ffn);
+            auto [s_r, w_r] = build_router_slice(ffn_in, s_ffn.nt, il_ffn, s_ffn.tok_off);
             sel_ffn = s_r;
             w_ffn = w_r;
             ggml_build_forward_expand(gf, sel_ffn);
@@ -18934,6 +18963,7 @@ static int step_chats(fg_ctx **ctxs,const int32_t *tokens,const int *lengths,int
         bases[i]=c->toks.size();
         total+=n;
         for(int t=starts[i];t<total;++t) if(tokens[t]<0 || tokens[t]>=c->m->tok_embd->ne[1]) return -1;
+        if (c->prefill_mass.mass_threshold != 0.0f) return -5;
         if(count==1 && n==1 && !hidden) {kept[0]=1;return fg_decode(c,tokens,1,nth,logits[0],nullptr);}
         // Strict packed decode can retain prefill callbacks. Every projection
         // is narrower than the first HMX/QSA tile and routed HMX starts at 64.
@@ -22813,6 +22843,23 @@ void fg_ctx_set_moe_prune_v2(fg_ctx * c, float tau, float tau_solo, int min_k, i
     c->moe_prune_edge_last = (edge_last > 0) ? edge_last : 0;
 }
 
+void fg_ctx_set_prefill_mass_prune(fg_ctx * c, float threshold, int64_t prompt_len, int64_t chunk_pos0) {
+    if (!c) return;
+    c->prefill_mass = {};
+    c->mass_rows.store(0, std::memory_order_relaxed);
+    c->mass_kept.store(0, std::memory_order_relaxed);
+    if (!(threshold >= 0.80f && threshold <= 0.95f) || prompt_len < 4096 ||
+        chunk_pos0 < 0 || chunk_pos0 >= prompt_len) return;
+    c->prefill_mass.mass_threshold = threshold;
+    c->prefill_mass.prompt_len = prompt_len;
+    c->prefill_mass.chunk_pos0 = chunk_pos0;
+}
+
+void fg_ctx_prefill_mass_stats(const fg_ctx * c, uint64_t * rows, uint64_t * kept) {
+    *rows = c->mass_rows.load(std::memory_order_relaxed);
+    *kept = c->mass_kept.load(std::memory_order_relaxed);
+}
+
 void fg_ctx_set_qsa_topk(fg_ctx * c, int top_k) {
     if (!c) return;
     if (top_k <= 0) {
@@ -23244,6 +23291,82 @@ int fg_selftest_verify_relax(int nth) {
 
     ggml_free(ctx);
     return ok ? 0 : 1;
+}
+
+// Reuse each fused node across exact and approximate calls. The reference
+// starts with the unmodified router result, including its FP32 tie ordering.
+int fg_selftest_prefill_mass_prune(int nth) {
+    auto model = std::make_unique<fg_model>();
+    model->shape = qwen4_35b_shape;
+    auto c = std::make_unique<fg_ctx>();
+    c->m = model.get();
+    auto check = [&](int nt, int il, int pos, int off, int len, float threshold, bool eligible) {
+        constexpr int E = 64, NE = 64, K = 8;
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> arena(
+            ggml_init({8u << 20, nullptr, false}), ggml_free);
+        auto * ctx = arena.get();
+        if (!ctx) return false;
+        auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, nt);
+        auto * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NE);
+        ggml_set_zero(x);
+        ggml_set_zero(w);
+        // Alternate peaked, intermediate and uniform distributions.
+        for (int e = 0; e < NE; ++e) ((float *) w->data)[e * E] = -0.25f * e;
+        for (int t = 0; t < nt; ++t) ((float *) x->data)[t * E] = t % 3 == 0 ? 8.0f : t % 3 == 1 ? 1.0f : 0.0f;
+        FuseBarrier bar;
+        bar.layer_idx = il;
+        bar.tap_ctx = c.get();
+        bar.tap_tok_off = off;
+        auto * node = fuse_build_router(ctx, &bar, x, w, K);
+        if (!node) return false;
+        auto * ids = (int32_t *) fuse_router_selected(ctx, node, nt, K)->data;
+        auto * weights = (float *) fuse_router_weights(ctx, node, nt, K)->data;
+        auto * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, node);
+        fg_ctx_set_prefill_mass_prune(c.get(), 0, 0, 0);
+        if (ggml_graph_compute_with_ctx(ctx, gf, nth) != GGML_STATUS_SUCCESS) return false;
+        std::vector<int32_t> exact_ids(ids, ids + nt * K);
+        std::vector<float> exact(weights, weights + nt * K);
+        fg_ctx_set_prefill_mass_prune(c.get(), threshold, len, pos);
+        if (ggml_graph_compute_with_ctx(ctx, gf, nth) != GGML_STATUS_SUCCESS) return false;
+        uint64_t rows = 0, kept = 0;
+        for (int t = 0; t < nt; ++t) {
+            const int gpos = pos + off + t;
+            const bool active = eligible && gpos >= 64 && gpos < len - 256;
+            int k = K;
+            double mass = 1.;
+            if (active) {
+                mass = 0.;
+                for (int j = 0; j < K; ++j) {
+                    mass += exact[t*K+j];
+                    if (j >= 3 && mass >= threshold) { k = j+1; break; }
+                }
+                ++rows;
+                kept += k;
+            }
+            double sum = 0.;
+            for (int j = 0; j < K; ++j) {
+                const int i = t*K+j;
+                if (ids[i] != (j < k ? exact_ids[i] : -1) ||
+                    weights[i] != (j < k ? (float) (exact[i] / mass) : 0.f)) return false;
+                sum += weights[i];
+            }
+            if (std::abs(sum - 1.) > 1e-6) return false;
+        }
+        uint64_t actual_rows, actual_kept;
+        fg_ctx_prefill_mass_stats(c.get(), &actual_rows, &actual_kept);
+        return actual_rows == rows && actual_kept == kept;
+    };
+    for (int il : {0, 3, 4, 35, 36, 39, 40}) {
+        if (!check(256, il, 0, 0, 4096, .88f, il == 4 || il == 35)) return 1;
+    }
+    return check(512, 12, 3072, 512, 4096, .80f, true) &&
+           check(256, 12, 2048, 256, 4096, .92f, true) &&
+           check(256, 12, 0, 0, 4095, .88f, false) &&
+           check(256, 12, 0, 0, 4096, NAN, false) &&
+           check(255, 12, 0, 0, 4096, .88f, false) &&
+           check(FG_GRAPH_SLOTS, 12, 64, 0, 4096, .88f, false) &&
+           check(1, 12, 64, 0, 4096, .88f, false) ? 0 : 1;
 }
 
 // Model-free C++ selftest for Lever B (Dynamic MoE Expert Weight-Threshold Pruning):

@@ -709,6 +709,45 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
     }
 
+    // No new barrier. The worker owning a top-k row also trims it before
+    // the expert callback builds buckets. Count all eligible rows, including k=8.
+    auto route_rows = [&]() {
+        auto * owner = static_cast<fg_ctx *>(bar->tap_ctx);
+        const auto * pm = owner ? &owner->prefill_mass : nullptr;
+        const bool mass = nt_full > FG_GRAPH_SLOTS && nt_full >= 256 && pm &&
+            pm->mass_threshold > 0.0f && pm->prompt_len >= 4096 && n_used == pm->max_k &&
+            owner->m && bar->layer_idx >= pm->edge_first &&
+            bar->layer_idx < (int64_t) owner->m->shape.layers - pm->edge_last &&
+            bar->tap_tok_off >= 0 && bar->tap_tok_off <= pm->prompt_len - pm->chunk_pos0 - nt_full;
+        uint64_t rows = 0, kept = 0;
+        for (int64_t t = ith; t < nt; t += nth) {
+            int32_t * ids_t = ids + t * n_used;
+            float * wn_t = wout + t * n_used;
+            fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids_t, wn_t,
+                                   n_exp, n_used, prune_tau, prune_min_k);
+            if (!mass) continue;
+            const int64_t gpos = pm->chunk_pos0 + bar->tap_tok_off + t;
+            if (gpos < pm->sink_tokens || gpos >= pm->prompt_len - pm->tail_tokens) continue;
+            double cum = 0.0;
+            int k = 0;
+            do {
+                cum += wn_t[k++];
+            } while (k < pm->min_k || (cum < pm->mass_threshold && k < pm->max_k));
+            if (!(cum > 0.0) || !std::isfinite(cum)) continue;
+            for (int j = k; j < n_used; ++j) {
+                ids_t[j] = -1;
+                wn_t[j] = 0.0f;
+            }
+            for (int j = 0; j < k; ++j) wn_t[j] = (float) (wn_t[j] / cum);
+            ++rows;
+            kept += k;
+        }
+        if (rows) {
+            owner->mass_rows.fetch_add(rows, std::memory_order_relaxed);
+            owner->mass_kept.fetch_add(kept, std::memory_order_relaxed);
+        }
+    };
+
     auto apply_batch_singleton_prune = [&]() {
         if (adaptive) {
             bar->wait(ith, nth);
@@ -783,10 +822,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         bar->wait(ith, nth);
         if (ith == 0) bar->work_next.store(0, std::memory_order_relaxed);
-        for (int64_t t = ith; t < nt; t += nth) {
-            fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used,
-                                   prune_tau, prune_min_k);
-        }
+        route_rows();
         apply_batch_singleton_prune();
         return;
     }
@@ -818,9 +854,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
         }
         bar->wait(ith, nth);
         if (ith == 0 && route) oxe_silicon_end(!bar->router_failed.load(std::memory_order_relaxed));
-        for (int64_t t = ith; t < nt; t += nth)
-            fuse_router_token_fast(logit + t*n_exp, prob + t*n_exp, ids + t*n_used, wout + t*n_used,
-                                   n_exp, n_used, prune_tau, prune_min_k);
+        route_rows();
         apply_batch_singleton_prune();
         return;
     }
@@ -846,10 +880,7 @@ void fuse_router_op(ggml_tensor * dst, int ith, int nth, void * ud) {
     bar->wait(ith, nth);
 
     // S2: one token per thread (O(n_exp) top-k scan, identical softmax + normalization to fuse_router_token)
-    for (int64_t t = ith; t < nt; t += nth) {
-        fuse_router_token_fast(logit + t * n_exp, prob + t * n_exp, ids + t * n_used, wout + t * n_used, n_exp, n_used,
-                               prune_tau, prune_min_k);
-    }
+    route_rows();
     apply_batch_singleton_prune();
 }
 

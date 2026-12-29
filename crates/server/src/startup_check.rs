@@ -842,6 +842,10 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_STATE_BUDGET_SCOPE", Kind::Any),
     ("OXE_STRICT_T1_TAIL", Kind::Any),
     // v0.5.19 `:turbo`-only Skip-Token MoE prefill (`auto|off|<keep_pct>` in 1..=99)
+    (
+        "OXE_TURBO_PYRAMID_MASS",
+        Kind::Check(check_turbo_pyramid_mass),
+    ),
     ("OXE_TURBO_SKIP_MOE", Kind::Check(check_turbo_skip_moe)),
     ("OXE_URING_SQPOLL", Kind::Any),
     ("OXE_VK_ATTN", Kind::Any),
@@ -1061,6 +1065,10 @@ fn check_mtp_tree(v: &str) -> Result<(), String> {
 /// `OXE_MTP_GUARD` form check (see `mtp_guard::parse`).
 fn check_mtp_guard(v: &str) -> Result<(), String> {
     crate::mtp_guard::parse(v).map(|_| ())
+}
+
+fn check_turbo_pyramid_mass(v: &str) -> Result<(), String> {
+    crate::generate::parse_turbo_pyramid_mass(v).map(|_| ())
 }
 
 /// `OXE_TURBO_SKIP_MOE` form check (see `generate::parse_turbo_skip_moe`).
@@ -1706,6 +1714,10 @@ fn vk_attn_f16_opt_in() {
 #[test]
 fn launch_policy_values_pass_startup_validation() {
     for (key, values) in [
+        (
+            "OXE_TURBO_PYRAMID_MASS",
+            &["off", "auto", "0.80", "0.88", "0.95"][..],
+        ),
         ("OXE_CPU_AVOID_IRQ0", &["0", "off"][..]),
         ("OXE_ALLOW_CPU0", &["0", "1"][..]),
         ("OXE_NEMO_HMX_PREFILL", &["auto"][..]),
@@ -1724,6 +1736,11 @@ fn launch_policy_values_pass_startup_validation() {
             assert!(report.errors.is_empty() && report.warnings.is_empty());
         }
         assert!(!check_env(&[(key.into(), "bad".into())]).errors.is_empty());
+    }
+    for v in ["0.79", "0.96", "NaN", "inf", "on"] {
+        assert!(!check_env(&[("OXE_TURBO_PYRAMID_MASS".into(), v.into())])
+            .errors
+            .is_empty());
     }
     for v in ["-1", "NaN", "1.1"] {
         assert!(!check_env(&[("OXE_DFLASH2_CONF_THRESH".into(), v.into())])

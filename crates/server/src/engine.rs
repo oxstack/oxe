@@ -366,6 +366,19 @@ pub trait Engine: Send + 'static {
     /// Append `tokens` (positions `n_past..`) and return the logits after the last one.
     /// `tokens` is never empty.
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]>;
+    /// A separate entry point keeps approximate routing out of decode, replay and verification.
+    fn supports_prefill_mass(&self) -> bool {
+        false
+    }
+    fn prefill_mass(
+        &mut self,
+        _tokens: &[u32],
+        _quiet: bool,
+        _threshold: f32,
+        _prompt_len: usize,
+    ) -> Result<&[f32]> {
+        Err(EngineError("unsupported prefill routing".into()))
+    }
     fn prefill_resident(&mut self, _tokens: &[u32]) -> Result<&[f32]> {
         Err(EngineError("resident prefill unavailable".into()))
     }
@@ -869,6 +882,8 @@ pub struct StubEngine {
     #[cfg(test)]
     pub fast_experts: bool,
     pub prefill_fast_modes: Vec<FastMode>,
+    #[cfg(test)]
+    pub mass_chunks: Vec<(usize, usize, bool)>,
     pub decode_fast_modes: Vec<FastMode>,
     pub strict_tokens: Vec<u32>,
     pub token_lock_tiers: Vec<u8>,
@@ -914,6 +929,8 @@ impl StubEngine {
             #[cfg(test)]
             fast_experts: false,
             prefill_fast_modes: Vec::new(),
+            #[cfg(test)]
+            mass_chunks: Vec::new(),
             decode_fast_modes: Vec::new(),
             strict_tokens: Vec::new(),
             token_lock_tiers: Vec::new(),
@@ -969,6 +986,24 @@ impl StubEngine {
 }
 
 impl Engine for StubEngine {
+    #[cfg(test)]
+    fn supports_prefill_mass(&self) -> bool {
+        true
+    }
+    #[cfg(test)]
+    fn prefill_mass(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
+        threshold: f32,
+        prompt_len: usize,
+    ) -> Result<&[f32]> {
+        assert_eq!(self.fast_mode, FastMode::Strict);
+        assert!((0.80..=0.95).contains(&threshold));
+        assert!(self.n_past() + tokens.len() <= prompt_len);
+        self.mass_chunks.push((self.n_past(), tokens.len(), quiet));
+        self.prefill(tokens)
+    }
     #[cfg(test)]
     fn approximate_prompt(&self, mode: FastMode) -> bool {
         self.isolate_turbo_prompt && mode.is_turbo()

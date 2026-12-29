@@ -404,6 +404,11 @@ void fg_ctx_set_moe_prune_v2(fg_ctx * c, float tau, float tau_solo, int min_k, i
 void fg_ctx_set_qsa_topk(fg_ctx * c, int top_k);
 int fg_selftest_verify_relax(int nth);
 int fg_selftest_moe_prune(int nth);
+
+// Per-pass Qwen4 prefill only. Zero disables and clears the counters.
+void fg_ctx_set_prefill_mass_prune(fg_ctx * c, float threshold, int64_t prompt_len, int64_t chunk_pos0);
+void fg_ctx_prefill_mass_stats(const fg_ctx * c, uint64_t * rows, uint64_t * kept);
+int fg_selftest_prefill_mass_prune(int nth);
 int fg_selftest_gdn_verify_slab(int nth);
 int fg_selftest_qsa_fast_topk(int nth);
 int fg_selftest_qsa_skip_iq(int nth);

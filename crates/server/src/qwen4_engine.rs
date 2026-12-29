@@ -5101,13 +5101,21 @@ impl Qwen4Engine {
         Ok(())
     }
 
+    fn begin_prompt_chunk(&mut self) {
+        if let Some(d) = &mut self.vdraft {
+            d.reset();
+        }
+        self.repair = None;
+        self.extent = None;
+    }
+
     fn prefill_inner(
         &mut self,
         tokens: &[u32],
         quiet: bool,
         winner: Option<&mut u32>,
     ) -> Result<()> {
-        self.run_passes(tokens, quiet, winner, 0)
+        self.run_passes(tokens, quiet, winner, 0, None)
     }
 
     fn run_passes(
@@ -5116,6 +5124,7 @@ impl Qwen4Engine {
         quiet: bool,
         mut winner: Option<&mut u32>,
         rank: i32,
+        mass: Option<(f32, usize)>,
     ) -> Result<()> {
         // Pause the shared idle worker for prefill as well as single-token decode.
         let bank = self.vdraft.as_ref().and_then(|d| d.bank.clone());
@@ -5166,6 +5175,8 @@ impl Qwen4Engine {
         let strict_w4a8 = self.w4a8_available() && !self.fast_w4a8;
         let passes: Vec<&[u32]> = graph_passes(tokens, npu, strict_w4a8).collect();
         let count = passes.len();
+        let chunk_pos0 = self.n_past();
+        let mut pass_offset = 0;
         let ple_on = self._model.ple_lookahead_enabled();
         let result = passes
             .iter()
@@ -5191,12 +5202,29 @@ impl Qwen4Engine {
                         }
                     }
                 }
-                self.prefill_pass(
-                    pass,
-                    quiet || !last,
-                    if last { winner.take() } else { None },
-                    rank,
-                )?;
+                let out = if last { winner.take() } else { None };
+                if let Some((threshold, prompt_len)) = mass.filter(|_| pass.len() >= 256) {
+                    struct ResetMass<'a>(&'a mut Qwen4Engine);
+                    impl Drop for ResetMass<'_> {
+                        fn drop(&mut self) {
+                            self.0.ctx.set_prefill_mass_prune(0., 0, 0);
+                        }
+                    }
+                    let guard = ResetMass(self);
+                    let pos = chunk_pos0 + pass_offset;
+                    guard
+                        .0
+                        .ctx
+                        .set_prefill_mass_prune(threshold, prompt_len, pos);
+                    guard.0.prefill_pass(pass, quiet || !last, out, rank)?;
+                    if std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1") {
+                        let (rows, kept) = guard.0.ctx.prefill_mass_stats();
+                        eprintln!("qwen4-pyramid pos={pos} rows={rows} kept={kept}");
+                    }
+                } else {
+                    self.prefill_pass(pass, quiet || !last, out, rank)?;
+                }
+                pass_offset += pass.len();
                 #[cfg(feature = "flash-npu")]
                 if let Some(npu) = &self._npu {
                     npu.check_moe_arithmetic().map_err(EngineError)?;
@@ -9099,7 +9127,7 @@ impl Engine for Qwen4Engine {
             return Ok(None);
         }
         let rank = (k as u32).next_power_of_two().max(8) as i32;
-        self.run_passes(&[token], false, None, rank)?;
+        self.run_passes(&[token], false, None, rank, None)?;
         let mut scores = [f32::NEG_INFINITY; 65];
         let mut ids = [0; 64];
         let n = self
@@ -9218,21 +9246,29 @@ impl Engine for Qwen4Engine {
         .then(|| ((rows / 2 + 2048) / 4096) * 4096)
     }
 
+    fn supports_prefill_mass(&self) -> bool {
+        cfg!(all(target_arch = "aarch64", target_os = "linux")) && self._experts.is_some()
+    }
+
+    fn prefill_mass(
+        &mut self,
+        tokens: &[u32],
+        quiet: bool,
+        threshold: f32,
+        prompt_len: usize,
+    ) -> Result<&[f32]> {
+        self.begin_prompt_chunk();
+        self.run_passes(tokens, quiet, None, 0, Some((threshold, prompt_len)))?;
+        Ok(&self.logits)
+    }
+
     fn prefill(&mut self, tokens: &[u32]) -> Result<&[f32]> {
-        if let Some(d) = &mut self.vdraft {
-            d.reset();
-        }
-        self.repair = None;
-        self.extent = None;
+        self.begin_prompt_chunk();
         self.prefill_inner(tokens, false, None)?;
         Ok(&self.logits)
     }
     fn prefill_quiet(&mut self, tokens: &[u32]) -> Result<()> {
-        if let Some(d) = &mut self.vdraft {
-            d.reset();
-        }
-        self.repair = None;
-        self.extent = None;
+        self.begin_prompt_chunk();
         self.prefill_inner(tokens, true, None)
     }
     fn hint_next_prefill_chunk(&mut self, _current_tokens: &[u32], next_tokens: &[u32]) {
