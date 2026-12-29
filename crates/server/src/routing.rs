@@ -9,14 +9,36 @@ use std::sync::{
 
 static BACKEND: OnceLock<&'static str> = OnceLock::new();
 #[cfg(feature = "flash-npu")]
-static W4A8_LAYERS: AtomicU8 = AtomicU8::new(u8::MAX);
+// Publish both counts together when a new engine wakes.
+static W4A8_LAYERS: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
 
 #[cfg(feature = "flash-npu")]
-pub(crate) fn w4a8_coverage(experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>) {
-    W4A8_LAYERS.store(
-        experts.map_or(u8::MAX, |e| e.w4a8_mask().count_ones() as u8),
-        Ordering::Relaxed,
-    );
+fn routed_layers(mask: u64, streaming: bool) -> Option<(usize, usize)> {
+    let layers = mask.count_ones() as usize;
+    // Streaming retains native HMX for the other layers.
+    let cpu = if streaming {
+        0
+    } else {
+        qwen4exp::qwen4_experts::LAYERS - layers
+    };
+    (layers > 0).then_some((layers, cpu))
+}
+
+#[cfg(feature = "flash-npu")]
+pub(crate) fn w4a8_coverage(
+    experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>,
+    npu: Option<&qwen4exp::npu_prefill::Qwen4NpuPrefill>,
+) {
+    *W4A8_LAYERS.lock().unwrap() = experts
+        .and_then(|e| routed_layers(e.w4a8_mask(), npu.is_some_and(|n| n.grouped_prefill())));
+}
+
+#[cfg(feature = "flash-npu")]
+#[test]
+fn grouped_coverage_keeps_lut4_native() {
+    assert_eq!(routed_layers(0, true), None);
+    assert_eq!(routed_layers(0xffffffff00, true), Some((32, 0)));
+    assert_eq!(routed_layers(0xffffffff00, false), Some((32, 8)));
 }
 
 static MODE: AtomicU8 = AtomicU8::new(Mode::Strict as u8);
@@ -280,13 +302,12 @@ pub fn status(decoding: bool) -> serde_json::Value {
     });
     #[cfg(feature = "flash-npu")]
     {
-        let layers = usize::from(W4A8_LAYERS.load(Ordering::Relaxed));
-        let total = qwen4exp::qwen4_experts::LAYERS;
-        if layers <= total {
+        if let Some((layers, cpu)) = *W4A8_LAYERS.lock().unwrap() {
+            let total = qwen4exp::qwen4_experts::LAYERS;
             let mut status = status;
             status["w4a8_layers"] = layers.into();
             status["total_layers"] = total.into();
-            status["cpu_tail_layers"] = (total - layers).into();
+            status["cpu_tail_layers"] = cpu.into();
             return status;
         }
     }

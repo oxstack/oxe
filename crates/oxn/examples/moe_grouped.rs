@@ -33,6 +33,25 @@ fn compare(reference: &[f32], out: &[f32]) -> (f64, f32) {
     (xy / (xx * yy).sqrt(), max)
 }
 
+fn kl(a: &[f32], b: &[f32]) -> f64 {
+    let log_z = |v: &[f32]| {
+        let m = f64::from(v.iter().copied().fold(f32::NEG_INFINITY, f32::max));
+        m + v
+            .iter()
+            .map(|&x| (f64::from(x) - m).exp())
+            .sum::<f64>()
+            .ln()
+    };
+    let (za, zb) = (log_z(a), log_z(b));
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| {
+            let p = f64::from(x) - za;
+            p.exp() * (p - (f64::from(y) - zb))
+        })
+        .sum()
+}
+
 fn main() {
     let path = std::env::args_os().nth(1).expect("first Qwen4 GGUF shard");
     let model = gguf::qwen4::Weights::open(std::path::Path::new(&path)).unwrap();
@@ -77,7 +96,8 @@ fn main() {
         (36, 15),
     ] {
         let mut weights = Vec::new();
-        let mut packed = [Vec::new(), Vec::new()];
+        let mut packed = [Vec::new(), Vec::new(), Vec::new()];
+        let mut sources = Vec::new();
         for (name, o, k) in [("gate", FF, K), ("up", FF, K), ("down", K, FF)] {
             let key = format!("blk.{layer}.ffn_{name}_exps.weight");
             let (shard, t) = model.tensors.iter().find(|(_, t)| t.name == key).unwrap();
@@ -99,19 +119,43 @@ fn main() {
             weights.push(matrix);
             let mut native = vec![0; len];
             repack(ty, raw, &mut native, o, k);
-            for (dst, kind) in packed
-                .iter_mut()
-                .zip([MOE_KIND_W4A8, MOE_KIND_W4A8_GROUPED])
-            {
-                let offset = dst.len();
-                dst.resize(offset + oxn::moe_matrix_bytes(kind, o as u32, k as u32), 0);
-                let pack = if kind == MOE_KIND_W4A8 {
-                    oxn::wfmt::pack_moe_w4a8_from_q45k_8x8
-                } else {
-                    oxn::wfmt::pack_moe_grouped_from_q45k_8x8
-                };
-                pack(&mut dst[offset..], &native, o, k, q5);
+            sources.push((native, o, k, q5));
+        }
+        let kinds = [MOE_KIND_W4A8, MOE_KIND_W4A8_GROUPED, MOE_KIND_W4A8_GROUPED];
+        for (idx, ((dst, kind), pack)) in packed
+            .iter_mut()
+            .zip(kinds)
+            .zip([
+                oxn::wfmt::pack_moe_w4a8_from_q45k_8x8,
+                oxn::wfmt::pack_moe_grouped_from_q45k_8x8,
+                oxn::wfmt::pack_moe_grouped_direct,
+            ])
+            .enumerate()
+        {
+            let mut times = Vec::new();
+            dst.resize(
+                2 * oxn::moe_matrix_bytes(kind, FF as u32, K as u32)
+                    + oxn::moe_matrix_bytes(kind, K as u32, FF as u32),
+                0,
+            );
+            for _ in 0..8 {
+                let start = Instant::now();
+                let mut offset = 0;
+                for (src, o, k, q5) in &sources {
+                    let end = offset + oxn::moe_matrix_bytes(kind, *o as u32, *k as u32);
+                    pack(&mut dst[offset..end], src, *o, *k, *q5);
+                    offset = end;
+                }
+                std::hint::black_box(&dst);
+                times.push(start.elapsed().as_nanos());
             }
+            times.remove(0);
+            times.sort_unstable();
+            let method = ["coarse", "fit", "direct"][idx];
+            println!(
+                "pack method={method} layer={layer} kind={kind} median_us={:.3}",
+                times[3] as f64 / 1000.
+            );
         }
         let mut gate = Vec::new();
         let mut full = Vec::new();
@@ -125,7 +169,8 @@ fn main() {
             gate.extend(g);
             full.extend(project(&weights[2], &u));
         }
-        for (data, kind) in packed.iter().zip([MOE_KIND_W4A8, MOE_KIND_W4A8_GROUPED]) {
+        let mut fitted = Vec::new();
+        for (idx, (data, kind)) in packed.iter().zip(kinds).enumerate() {
             assert!(data.len() <= wb.len);
             // SAFETY: bounded disjoint copy before launch with no outstanding work.
             unsafe {
@@ -159,6 +204,23 @@ fn main() {
                 let out: Vec<_> = (0..ROWS * width)
                     .map(|i| half_to_f32(yt[tile(i / width, i % width)]))
                     .collect();
+                if width == K && idx == 1 {
+                    fitted = out.clone();
+                }
+                if width == K && idx == 2 {
+                    let mean_kl = fitted
+                        .as_chunks::<K>()
+                        .0
+                        .iter()
+                        .zip(out.as_chunks::<K>().0.iter())
+                        .map(|(a, b)| kl(a, b))
+                        .sum::<f64>()
+                        / ROWS as f64;
+                    println!(
+                        "direct vs fit layer={layer} cos={:.9} mean_row_kl={mean_kl:.9}",
+                        compare(&fitted, &out).0
+                    );
+                }
                 let (cos, max) = compare(reference, &out);
                 let peak = reference.iter().fold(0f32, |p, v| p.max(v.abs()));
                 let peak_error = max / peak;
@@ -171,7 +233,7 @@ fn main() {
                         cos
                     })
                     .fold(1., f64::min);
-                println!("{} layer={layer} expert={expert} kind={kind} width={width} cos={cos:.9} worst_row={worst:.9} max_abs={max:.9} peak_error={peak_error:.9} median_us={:.2}", dev.name(), times[times.len()/2] as f64/1000.);
+                println!("{} path={idx} layer={layer} expert={expert} kind={kind} width={width} cos={cos:.9} worst_row={worst:.9} max_abs={max:.9} peak_error={peak_error:.9} median_us={:.2}", dev.name(), times[times.len()/2] as f64/1000.);
                 if kind == MOE_KIND_W4A8_GROUPED {
                     passed &= cos >= 0.997 && worst >= 0.997 && peak_error <= 0.10;
                 }

@@ -399,6 +399,8 @@ struct PdUsage {
     stream_active: AtomicBool,
     verify_hmx_mode: AtomicU8,
     grouped_admitted: AtomicBool,
+    grouped_prefill: AtomicBool,
+    grouped_waves: AtomicU64,
     stream_capable: AtomicBool,
 }
 
@@ -423,6 +425,8 @@ impl PdUsage {
             stream_active: AtomicBool::new(false),
             verify_hmx_mode: AtomicU8::new(vmode),
             grouped_admitted: AtomicBool::new(false),
+            grouped_prefill: AtomicBool::new(false),
+            grouped_waves: AtomicU64::new(0),
             stream_capable: AtomicBool::new(false),
         }
     }
@@ -2904,12 +2908,16 @@ impl Qwen4NpuPrefill {
         let moe_slab_supported = ctx.supports_moe_ffn_slab();
         let moe_gather_rows_supported = ctx.supports_moe_ffn_gather_rows();
         let moe_w4a8_supported = ctx.supports_moe_ffn_w4a8();
-        let moe_w4a8_active =
-            moe_w4a8_supported && w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off;
-        // No fallback to coarse verify when a grouped command cannot be issued.
-        let moe_w4a8_active = moe_w4a8_active
-            && (pd_usage.verify_hmx_mode.load(Ordering::Relaxed) != 3
-                || ctx.supports_moe_w4a8_grouped());
+        // An explicit stream request owns the format, including on old
+        // skeletons where the only safe fallback is native arithmetic.
+        let stream = std::env::var("OXE_W4A8_GROUPED_PREFILL").as_deref() == Ok("1");
+        let grouped = stream || pd_usage.verify_hmx_mode.load(Ordering::Relaxed) == 3;
+        let moe_w4a8_active = moe_w4a8_supported
+            && (stream || w4a8_moe_prepare_mode() != oxn::wfmt::W4a8MoeMode::Off)
+            && (!grouped || ctx.supports_moe_w4a8_grouped());
+        pd_usage
+            .grouped_prefill
+            .store(stream && moe_w4a8_active, Ordering::Release);
         let hc_chain_supported = ctx.supports_hc_chain();
         let hc_pre_gated_env = std::env::var("OXE_NPU_HC_PRE_GATED")
             .map(|v| v != "0")
@@ -3149,7 +3157,7 @@ impl Qwen4NpuPrefill {
 
     fn try_alloc_moe_staging_all(
         ctx: &NpuCtx,
-        _pd_usage: &PdUsage,
+        pd_usage: &PdUsage,
         moe_slab_supported: bool,
         moe_gather_rows_supported: bool,
         moe_w4a8_active: bool,
@@ -3159,7 +3167,7 @@ impl Qwen4NpuPrefill {
         // - `ns == 1`: separate `w=128..32 MiB`, `x=32 MiB`, `y=32 MiB`, `d=64 KiB` (`xy_half=16 MiB`).
         // - `ns == 2`: separate `w=64..16 MiB`, `x=16 MiB`, `y=16 MiB`, `d=64 KiB` (`xy_half=8 MiB`),
         //   falling back to compact fused `xyd` if slots/IOVA are tight.
-        // - `ns == 4`: separate power-of-2 `w=32..16 MiB`, `x=16 MiB`, `y=16 MiB`, `d=64 KiB`
+        // - `ns == 4`: separate power-of-2 `w=64..16 MiB`, `x=16 MiB`, `y=16 MiB`, `d=64 KiB`
         //   (`xy_half=8 MiB` instead of `7.5 MiB` total / `3.75 MiB` per bank so waves don't shatter
         //   into 1,000+ tiny FastRPC ioctls), falling back to compact fused `xyd` if needed.
         // - `ns == 3` / other: compact fused `16 MiB w` + `16 MiB xyd` (2 FastRPC slots).
@@ -3169,12 +3177,28 @@ impl Qwen4NpuPrefill {
         let mut any_fused = false;
         let mut last_err = String::new();
         for s in 0..ns {
+            // Leave room for X/Y, descriptors, attention and a lazy batch
+            // command buffer under the conservative multi-session PD limit.
+            let wide = pd_usage.grouped_prefill.load(Ordering::Acquire)
+                && crate::qwen4_experts::moe_multiwave_enabled()
+                && pd_usage.used_slots(s) + 6 <= oxn::MAX_SLOTS
+                && pd_usage.reserved_bytes(s) + (112 << 20) <= 850 << 20;
             let res = match ns {
                 1 => Self::try_alloc_moe_staging_on_separate(ctx, s, 128 << 20, 32 << 20, 32 << 20),
                 2 => Self::try_alloc_moe_staging_on_separate(ctx, s, 64 << 20, 16 << 20, 16 << 20)
                     .or_else(|_| Self::try_alloc_moe_staging_on_fused(ctx, s)),
-                4 => Self::try_alloc_moe_staging_on_separate(ctx, s, 32 << 20, 16 << 20, 16 << 20)
-                    .or_else(|_| Self::try_alloc_moe_staging_on_fused(ctx, s)),
+                3 if wide => {
+                    Self::try_alloc_moe_staging_on_separate(ctx, s, 64 << 20, 16 << 20, 16 << 20)
+                        .or_else(|_| Self::try_alloc_moe_staging_on_fused(ctx, s))
+                }
+                4 => Self::try_alloc_moe_staging_on_separate(
+                    ctx,
+                    s,
+                    if wide { 64 << 20 } else { 32 << 20 },
+                    16 << 20,
+                    16 << 20,
+                )
+                .or_else(|_| Self::try_alloc_moe_staging_on_fused(ctx, s)),
                 _ => Self::try_alloc_moe_staging_on_fused(ctx, s),
             };
             match res {
@@ -3566,10 +3590,29 @@ impl Qwen4NpuPrefill {
         self.pd_usage.verify_hmx_mode.store(3, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_grouped_prefill_for_test(&self) {
+        self.pd_usage.grouped_prefill.store(true, Ordering::Release);
+    }
+
+    pub fn grouped_prefill(&self) -> bool {
+        self.pd_usage.grouped_prefill.load(Ordering::Acquire) && self.moe_w4a8_active()
+    }
+
+    pub(crate) fn record_grouped_wave(&self) {
+        self.pd_usage.grouped_waves.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn grouped_waves(&self) -> u64 {
+        self.pd_usage.grouped_waves.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn grouped_verify(&self) -> bool {
         // A request on an older skeleton or with mirrors disabled must
         // leave the native prefill scheduler unchanged.
-        self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) == 3 && self.moe_w4a8_active()
+        self.pd_usage.verify_hmx_mode.load(Ordering::Acquire) == 3
+            && self.moe_w4a8_active()
+            && !self.grouped_prefill()
     }
 
     /// True when `OXE_QWEN4_VERIFY_HMX` enables concurrent `M=4..31` HMX+CPU verify split.
@@ -3716,7 +3759,9 @@ impl Qwen4NpuPrefill {
     /// Stable arithmetic identity tag for Wave 12 W4A8 MoE (`"w4a8"` when active, `"strict"`
     /// otherwise), so W4A8 checkpoints never collide with strict Q4_K/LUT4/W8 checkpoints.
     pub fn moe_w4a8_identity(&self) -> &'static str {
-        if self.moe_w4a8_active() {
+        if self.grouped_prefill() {
+            "grouped"
+        } else if self.moe_w4a8_active() {
             "w4a8"
         } else {
             "strict"

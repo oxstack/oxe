@@ -2466,18 +2466,11 @@ impl Backend for Emu {
                                 for i in 0..4 {
                                     let meta = 512 + 128 * (i * 8 / size) + 2 * nl;
                                     let (mult, offset) = if group {
-                                        (
-                                            u16_at(tile, meta) as i16 as i32,
-                                            u16_at(tile, meta + 64) as i16 as i32,
-                                        )
+                                        (u16_at(tile, meta) as i16, u16_at(tile, meta + 64) as i16)
                                     } else {
                                         (128, -1024)
                                     };
-                                    let expand = |q: u8| {
-                                        (((i32::from(q) * mult + offset + 64) >> 7)
-                                            .clamp(-128, 127))
-                                            as i8
-                                    };
+                                    let expand = |q| crate::wfmt::expand_q7(q, mult, offset);
                                     let base = i * 128 + nl * 4;
                                     for mm in 0..4 {
                                         let p = tile[base + mm];
@@ -8292,6 +8285,82 @@ mod tests {
             emu.free_last(ob).unwrap();
             emu.free_last(kvb).unwrap();
             emu.free_last(qb).unwrap();
+        }
+    }
+
+    #[test]
+    fn grouped_qwen4_direct_and_fit_match_on_exact_grids() {
+        use crate::{moe_matrix_bytes, wfmt, MOE_KIND_W4A8_GROUPED as KIND};
+        let (k, ff) = (2048usize, 512usize);
+        let gate = moe_matrix_bytes(KIND, ff as u32, k as u32);
+        let down = moe_matrix_bytes(KIND, k as u32, ff as u32);
+        let mut emu = Emu::with_moe_caps(8 << 20, 1, crate::CAPS_ALL);
+        let xb = emu.alloc(0, 32 * k * 2).unwrap();
+        let yb = emu.alloc(0, 32 * k * 2).unwrap();
+        let wb = emu.alloc(0, 2 * gate + down).unwrap();
+        let db = emu.alloc(0, 4096).unwrap();
+        // SAFETY: the sole descriptor fits in the fresh 4 KiB buffer.
+        unsafe { db.ptr.cast::<MoeDesc>().write(MoeDesc::new(0, 0, 0, 1)) };
+        let mut seed = 0x51c8;
+        let input: Vec<_> = (0..32 * k)
+            .map(|_| f32_to_half(rand_f(&mut seed, 1.)))
+            .collect();
+        write_u16(&xb, 0, &input);
+        let args = MoeFfnArgs {
+            x_slot: xb.slot,
+            w_slot: wb.slot,
+            y_slot: yb.slot,
+            d_slot: db.slot,
+            k: k as u32,
+            ff: ff as u32,
+            experts: 1,
+            gate_kind: KIND,
+            down_kind: KIND,
+            ..Default::default()
+        };
+        let mut reference = None;
+        for pack in [
+            wfmt::pack_moe_grouped_from_q45k_8x8,
+            wfmt::pack_moe_grouped_direct,
+        ] {
+            // SAFETY: one complete expert. No command is in flight during packing.
+            let packed = unsafe { std::slice::from_raw_parts_mut(wb.ptr, 2 * gate + down) };
+            for (i, dst) in [0..gate, gate..2 * gate, 2 * gate..2 * gate + down]
+                .into_iter()
+                .enumerate()
+            {
+                let q5 = i == 2;
+                let block = if q5 { 1408 } else { 1152 };
+                let mut src = vec![0; k * ff / 2048 * block];
+                for (n, b) in src.chunks_exact_mut(block).enumerate() {
+                    for d in b[..16].as_chunks_mut::<2>().0 {
+                        *d = f32_to_half(0.001).to_le_bytes();
+                    }
+                    for sc in b[32..128].as_chunks_mut::<12>().0 {
+                        sc[..4].fill(1);
+                        sc[8..].fill(1);
+                    }
+                    // Each half-group visits all 16 levels. Q5 uses even codes
+                    // from 0 to 30, with the fifth bit in a separate plane.
+                    for pos in 0..256 {
+                        let x = ((n + pos / 64 * 8 + pos % 8 + i) % 16) as u8;
+                        let q = if q5 { 2 * x } else { x };
+                        if q5 && q >= 16 {
+                            b[128 + pos] = 255;
+                        }
+                        for pair in 0..4 {
+                            b[block - 1024 + pair * 256 + pos] = (q & 15) * 17;
+                        }
+                    }
+                }
+                let (o, k) = if q5 { (k, ff) } else { (ff, k) };
+                pack(&mut packed[dst], &src, o, k, q5);
+            }
+            emu.moe_ffn(0, &args).unwrap();
+            let result = read_u16(&yb, 0, 32 * k);
+            assert!(result.iter().any(|&x| half_to_f32(x).abs() > 0.));
+            assert!(result.iter().all(|&x| half_to_f32(x).is_finite()));
+            assert!(reference.get_or_insert_with(|| result.clone()) == &result);
         }
     }
 

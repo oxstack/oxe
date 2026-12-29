@@ -119,6 +119,7 @@ pub(crate) const ARITH_KNOBS: &[&str] = &[
     // (also encoded in `npu_prefill_identity` / `arith_id` / `state_id`).
     "OXE_NPU_TRIPLE_MOE",
     "OXN_W4A8_MOE",
+    "OXE_W4A8_GROUPED_PREFILL",
     "OXN_W8A8",
     // v0.1.3 (lane A, PREFILL-LONG): the prefill attention path and the fused-attention cutoffs.
     // An engine that picks fa2 by itself (auto at 256K, no variable set) must key on its actual

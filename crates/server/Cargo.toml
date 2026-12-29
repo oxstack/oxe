@@ -75,3 +75,7 @@ flash-npu-device = ["flash-npu", "npu-device", "qwen4exp/npu-device"]
 [[example]]
 name = "resident_parity"
 required-features = ["resident"]
+
+[[example]]
+name = "qwen_grouped"
+required-features = ["flash-npu", "npu-device"]

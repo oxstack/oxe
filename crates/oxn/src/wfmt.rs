@@ -428,6 +428,27 @@ pub fn pack_moe_grouped_from_q45k_8x8(dst: &mut [u8], src: &[u8], o: usize, k: u
     pack_q45k_rows(dst, src, o, k, is_q5, true);
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod grouped;
+
+/// Stream a native matrix to a grouped HMX bank. Keep the iterative fit
+/// available for reference measurements and resident verify mirrors.
+pub fn pack_moe_grouped_direct(dst: &mut [u8], src: &[u8], o: usize, k: usize, is_q5: bool) {
+    assert!((1..=4096).contains(&o) && o.is_multiple_of(32));
+    assert!((1..=4096).contains(&k) && k.is_multiple_of(256));
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: this branch is compiled only for NEON targets.
+    unsafe {
+        if is_q5 {
+            grouped::pack::<true>(dst, src, o, k);
+        } else {
+            grouped::pack::<false>(dst, src, o, k);
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    pack_moe_grouped_from_q45k_8x8(dst, src, o, k, is_q5);
+}
+
 fn fit_grid(group: &[f32]) -> (f32, f32) {
     let mut base = group.iter().copied().fold(f32::INFINITY, f32::min);
     let high = group.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -454,6 +475,14 @@ fn fit_grid(group: &[f32]) -> (f32, f32) {
         base = (sy - scale * sx) / n;
     }
     (scale, base)
+}
+
+/// HVX multiplies and adds in halfwords before the rounded saturating shift.
+/// Use the same arithmetic for the scalar bias and the emulator's dot product.
+#[inline]
+pub(crate) fn expand_q7(q: u8, mult: i16, offset: i16) -> i8 {
+    let affine = i16::from(q).wrapping_mul(mult).wrapping_add(offset);
+    ((i32::from(affine) + 64) >> 7).clamp(-128, 127) as i8
 }
 
 fn pack_grouped_row(strip: &mut [u8], lane: usize, row: &[f32], grid: &[(f32, f32)], fit: bool) {
@@ -488,8 +517,7 @@ fn pack_grouped_row(strip: &mut [u8], lane: usize, row: &[f32], grid: &[(f32, f3
                 } else {
                     tile[at] |= q << 4;
                 }
-                sum += ((i32::from(q) * i32::from(mult) + i32::from(offset) + 64) >> 7)
-                    .clamp(-128, 127);
+                sum += i32::from(expand_q7(q, mult, offset));
             }
         }
     }
@@ -1690,6 +1718,110 @@ mod tests {
             pack_w8a8_worker_row(&mut actual, row, &data, &mut scratch);
         }
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn grouped_direct_exact_grids_and_bias() {
+        let mut rng = Rng(0x9876_abcd);
+        for (o, k) in [(512, 2048), (2048, 512)] {
+            for q5 in [false, true] {
+                // All 16 levels, with Q5 codes spaced by two. Both fits
+                // recover this grid exactly, including the high bit plane.
+                let block = if q5 { 1408 } else { 1152 };
+                let mut src = vec![0; (o / 8) * (k / 256) * block];
+                for b in src.chunks_exact_mut(block) {
+                    for d in b[..32].as_chunks_mut::<2>().0 {
+                        *d = tiles::f32_to_half(0.125).to_le_bytes();
+                    }
+                    for x in &mut b[32..128] {
+                        *x = rng.next() as u8 | 1;
+                    }
+                    for ib in 0..8 {
+                        for j in 0..8 {
+                            let start = rng.below(16);
+                            for pos in 0..32 {
+                                let q = (((pos + start) % 16) << usize::from(q5)) as u8;
+                                let off = pos / 8 * 64 + j * 8 + pos % 8;
+                                b[block - 1024 + ib / 2 * 256 + off] |= (q & 15) << (4 * (ib % 2));
+                                if q5 {
+                                    b[128 + off] |= (q >> 4) << ib;
+                                }
+                            }
+                        }
+                    }
+                }
+                let len = crate::moe_matrix_bytes(crate::MOE_KIND_W4A8_GROUPED, o as u32, k as u32);
+                let mut expected = vec![0; len];
+                let mut actual = vec![0xff; len];
+                pack_moe_grouped_from_q45k_8x8(&mut expected, &src, o, k, q5);
+                pack_moe_grouped_direct(&mut actual, &src, o, k, q5);
+                assert_eq!(
+                    actual.iter().zip(&expected).position(|(x, y)| x != y),
+                    None,
+                    "o={o} k={k} q5={q5}"
+                );
+                src.fill(0);
+                pack_moe_grouped_direct(&mut actual, &src, o, k, q5);
+                assert!(actual.iter().all(|&v| v == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_direct_bias_matches_expansion_on_occupied_ranges() {
+        let mut rng = Rng(0x139a_7c30);
+        for k in [512, 2048] {
+            let split = k == 512;
+            let bytes = if split { 768 } else { 640 };
+            for q5 in [false, true] {
+                let block = if q5 { 1408 } else { 1152 };
+                let mut src = vec![0; 4 * (k / 256) * block];
+                for b in src.chunks_exact_mut(block) {
+                    for x in b.iter_mut() {
+                        *x = rng.next() as u8;
+                    }
+                    for d in b[..32].as_chunks_mut::<2>().0 {
+                        *d = tiles::f32_to_half(0.125).to_le_bytes();
+                    }
+                    // Lane zero of each Q4 octet has scale 3, base -8 and
+                    // code 3. Both Q7 coefficients saturate. The resulting
+                    // halfword is -3, which rounds to zero.
+                    if !q5 {
+                        for sc in b[32..128].as_chunks_mut::<12>().0 {
+                            sc[0] = 24;
+                            sc[4] = 32;
+                        }
+                        b[16..18].copy_from_slice(&tiles::f32_to_half(0.25).to_le_bytes());
+                        for chunk in b[128..].as_chunks_mut::<64>().0 {
+                            chunk[..8].fill(0x33);
+                        }
+                    }
+                }
+                let mut strip = vec![0; k / 32 * bytes + 256];
+                pack_moe_grouped_direct(&mut strip, &src, 32, k, q5);
+                let (tiles, trailer) = strip.split_at(k / 32 * bytes);
+                for lane in 0..32 {
+                    let mut sum = 0i32;
+                    for tile in tiles.chunks_exact(bytes) {
+                        let read = |pos| i16::from_le_bytes([tile[pos], tile[pos + 1]]);
+                        for i in 0..4 {
+                            let meta = 512 + 2 * lane + if split { i / 2 * 128 } else { 0 };
+                            let pos = i * 128 + lane * 4;
+                            for &pair in &tile[pos..pos + 4] {
+                                for q in [pair & 15, pair >> 4] {
+                                    sum += i32::from(expand_q7(q, read(meta), read(meta + 64)));
+                                }
+                            }
+                        }
+                    }
+                    if !q5 && lane % 8 == 0 {
+                        assert_eq!(sum, 0);
+                    }
+                    let start = 128 + 4 * lane;
+                    assert_eq!(&trailer[start..start + 4], &(-128 * sum).to_le_bytes());
+                }
+            }
+        }
     }
 
     #[test]

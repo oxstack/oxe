@@ -3203,9 +3203,38 @@ pub struct Qwen4Snapshot {
     toks: Vec<u32>,
 }
 
-#[cfg(feature = "flash-npu")]
-fn admitted_w4a8(experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>) -> bool {
-    experts.is_some_and(|e| e.w4a8_mask() != 0)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RoutedMoe {
+    Native,
+    #[cfg(any(feature = "flash-npu", test))]
+    Mirror,
+    #[cfg(any(feature = "flash-npu", test))]
+    Grouped(u64),
+}
+
+impl RoutedMoe {
+    #[cfg(feature = "flash-npu")]
+    fn admitted(
+        npu: &qwen4exp::npu_prefill::Qwen4NpuPrefill,
+        experts: Option<&qwen4exp::qwen4_experts::Qwen4Experts>,
+    ) -> Self {
+        match experts.map_or(0, |e| e.w4a8_mask()) {
+            0 => Self::Native,
+            mask if npu.grouped_prefill() => Self::Grouped(mask),
+            _ => Self::Mirror,
+        }
+    }
+
+    fn tag(self, npu: bool) -> String {
+        match self {
+            Self::Native if npu => " w4a8_moe=0".into(),
+            Self::Native => String::new(),
+            #[cfg(any(feature = "flash-npu", test))]
+            Self::Mirror => " w4a8_moe=1 fast_only=1".into(),
+            #[cfg(any(feature = "flash-npu", test))]
+            Self::Grouped(mask) => format!(" w4a8_moe=grouped layers={mask:x} fast_only=1"),
+        }
+    }
 }
 
 fn format_qwen4_arith_id(
@@ -3213,18 +3242,12 @@ fn format_qwen4_arith_id(
     gpu_mode: Option<&str>,
     kv_v_q4: bool,
     qsa_attn_id: &str,
-    w4a8_moe: bool,
+    w4a8_moe: RoutedMoe,
     w8a8_dense: &str,
 ) -> String {
     let npu_tag = npu_mode.unwrap_or("none");
     let gpu_tag = gpu_mode.unwrap_or("none");
-    let w4a8_tag = if w4a8_moe {
-        " w4a8_moe=1 fast_only=1"
-    } else if npu_mode.is_some() {
-        " w4a8_moe=0"
-    } else {
-        ""
-    };
+    let w4a8_tag = w4a8_moe.tag(npu_mode.is_some());
     let w8a8_tag = if w8a8_dense != "off" {
         format!(" w8a8={w8a8_dense}")
     } else {
@@ -3436,15 +3459,11 @@ fn format_qwen4_state_id_prefix(
     threads_batch: usize,
     has_mtp: usize,
     kv_v_q4: bool,
-    w4a8_moe: bool,
+    w4a8_moe: RoutedMoe,
     w8a8_dense: &str,
 ) -> String {
     let kv_tag = if kv_v_q4 { " kv=q80k_q40v" } else { "" };
-    let w4a8_tag = if w4a8_moe {
-        " w4a8_moe=1 fast_only=1"
-    } else {
-        ""
-    };
+    let w4a8_tag = w4a8_moe.tag(false);
     let w8a8_tag = if w8a8_dense != "off" {
         format!(" w8a8={w8a8_dense}")
     } else {
@@ -3533,7 +3552,7 @@ pub struct Qwen4Engine {
     sleeping: bool,
     expert_path: std::path::PathBuf,
     #[cfg(feature = "flash-npu")]
-    npu_profile: Option<(String, bool, &'static str, bool, &'static str)>,
+    npu_profile: Option<(String, bool, &'static str, RoutedMoe, &'static str)>,
     context: usize,
     threads: usize,
     threads_verify: usize,
@@ -4370,7 +4389,7 @@ impl Qwen4Engine {
         };
         // Residency is known only after admitting expert slabs.
         #[cfg(feature = "flash-npu")]
-        crate::routing::w4a8_coverage(experts.as_deref().filter(|e| e.w4a8_mask() != 0));
+        crate::routing::w4a8_coverage(experts.as_deref(), npu.as_deref());
         let resident = experts.as_ref().is_some_and(|e| e.is_fully_resident());
         let high_resident = resident
             || (sched::calibrated_x_plus()
@@ -4467,15 +4486,16 @@ impl Qwen4Engine {
         qwen4exp::graph::set_dense_gemm(true);
         #[cfg(feature = "flash-npu")]
         let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) =
-            npu.as_deref().map_or(("qsa-off", false, "off"), |n| {
-                (
-                    n.qsa_attn_identity(),
-                    admitted_w4a8(experts.as_deref()),
-                    n.w8a8_identity(),
-                )
-            });
+            npu.as_deref()
+                .map_or(("qsa-off", RoutedMoe::Native, "off"), |n| {
+                    (
+                        n.qsa_attn_identity(),
+                        RoutedMoe::admitted(n, experts.as_deref()),
+                        n.w8a8_identity(),
+                    )
+                });
         #[cfg(not(feature = "flash-npu"))]
-        let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) = ("qsa-off", false, "off");
+        let (qsa_attn_tag, w4a8_moe_active, w8a8_dense_tag) = ("qsa-off", RoutedMoe::Native, "off");
         let has_mtp = usize::from(mtp.is_some());
         let mut prefix = format_qwen4_state_id_prefix(
             context,
@@ -4871,16 +4891,27 @@ impl Qwen4Engine {
     fn routed_verify_mask(&self) -> u64 {
         self._experts
             .as_ref()
-            .filter(|_| self.fast_w4a8)
+            .filter(|_| self.fast_w4a8 && self.has_w4a8_mirrors())
             .map_or(0, |e| e.w4a8_mask())
     }
 
-    // Use the same post-admission mask for strict graph sizing and fast routing.
-    // Capability alone does not imply any mirrors fit.
+    // Streaming retains native HMX. Only mirror admission changes strict
+    // graph sizing or allows routed speculative verify.
+    fn has_w4a8_mirrors(&self) -> bool {
+        #[cfg(feature = "flash-npu")]
+        {
+            self.w4a8_available() && self._npu.as_ref().is_some_and(|n| !n.grouped_prefill())
+        }
+        #[cfg(not(feature = "flash-npu"))]
+        {
+            false
+        }
+    }
+
     fn w4a8_available(&self) -> bool {
         #[cfg(feature = "flash-npu")]
         {
-            admitted_w4a8(self._experts.as_deref())
+            self._experts.as_ref().is_some_and(|e| e.w4a8_mask() != 0)
         }
         #[cfg(not(feature = "flash-npu"))]
         {
@@ -5163,7 +5194,7 @@ impl Qwen4Engine {
         if let Some(experts) = &self._experts {
             experts.set_allow_routed_w4a8(self.fast_w4a8);
         }
-        let strict_w4a8 = self.w4a8_available() && !self.fast_w4a8;
+        let strict_w4a8 = self.has_w4a8_mirrors() && !self.fast_w4a8;
         let passes: Vec<&[u32]> = graph_passes(tokens, npu, strict_w4a8).collect();
         let count = passes.len();
         let ple_on = self._model.ple_lookahead_enabled();
@@ -8682,7 +8713,7 @@ impl Qwen4Engine {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         release_metal_scratch();
         #[cfg(feature = "flash-npu")]
-        crate::routing::w4a8_coverage(None);
+        crate::routing::w4a8_coverage(None, None);
         // 2. Stop prewarm thread and drop `_experts` BEFORE `_npu` (hot experts hold rpcmem).
         self.expert_monitor.store(None);
         if let Some(mut exp) = self._experts.take() {
@@ -8963,7 +8994,7 @@ impl Engine for Qwen4Engine {
             if let (Some(n), Some((_, _, qsa, moe, dense))) = (&npu, &self.npu_profile) {
                 if (
                     n.qsa_attn_identity(),
-                    admitted_w4a8(experts.as_deref()),
+                    RoutedMoe::admitted(n, experts.as_deref()),
                     n.w8a8_identity(),
                 ) != (*qsa, *moe, *dense)
                 {
@@ -8980,9 +9011,7 @@ impl Engine for Qwen4Engine {
                 }
                 let routed = self.routed_verify_mask();
                 Self::attach_npu(&mut self.ctx, &self._npu, verify_hmx_allowed, routed);
-                crate::routing::w4a8_coverage(
-                    self._experts.as_deref().filter(|e| e.w4a8_mask() != 0),
-                );
+                crate::routing::w4a8_coverage(self._experts.as_deref(), self._npu.as_deref());
             }
             if metal_admission(&mut self.ctx, self._experts.as_deref())? != self.admission {
                 return Err(EngineError(
@@ -9246,7 +9275,7 @@ impl Engine for Qwen4Engine {
         let first_pass = graph_passes(
             next_tokens,
             self.npu_active(),
-            self.w4a8_available() && !self.fast_w4a8,
+            self.has_w4a8_mirrors() && !self.fast_w4a8,
         )
         .next()
         .unwrap_or(next_tokens);
@@ -9629,7 +9658,7 @@ impl Engine for Qwen4Engine {
                 || std::env::var("OXE_TRIPLE_AUDIT").as_deref() == Ok("1")
             {
                 let (cpu, wait, unpack) = npu.moe_failure_counts();
-                eprintln!("qwen4-npu: moe_calls={} moe_cpu_retries={cpu} moe_wait_failures={wait} moe_unpack_failures={unpack}", npu.moe_calls());
+                eprintln!("qwen4-npu: moe_calls={} moe_cpu_retries={cpu} moe_wait_failures={wait} moe_unpack_failures={unpack} grouped_waves={}", npu.moe_calls(), npu.grouped_waves());
             }
         }
         let l = &self.ladder;
@@ -10486,9 +10515,9 @@ mod tests {
     #[cfg(feature = "flash-npu")]
     #[test]
     fn no_mirrors_use_native_schedule_and_cache_identity() {
-        let admitted = admitted_w4a8(None);
+        let admitted = RoutedMoe::Native;
         let prompt = [0; 10357];
-        let widths: Vec<_> = graph_passes(&prompt, true, admitted)
+        let widths: Vec<_> = graph_passes(&prompt, true, admitted == RoutedMoe::Mirror)
             .map(<[u32]>::len)
             .collect();
         assert_eq!(widths, [2048, 2048, 2048, 2048, 2048, 117]);
@@ -10496,9 +10525,14 @@ mod tests {
             |active| format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", active, "off");
         let prefix = |active| format_qwen4_state_id_prefix(12288, 6, 7, 0, false, active, "off");
         assert!(id(admitted).contains("w4a8_moe=0"));
-        assert_eq!(prefix(admitted), prefix(false));
-        assert_ne!(prefix(admitted), prefix(true));
-        assert_ne!(id(admitted), id(true));
+        let stream = RoutedMoe::Grouped(0xffffffff00);
+        assert_ne!(id(admitted), id(stream));
+        assert_ne!(prefix(admitted), prefix(stream));
+        assert_ne!(prefix(stream), prefix(RoutedMoe::Grouped(0x100)));
+        assert!(id(stream).contains("w4a8_moe=grouped"));
+        assert_eq!(graph_width(true, stream == RoutedMoe::Mirror), 2048);
+        assert_ne!(prefix(admitted), prefix(RoutedMoe::Mirror));
+        assert_ne!(id(admitted), id(RoutedMoe::Mirror));
     }
 
     #[test]
@@ -14845,10 +14879,24 @@ mod tests {
 
     #[test]
     fn v0515_qwen4_arith_id_distinguishes_qsa_attn_profile() {
-        let id_qsa_on = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
-        let id_qsa_off =
-            format_qwen4_arith_id(Some("device"), None, false, "qsa-off", false, "off");
-        let id_npu_off = format_qwen4_arith_id(None, None, false, "qsa-off", false, "off");
+        let id_qsa_on = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            RoutedMoe::Native,
+            "off",
+        );
+        let id_qsa_off = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-off",
+            RoutedMoe::Native,
+            "off",
+        );
+        let id_npu_off =
+            format_qwen4_arith_id(None, None, false, "qsa-off", RoutedMoe::Native, "off");
         assert_ne!(
             id_qsa_on, id_qsa_off,
             "Qwen4Engine::arith_id must differ between Wave 10B QSA-active and QSA-off/fallback"
@@ -14869,8 +14917,22 @@ mod tests {
 
     #[test]
     fn v0516_qwen4_arith_id_distinguishes_w4a8_moe() {
-        let id_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
-        let id_w4a8 = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", true, "off");
+        let id_strict = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            RoutedMoe::Native,
+            "off",
+        );
+        let id_w4a8 = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            RoutedMoe::Mirror,
+            "off",
+        );
         assert_ne!(
             id_strict, id_w4a8,
             "Qwen4Engine::arith_id must separate Wave 12 W4A8 MoE checkpoints from strict checkpoints"
@@ -14881,23 +14943,36 @@ mod tests {
 
     #[test]
     fn v0517_qwen4_arith_and_state_id_isolate_w8a8_dense() {
-        let a_strict = format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "off");
+        let a_strict = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            RoutedMoe::Native,
+            "off",
+        );
         let a_w8a8_sw = format_qwen4_arith_id(
             Some("device"),
             None,
             false,
             "qsa-v2",
-            false,
+            RoutedMoe::Native,
             "w8a8-3p-swiglu-v2",
         );
-        let a_w8a8_2p =
-            format_qwen4_arith_id(Some("device"), None, false, "qsa-v2", false, "w8a8-2p");
+        let a_w8a8_2p = format_qwen4_arith_id(
+            Some("device"),
+            None,
+            false,
+            "qsa-v2",
+            RoutedMoe::Native,
+            "w8a8-2p",
+        );
         let a_both = format_qwen4_arith_id(
             Some("device"),
             None,
             false,
             "qsa-v2",
-            true,
+            RoutedMoe::Mirror,
             "w8a8-3p-swiglu-v2",
         );
         assert_ne!(a_strict, a_w8a8_sw);
@@ -14910,10 +14985,26 @@ mod tests {
             "{a_both}"
         );
 
-        let s_strict = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "off");
-        let s_w8a8 =
-            format_qwen4_state_id_prefix(65536, 8, 8, 1, false, false, "w8a8-3p-swiglu-v2");
-        let s_both = format_qwen4_state_id_prefix(65536, 8, 8, 1, false, true, "w8a8-3p-swiglu-v2");
+        let s_strict =
+            format_qwen4_state_id_prefix(65536, 8, 8, 1, false, RoutedMoe::Native, "off");
+        let s_w8a8 = format_qwen4_state_id_prefix(
+            65536,
+            8,
+            8,
+            1,
+            false,
+            RoutedMoe::Native,
+            "w8a8-3p-swiglu-v2",
+        );
+        let s_both = format_qwen4_state_id_prefix(
+            65536,
+            8,
+            8,
+            1,
+            false,
+            RoutedMoe::Mirror,
+            "w8a8-3p-swiglu-v2",
+        );
         assert_ne!(
             s_strict, s_w8a8,
             "Qwen4Engine::state_id must separate W8A8 dense caches from strict caches"

@@ -777,6 +777,7 @@ const KNOWN: &[(&str, Kind)] = &[
     ("OXE_NANBEIGE_SPLIT_VERIFY", Kind::Any),
     ("OXE_SAM_TREE_MIN_MATCH", Kind::Any),
     ("OXE_VK_ZEROCOPY", Kind::Any),
+    ("OXE_W4A8_GROUPED_PREFILL", Kind::Word(&["auto", "0", "1"])),
     ("OXE_W4A8_HOST_BANK_MB", Kind::Any),
     ("OXE_TOOL_ESCAPE_SAM", Kind::BoolDefaultOn),
     ("OXE_TOOL_SCHEMA_SPEC", Kind::BoolDefaultOn),
@@ -1713,6 +1714,7 @@ fn launch_policy_values_pass_startup_validation() {
         ("OXE_DFLASH2_CONF_THRESH", &["0", "0.5", "1"][..]),
         ("OXE_SPEC_2BLOCK", &["on", "OFF", "yes", "0"][..]),
         ("OXE_QWEN4_EXPERT_LIMIT_MIB", &["16384"][..]),
+        ("OXE_W4A8_GROUPED_PREFILL", &["auto", "0", "1"][..]),
         ("OXE_KLEIN_SELECTIVE", &["0", "1"][..]),
         (
             "OXE_VAE_HMX",
