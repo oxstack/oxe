@@ -2,7 +2,7 @@
 
 ## Homepage
 ### Run coding agents locally
-Serve Qwen4 with **oxe v0.11.1** on Snapdragon X Linux or Apple Silicon macOS. In a Snapdragon X Elite preview, continuous `:strict` batching defaults to four chats (**37.22 tok/s** shared prefix) and reached **50.63 tok/s** across eight chats (`OXE_BATCH_MAX_SEQS=8`), up from **27.06 tok/s** for one chat.
+Serve Qwen4 with **oxe v0.11.2** on Snapdragon X Linux or Apple Silicon macOS. In a Snapdragon X Elite preview, continuous `:strict` batching defaults to four chats (**37.22 tok/s** shared prefix) and reached **50.63 tok/s** across eight chats (`OXE_BATCH_MAX_SEQS=8`), up from **27.06 tok/s** for one chat.
 
 [Explore oxe](/oxe)
 
@@ -11,7 +11,7 @@ Serve Qwen4 with **oxe v0.11.1** on Snapdragon X Linux or Apple Silicon macOS. I
 Serve several chats on Snapdragon X Linux or Apple Silicon macOS. In the [v0.11.0 preview](../README.md#v0110-preview-measurements) on Snapdragon X Elite Linux, continuous `:strict` batching defaults to four chats (**37.22 tok/s** shared prefix) and reached **50.63 tok/s** across eight chats (`OXE_BATCH_MAX_SEQS=8`) versus **27.06 tok/s** for one chat, including prompt processing.
 
 - [Compare results](#benchmarks)
-- [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg)
+- [Get Arcade for Mac](https://github.com/oxstack/oxe/releases/download/v0.11.2/OXE-Arcade-v0.11.2-darwin-aarch64.dmg)
 - [Linux & CLI](#quickstart)
 
 ## Benchmarks
@@ -542,6 +542,12 @@ The comparison draws from 3-pass physical lab-note receipts archived on `main` a
 
 For full setup, run-by-run logs and parity tables, see the v0.10.0 lab notes for [Snapdragon X Elite](lab-notes/V011-SNAPDRAGON-X-ELITE-FINAL.md), [Snapdragon X Plus Frontier 1](lab-notes/V011-FRONTIER1-SNAPDRAGON-X-PLUS-SILICON.md), [Snapdragon X Plus Final](lab-notes/V011-SNAPDRAGON-X-PLUS-FINAL.md), [Apple M4 Pro Frontier 2](lab-notes/V011-FRONTIER2-APPLE-M4-PRO-FINAL.md), [Apple M4 Pro Final](lab-notes/V011-APPLE-M4-PRO-FINAL.md), and [Apple M2 Linux](lab-notes/V011-APPLE-M2-LINUX-FINAL.md).
 
+#### v0.11.2 preview measurements
+
+- **Snapdragon X Plus Linux · Qwen4-35B-A3B Hexagon MoE fallback & Oryon tuning (`#823`).** Standalone `--engine qwen4 --oxe-npu-prefill device` now auto-loads the bundled Hexagon v73 skeleton (`caps=0xffffffff`), and empty 32 GiB `OXN_W4A8_MOE=1` admission cleanly falls back to native Hexagon HMX MoE (`12` hot rpcmem slots/layer, `ubatch=2048`) instead of dropping all 40 layers to CPU. In paired ABBA on Snapdragon X Plus (32 GiB), explicit `OXN_W4A8_MOE=1` zero-admission fallback jumped from **105.70 to 286.88 tok/s** cold (**2.71×**) and **114.62 to 398.08 tok/s** warm (**3.47×**) at 4K, and from **104.30 to 320.00 tok/s** cold (**3.07×**) and **112.06 to 362.51 tok/s** warm (**3.24×**) at 10,357 tokens (`384/384` strict greedy parity, `30,218` MoE calls with `0` retries/swap, peak scope memory `19.65 → 19.24 GiB`; native non-fallback repeats stayed flat at `409.65` warm 4K `:fast` median). [Track A X Plus lab note](https://github.com/oxstack/oxe/blob/4fd26199262181fd013332667f3216d2d98a9d2a/docs/lab-notes/V012-MOE-TRACK-A-X-PLUS.md)
+- **Snapdragon X Elite Linux · Qwen4-35B-A3B + DFlash2 65K single-pass check (`#823`, `#827`).** In a single-pass real-world server check on Snapdragon X Elite (32 GiB, `Qwen4-35B-A3B-UD-Q4_K_S` + `DFlash2-BF16`, 65K ctx, NVMe-paged QSA KV, Hexagon v73, `v0.11.1` vs `v0.11.2`), explicit `OXN_W4A8_MOE=1` zero-admission fallback rose from **69.3 to 149.8 tok/s** cold (**2.16×**) and **128.5 to 357.6 tok/s** warm (**2.78×**) with `40/40` layers kept on Hexagon HMX (`20.92 → 20.29 GiB` HWM). Without manual `ADSP_LIBRARY_PATH`, default `:strict` reached **335.3 tok/s** warm 4K prefill / **73.9 tok/s** DFlash2 decode (vs `322.0 / 70.3` on `v0.11.1`), **263.7 tok/s** warm 10K prefill / **61.7 tok/s** decode (vs `260.3 / 59.8`), and **155.5 tok/s** cold 4K prefill during 35 s startup prewarm (vs `120.4`).
+- **Plain-language mode selection & prompt-repeat cache-taint fix (`#822`, `#827`).** CLI (`oxe models list`, `oxe status`, `oxe doctor`, `oxe setup`, `oxe use`), HTTP APIs, and OXE Arcade now explain Exact (`:strict`), Fast (`:fast`), Turbo (`:turbo`), and 1M Context (`:1m`) trade-offs consistently; exact prompt repeats now strictly match cached Token #1 logits to the selected live or parked KV taint tier.
+
 #### v0.11.1 preview measurements
 
 - **Snapdragon X Elite Linux · MiniCPM5-15B long-context & warm edits (`#819`, `#820`).** Dynamic Hexagon NPU attention KV staging and consistent decode-pressure KV reservation eliminated the `v0.11.0` 64K/long-append HTTP 500 (**201/201** updated-server HTTP 200), raised pooled strict 18K–21K decode from **19.08 to 29.37 tok/s (+53.9%)** (`128.79 → 103.99 s` across three turns), and cut mean warm edits from **644.94 to 514.39 ms** (`:strict`) and **844.32 to 673.80 ms** (`:fast`) with `356/356` strict parity, `0 B` swap, and exact CMA recovery (`506,640 → 506,640`; worst-case edit spikes under live desktop contention and a `1.42%` strict prefill dip are noted in the receipt). [X Elite replay](https://github.com/oxstack/oxe/blob/0d4e2bbd11279e88a68c6c146b2cca7f109910cb/docs/lab-notes/MINICPM5-X-ELITE-REPLAY.md)
@@ -571,13 +577,13 @@ Parallel KV prefetch reduced median Qwen4-35B-A3B UD-Q4_K_S cold conversation pr
 ### Install oxe and a model
 #### macOS (Apple Silicon · recommended)
 
-[Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
+[Download OXE Arcade (.dmg)](https://github.com/oxstack/oxe/releases/download/v0.11.2/OXE-Arcade-v0.11.2-darwin-aarch64.dmg) — signed and Apple-notarized disk image for macOS 15+ arm64. Drag **OXE Arcade** into Applications. The app bundles `oxe` and `oxe-server` with no GitHub CLI (`gh`), Homebrew, or Terminal setup required.
 
 Inside Arcade, start the local engine, pull LLMs or **FLUX.2 Klein** in one click with live resumable download progress, and connect coding agents. Open **Settings** to add `oxe` to Terminal (`Install 'oxe' in Terminal`), enable login services, and install signed updates with **Install & Restart**.
 
 #### Linux & CLI installer
 
-[Download OXE Arcade for ARM64 Linux](https://github.com/oxstack/oxe/releases/download/v0.11.1/oxe-arcade-v0.11.1-linux-aarch64.tar.gz) for the desktop app.
+[Download OXE Arcade for ARM64 Linux](https://github.com/oxstack/oxe/releases/download/v0.11.2/oxe-arcade-v0.11.2-linux-aarch64.tar.gz) for the desktop app.
 
 - **Linux desktop headroom.** Before a large model loads, `OXE_DESKTOP_RECLAIM=auto` can move cold desktop pages to swap while protecting the compositor and audio services. The engine keeps `MemorySwapMax=0`. Check the last reclaim and live expert residency with `oxe status`. [#801](https://github.com/oxstack/oxe/pull/801)
 
@@ -600,7 +606,7 @@ curl -fsS http://127.0.0.1:8090/v1/chat/completions \
 ```
 
 - **Snapdragon X Elite and X Plus · Linux arm64** — The Open-LLVM Hexagon v73 build needs no vendor SDK. The device still needs firmware, the matching shell and FastRPC.
-- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/download/v0.11.1/OXE-Arcade-v0.11.1-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
+- **Apple Silicon · macOS 15+ arm64** — Use the [signed OXE Arcade DMG](https://github.com/oxstack/oxe/releases/download/v0.11.2/OXE-Arcade-v0.11.2-darwin-aarch64.dmg) (no `gh` or Homebrew needed), or the standalone CLI archive without Homebrew dependencies. [Mac requirements](../README.md#macos-arm64)
 - **Apple Silicon · Linux** — [Linux preview and setup](../README.md#apple-silicon-linux-preview)
 
 #### Update or try the preview
