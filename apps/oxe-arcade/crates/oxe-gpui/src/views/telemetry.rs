@@ -29,7 +29,7 @@ pub(super) fn latin_status(local: &Json) -> Option<String> {
     let switches = &local["latin_vocab_only"];
     let state = |on| if on { "On" } else { "Off" };
     Some(format!(
-        "English-only boost on server · Qwen4 {} · Nano {}",
+        "English-only boost on server · Qwen4 {} · Mistral Nano {}",
         state(switches["qwen4"].as_bool()?),
         state(switches["nemo"].as_bool()?),
     ))
@@ -241,7 +241,7 @@ pub(super) fn prefill(plan: &Json) -> Vec<String> {
         .as_f64()
         .filter(|n| *n > 0.)
     {
-        lines.push(format!("Predicted TTFT saving {ms:.0} ms"));
+        lines.push(format!("Predicted first token saving {ms:.0} ms"));
     }
     if let Some(n) = plan["active_transfers"].as_u64() {
         lines.push(format!("Active transfers {n}"));
@@ -253,7 +253,16 @@ pub(super) fn backend(local: &Json) -> &str {
     local["hardware"]["active_backend"]
         .as_str()
         .filter(|b| !b.trim().is_empty())
-        .unwrap_or("Backend unreported")
+        .unwrap_or_else(|| {
+            if local["state"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("empty") || s.eq_ignore_ascii_case("idle"))
+            {
+                "Idle · loads on first request"
+            } else {
+                "Backend unreported"
+            }
+        })
 }
 pub(super) fn memory(node: &Json) -> (String, f32) {
     let Some(free) = node["available_memory_bytes"].as_u64() else {

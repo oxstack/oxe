@@ -31,10 +31,10 @@ impl Render for OxeArcadeView {
         }
         let p = self.p;
         let (name, page) = match self.page {
-            Page::Home => ("Ready  /  Start", self.home(cx)),
-            Page::Models => ("Model Cartridges", self.cartridges(cx)),
+            Page::Home => ("Home", self.home(cx)),
+            Page::Models => ("Models", self.cartridges(cx)),
             Page::Playground => (
-                "Oxa Playground",
+                "Playground",
                 self.playground(window.viewport_size().height, cx),
             ),
             Page::Fleet => ("Home Fleet", self.fleet(cx)),
@@ -45,8 +45,7 @@ impl Render for OxeArcadeView {
             None
         };
         let actions = draft.unwrap_or_else(|| {
-            let reload = matches!(self.page, Page::Home | Page::Models)
-                && control::address(&self.settings.endpoint).is_some();
+            let reload = matches!(self.page, Page::Home | Page::Models) && self.can_reload();
             let mut actions = row().flex_wrap();
             if let Some(job) = self.busy {
                 if self.generating() {
@@ -80,15 +79,9 @@ impl Render for OxeArcadeView {
                 .child(title(name))
                 .child(actions),
         );
-        if !self.note.is_empty() {
-            main = main.child(
-                div()
-                    .id("notice")
-                    .overflow_y_scroll()
-                    .max_h(px(100.))
-                    .child(label(self.note.clone(), p.secondary)),
-            )
-        }
+        main = main
+            .children(self.note_banner("notice", cx))
+            .children(self.reload_banner(cx));
         main = main.child(
             div()
                 .id("page")
@@ -118,6 +111,64 @@ impl Render for OxeArcadeView {
             .flex_col()
             .child(self.titlebar(window))
             .child(root.flex_1().min_h_0())
+    }
+}
+
+impl OxeArcadeView {
+    fn note_banner(&self, id: &'static str, cx: &Cx) -> Option<Div> {
+        (!self.note.is_empty()).then(|| {
+            let p = self.p;
+            row()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(p.surface))
+                .border_1()
+                .border_color(rgb(AMBER))
+                .child(
+                    div()
+                        .id(id)
+                        .max_h(px(100.))
+                        .overflow_y_scroll()
+                        .flex_1()
+                        .min_w_0()
+                        .child(label(self.note.clone(), p.text)),
+                )
+                .child(key_id(
+                    p,
+                    format!("dismiss-{id}"),
+                    "Dismiss",
+                    false,
+                    cx,
+                    |v, _, _| v.note.clear(),
+                ))
+        })
+    }
+
+    fn reload_banner(&self, cx: &Cx) -> Option<Div> {
+        self.reload_needed.then(|| {
+            let p = self.p;
+            row()
+                .flex_wrap()
+                .p_2()
+                .rounded_md()
+                .bg(rgb(p.surface))
+                .border_1()
+                .border_color(rgb(AMBER))
+                .child(label("Reload needed", AMBER))
+                .child(label(
+                    "Apply saved changes after current requests finish.",
+                    p.text,
+                ))
+                .child(
+                    if self.busy.is_none() && !engine_busy(self.local()) && self.can_reload() {
+                        div().child(key(p, "Reload now", true, cx, |v, _, cx| {
+                            v.reload_catalog(cx)
+                        }))
+                    } else {
+                        muted_key(p, "Reload now")
+                    },
+                )
+        })
     }
 }
 

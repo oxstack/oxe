@@ -2,12 +2,9 @@ use super::*;
 
 // Installed checkpoints can have any configured alias. Group the variants
 // by base ID, and keep the route selection in the normal Playground picker.
-fn fitq_cards(rows: &[Json], curated: &[Json]) -> Vec<Json> {
+fn installed_cards(rows: &[Json], curated: &[Json]) -> Vec<Json> {
     let mut cards = Vec::new();
     for row in rows {
-        if row["format"] != "fitq2" || row["advertised"] == false || row["kind"] == "image" {
-            continue;
-        }
         let Some(id) = row["base_id"].as_str().or_else(|| row["id"].as_str()) else {
             continue;
         };
@@ -17,16 +14,16 @@ fn fitq_cards(rows: &[Json], curated: &[Json]) -> Vec<Json> {
         let resident = row["resident_weight_bytes"]
             .as_u64()
             .map(|b| b.div_ceil(1 << 20));
-        cards.push(json!({"id":id,"name":id,"format":"fitq2","kind":"text",
+        cards.push(json!({"id":id,"name":id,"format":row["format"],"kind":row["kind"],
             "estimate":{"resident_mib":resident},
-            "summary":if row["residency_mode"]=="streamed-experts" {"Streamed experts"}else{"Resident weights"}
+            "summary":if row["residency_mode"] == "streamed-experts" {"Streamed experts"} else {"Resident weights"}
         }));
     }
     cards
 }
 
 #[::core::prelude::v1::test]
-fn native_cards_preserve_aliases_and_skip_hidden_or_duplicate_routes() {
+fn installed_cards_preserve_base_ids_and_include_hidden_routes() {
     let rows = json!([
         {"id":"custom:strict","base_id":"custom","format":"fitq2","resident_weight_bytes":5<<20,"residency_mode":"streamed-experts"},
         {"id":"custom:fast","base_id":"custom","format":"fitq2"},
@@ -34,15 +31,16 @@ fn native_cards_preserve_aliases_and_skip_hidden_or_duplicate_routes() {
         {"id":"offline","format":"fitq2","advertised":false},
         {"id":"fitq2-gguf"}
     ]);
-    let cards = fitq_cards(rows.as_array().unwrap(), &[json!({"id":"qwen4-fitq2"})]);
-    assert_eq!(cards.len(), 1);
+    let cards = installed_cards(rows.as_array().unwrap(), &[json!({"id":"qwen4-fitq2"})]);
+    assert_eq!(cards.len(), 3);
+    assert_eq!(cards[1]["id"], "offline");
     assert_eq!(cards[0]["id"], "custom");
     assert_eq!(cards[0]["summary"], "Streamed experts");
     assert_eq!(cards[0]["estimate"]["resident_mib"], 5);
 }
 
 impl OxeArcadeView {
-    pub(super) fn cartridge(&self, i: usize, spec: &Json, cx: &Cx) -> Div {
+    pub(super) fn cartridge(&self, spec: &Json, cx: &Cx) -> Div {
         let p = self.p;
         let Some(id) = spec["id"].as_str() else {
             return div();
@@ -52,6 +50,10 @@ impl OxeArcadeView {
             .as_u64()
             .unwrap_or_default()
             .div_ceil(1024);
+        let recommended = self.local()["total_memory_bytes"]
+            .as_u64()
+            .and_then(|bytes| oxe_control::catalog::recommended(bytes >> 30))
+            .is_some_and(|preset| preset.id == id);
         let color = if spec["kind"] == "image" {
             MAGENTA
         } else if ram >= 16 {
@@ -60,19 +62,20 @@ impl OxeArcadeView {
             GREEN
         };
 
+        let matches_base = |base: &str| {
+            base.eq_ignore_ascii_case(id)
+                || oxe_control::catalog::cartridge(base).is_some_and(|c| c.id == id)
+        };
+        let installed = self.snapshot.iter().flat_map(|s| &s.models).find(|r| {
+            r["base_id"]
+                .as_str()
+                .or_else(|| r["id"].as_str())
+                .is_some_and(matches_base)
+        });
         let found = self
             .models()
-            .find(|(s, mode)| {
-                if id == "flux2-klein" {
-                    *mode == Mode::Create
-                        && oxe_control::catalog::cartridge(s).is_some_and(|c| c.id == id)
-                } else if spec["kind"] == "image" {
-                    *mode == Mode::Create && s.to_lowercase().contains(id)
-                } else {
-                    *mode == Mode::Chat && self.base_id(s).eq_ignore_ascii_case(id)
-                }
-            })
-            .map(|(s, m)| (s.to_owned(), m));
+            .find(|(route, _)| matches_base(self.base_id(route)))
+            .map(|(id, mode)| (id.to_owned(), mode));
         let available = self.local()["available_memory_bytes"]
             .as_u64()
             .map(|b| b as f32 / 1073741824.);
@@ -84,7 +87,14 @@ impl OxeArcadeView {
                 .any(|r| r["format"] == "fitq2" && (r["id"] == id || r["base_id"] == id));
         let fit = match available {
             _ if native && ram == 0 => ("Local text model", color),
-            _ if ram == 0 => ("Image model", color),
+            _ if ram == 0 => (
+                match kind(spec) {
+                    Mode::Create => "Image model",
+                    Mode::Talk => "Speech model",
+                    Mode::Chat => "Text model",
+                },
+                color,
+            ),
             _ if self.snapshot.as_ref().is_some_and(|s| s.control.is_some()) => {
                 let fit = self
                     .snapshot
@@ -114,16 +124,8 @@ impl OxeArcadeView {
             .flex_1()
             .border_t_4()
             .border_color(rgb(if active.is_some() { p.accent } else { color }))
-            .child(
-                row()
-                    .justify_between()
-                    .child(label(format!("MODEL   /   {:02}", i + 1), p.muted))
-                    .child(row().gap_1().children(
-                        (0..8).map(|_| div().w(px(3.)).h(px(14.)).bg(rgb(p.line)).rounded_sm()),
-                    ))
-                    .child(div().w(px(26.)).h(px(9.)).bg(rgb(p.canvas)).rounded_sm()),
-            )
             .child(title(name.clone()).text_size(px(18.)))
+            .children(recommended.then(|| badge(p, "★ Recommended for your RAM")))
             .children(native.then(|| badge(p, "FITQ 2.0")))
             .child(row().child(led(fit.1)).child(label(fit.0, p.secondary)))
             .children(
@@ -165,6 +167,24 @@ impl OxeArcadeView {
                 v.switch_model(model.clone(), mode);
                 v.open(Page::Playground, cx)
             }))
+        } else if let Some(row) = installed {
+            let base = row["base_id"].as_str().unwrap_or(id);
+            let index = self.advertise.as_ref().and_then(|draft| {
+                draft
+                    .data
+                    .models
+                    .iter()
+                    .position(|m| m.id == base && !m.advertised)
+            });
+            cart.child(label("Installed locally", p.secondary))
+                .children(index.map(|i| {
+                    key(p, "Show to clients", true, cx, move |v, _, cx| {
+                        if let Some(d) = &mut v.advertise {
+                            d.update(i, |m| m.advertised = true);
+                        }
+                        v.save_advertise(cx);
+                    })
+                }))
         } else if self
             .transfer
             .as_ref()
@@ -224,7 +244,7 @@ impl OxeArcadeView {
                 ),
                 p.secondary,
             ));
-            if !busy {
+            if !busy && self.can_edit_catalog() {
                 let action = if report["residency_mode"] == "streamed-experts" {
                     "Register streamed"
                 } else {
@@ -271,7 +291,11 @@ impl OxeArcadeView {
                     format!("~{} GiB RAM", report["recommended_ram_gib"]),
                     p.text,
                 ));
-            if !busy && report["local"] == true && report["readiness"] == "RunnableNow" {
+            if !busy
+                && self.can_edit_catalog()
+                && report["local"] == true
+                && report["readiness"] == "RunnableNow"
+            {
                 info = info.child(key(p, "Register", true, cx, |v, _, cx| {
                     v.local_setup(true, cx)
                 }));
@@ -311,6 +335,10 @@ impl OxeArcadeView {
     }
     pub(super) fn cartridges(&self, cx: &Cx) -> Div {
         let p = self.p;
+        let installed = self
+            .snapshot
+            .as_ref()
+            .map_or(&[][..], |s| s.models.as_slice());
         let mut grid = col();
         let offline;
         let specs = if let Some(s) = self
@@ -323,8 +351,15 @@ impl OxeArcadeView {
             offline = CATALOG.iter().map(|c| json!(c)).collect::<Vec<_>>();
             &offline
         };
-        let mut local = fitq_cards(self.snapshot.as_ref().map_or(&[], |s| &s.models), specs);
+        let mut local = installed_cards(installed, specs);
         local.extend_from_slice(specs);
+        if installed.is_empty() {
+            grid = grid.child(title("Starter Models").text_size(px(18.)));
+            let recommended = self.local()["total_memory_bytes"]
+                .as_u64()
+                .and_then(|bytes| oxe_control::catalog::recommended(bytes >> 30));
+            local.sort_by_key(|spec| !recommended.is_some_and(|preset| spec["id"] == preset.id));
+        }
         for (i, chunk) in local.chunks(2).enumerate() {
             grid = grid.child(row().items_stretch().flex_wrap().children(
                 chunk.iter().enumerate().map(|(n, spec)| {
@@ -332,20 +367,48 @@ impl OxeArcadeView {
                         .id(("cartridge", 2 * i + n))
                         .min_w(px(275.))
                         .flex_1()
-                        .child(self.cartridge(2 * i + n, spec, cx))
+                        .child(self.cartridge(spec, cx))
                 }),
             ));
         }
-        col()
-            .children(self.advertise_board(cx))
-            .children(self.unload_button("Unload", cx).map(|button| {
+        let mut page = col()
+            .children(self.start_local_button(cx))
+            .children(self.catalog_notice().map(|text| label(text, AMBER)));
+        let grid = if installed.is_empty() {
+            page = page.child(grid);
+            if self.snapshot.as_ref().is_some_and(|s| s.advertise_config) {
+                page = page.child(key(
+                    p,
+                    if self.advertise_open {
+                        "Advertise to Clients ▴"
+                    } else {
+                        "Advertise to Clients ▾"
+                    },
+                    false,
+                    cx,
+                    |v, _, _| {
+                        v.advertise_open = !v.advertise_open;
+                    },
+                ));
+            }
+            None
+        } else {
+            Some(grid)
+        };
+        page = page
+            .children(
+                (!installed.is_empty() || self.advertise_open)
+                    .then(|| self.advertise_board(cx))
+                    .flatten(),
+            )
+            .children(self.unload_button("Release memory", cx).map(|button| {
                 panel(p).child(
                     row()
                         .justify_between()
                         .child(label(
                             self.local()["active_model"]
                                 .as_str()
-                                .unwrap_or("Model")
+                                .unwrap_or("Parked workers")
                                 .to_owned(),
                             p.text,
                         ))
@@ -366,7 +429,10 @@ impl OxeArcadeView {
                             .child(field(p, &self.hub))
                             .children([("Inspect", true), ("Download", false)].map(
                                 |(name, dry)| {
-                                    if self.busy.is_some() {
+                                    if self.busy.is_some()
+                                        || self.downloads_active()
+                                        || (!dry && !self.can_edit_catalog())
+                                    {
                                         let active = self.transfer.as_ref().filter(|t| {
                                             t.active() && t.spec.starts_with("hf:") && t.dry == dry
                                         });
@@ -412,7 +478,7 @@ impl OxeArcadeView {
                                 )
                             }),
                     ),
-            )
-            .child(grid)
+            );
+        page.children(grid)
     }
 }

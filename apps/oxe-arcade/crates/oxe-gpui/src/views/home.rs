@@ -27,6 +27,13 @@ impl OxeArcadeView {
         let silicon = silicon_name(local);
         let backend = backend(local);
         let active = local["active_model"].as_str().unwrap_or("None");
+        let coding_model = self.coding_model();
+        let coding_mode = self
+            .snapshot
+            .iter()
+            .flat_map(|s| &s.models)
+            .find(|row| row["id"].as_str() == coding_model)
+            .and_then(|row| row["mode"].as_str());
         let mut keys = row().items_stretch();
         for (claude, name, tint, copy_name) in [
             (true, "▶   Use in Claude Code", AMBER, "Copy Claude command"),
@@ -35,9 +42,8 @@ impl OxeArcadeView {
             let integration = if claude { "claude" } else { "codex" };
             let line = self.snapshot.as_ref().and_then(|s| {
                 let addr = control::address(&self.settings.endpoint)?;
-                if self.mode != Mode::Chat
-                    || !matches!(self.selected()["mode"].as_str(), Some("strict" | "fast"))
-                    || s.integrations[integration]["supported"] != true
+                if s.integrations[integration]["supported"] != true
+                    && s.integrations[integration]["reason"] != "no eligible text model"
                 {
                     return None;
                 }
@@ -45,7 +51,7 @@ impl OxeArcadeView {
                     s.launcher.as_deref(),
                     claude,
                     addr,
-                    &self.model,
+                    coding_model?,
                 ))
             });
             let mut card = panel(p).flex_1().child(led(tint)).child(
@@ -54,8 +60,7 @@ impl OxeArcadeView {
                     move |v, _, cx| {
                         let Some(command) = line.clone() else {
                             v.note =
-                                "Choose a local Exact or Fast model on an engine without an API key."
-                                    .into();
+                                "Choose a local text model on an engine without an API key.".into();
                             return;
                         };
                         let index = v.settings.terminal;
@@ -93,9 +98,21 @@ impl OxeArcadeView {
                 ));
             }
             if let Some(line) = line {
-                card = card.child(copy(p, copy_name, line, cx).text_size(px(12.)))
+                card = card
+                    .child(copy(p, copy_name, line, cx).text_size(px(12.)))
+                    .children(
+                        match coding_mode {
+                            Some("fast") => Some("Fast · relaxed decoding"),
+                            Some("turbo") => Some("Turbo · maximum speed with relaxed decoding"),
+                            Some("1m") => Some(
+                                "1M Context · SSD-backed context with slower access to older turns",
+                            ),
+                            _ => None,
+                        }
+                        .map(|note| label(note, p.secondary)),
+                    );
             } else {
-                card = card.child(label("Requires a local Exact or Fast model", p.muted))
+                card = card.child(label("Requires a local text model", p.muted))
             }
             keys = keys.child(card)
         }
@@ -113,17 +130,29 @@ impl OxeArcadeView {
                 )
                 .child(label("Chat    /    Talk    /    Create", p.muted)),
         );
-        let mut home = col().gap_4();
+        let mut home = col()
+            .gap_4()
+            .children(self.start_local_button(cx))
+            .children(self.engine_lifetime().map(|text| label(text, p.secondary)))
+            .children(
+                self.desktop
+                    .as_ref()
+                    .and_then(|d| d.engine_service.address_warning(&self.settings.endpoint))
+                    .map(|text| label(text, AMBER)),
+            );
         if let Some(d) = &self.desktop {
-            if d.offer.is_some() {
+            if let Some(offer) = &d.offer {
                 home = home.child(
                     row()
                         .justify_between()
                         .child(label(d.update.clone(), p.accent))
-                        .child(self.install_key(cx)),
+                        .child(self.install_key(offer, cx)),
                 );
             }
-            if !d.background && !self.settings.login_hint_dismissed {
+            if !d.background
+                && !self.settings.login_hint_dismissed
+                && !d.engine_service.installer_managed
+            {
                 home = home.child(
                     row()
                         .child(label(
@@ -139,24 +168,12 @@ impl OxeArcadeView {
                 );
             }
         }
-        if self.snapshot.is_none()
-            && self.busy.is_none()
-            && control::address(&self.settings.endpoint).is_some()
-        {
-            home = home.child(
-                key(p, "▶ Start local engine", true, cx, |v, _, cx| {
-                    v.start_engine(cx)
-                })
-                .py_4(),
-            );
-        }
         home.child(
             panel(p).bg(rgb(p.chassis)).p_2().child(
                 screen(p)
                     .gap_5()
                     .child(
                         row()
-                            .child(label("OXE   /   01", NIGHT.muted))
                             .child(div().flex_1())
                             .child(led(color))
                             .child(label(state, color)),
@@ -166,9 +183,7 @@ impl OxeArcadeView {
                             .flex_wrap()
                             .justify_between()
                             .child(label(
-                                format!(
-                                    "{silicon}   /   {backend}      ·      Resident   {active}"
-                                ),
+                                format!("{silicon} · {backend} · Resident {active}"),
                                 NIGHT.secondary,
                             ))
                             .children(self.unload_button("Unload from RAM", cx)),
@@ -186,7 +201,7 @@ impl OxeArcadeView {
                     )
                     .child(label(
                         if self.model.is_empty() {
-                            "Choose a cartridge in Models, then refresh."
+                            "Choose a model in Models."
                         } else {
                             match self.mode {
                                 Mode::Chat => route_badge(self.selected()),
@@ -198,10 +213,6 @@ impl OxeArcadeView {
                     ))
                     .child(meter(ratio, p.phosphor))
                     .child(label(ram, NIGHT.secondary))
-                    .child(label(residency(local), NIGHT.secondary))
-                    .children(accelerator_status(local).map(|s| label(s, NIGHT.secondary)))
-                    .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary)))
-                    .children(self.cockpit.as_ref().map(|c| label(c.load.clone(), CYAN)))
                     .children(throughput_status(live).map(|text| {
                         let color = match throughput(live)["phase"].as_str() {
                             Some("prefill") => CYAN,
@@ -210,13 +221,31 @@ impl OxeArcadeView {
                         };
                         label(text, color)
                     }))
-                    .children(
-                        runtime_lines(live, local)
-                            .into_iter()
-                            .map(|line| label(line, NIGHT.secondary)),
-                    )
-                    .children(roof_gauge(live).map(|(text, ratio)| {
-                        col().child(label(text, CYAN)).child(meter(ratio, CYAN))
+                    .child(key(
+                        p,
+                        if self.technical_telemetry {
+                            "Technical telemetry ▴"
+                        } else {
+                            "Technical telemetry ▾"
+                        },
+                        false,
+                        cx,
+                        |v, _, _| v.technical_telemetry = !v.technical_telemetry,
+                    ))
+                    .children(self.technical_telemetry.then(|| {
+                        col()
+                            .child(label(residency(local), NIGHT.secondary))
+                            .children(accelerator_status(local).map(|s| label(s, NIGHT.secondary)))
+                            .children(hexagon_status(local).map(|s| label(s, NIGHT.secondary)))
+                            .children(self.cockpit.as_ref().map(|c| label(c.load.clone(), CYAN)))
+                            .children(
+                                runtime_lines(live, local)
+                                    .into_iter()
+                                    .map(|line| label(line, NIGHT.secondary)),
+                            )
+                            .children(roof_gauge(live).map(|(text, ratio)| {
+                                col().child(label(text, CYAN)).child(meter(ratio, CYAN))
+                            }))
                     }))
                     .children(prefill_progress(live).map(|progress| meter(progress, CYAN))),
             ),

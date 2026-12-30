@@ -8,13 +8,17 @@ use serde_json::Value as Json;
 #[cfg(test)]
 use serde_json::json;
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Cursor, Read, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub enum Event {
     Registered,
+    Reloaded,
+    ReloadNeeded,
+    ChatComplete,
     Cancelled,
     Inspected(String),
     Offline,
@@ -25,7 +29,7 @@ pub enum Event {
     Timings(Json),
     Wave(Vec<f32>),
     Preview(Vec<u8>),
-    Image(Vec<u8>, String, Option<String>),
+    Image(gpui::Image, String, Option<String>),
     Denoising(u64, u64),
     Progress(String),
     Note(String),
@@ -39,11 +43,20 @@ pub struct Snapshot {
     pub jobs: Json,
     pub integrations: Json,
     pub advertise_config: bool,
+    pub catalog_access: CatalogAccess,
     pub advertise: Option<AdvertiseConfigResponse>,
     pub launcher: Option<std::path::PathBuf>,
     pub curated: Vec<Json>,
     pub models: Vec<Json>,
 }
+#[derive(Clone, Default)]
+pub struct CatalogAccess {
+    pub direct: bool,
+    pub can_reload: bool,
+    pub can_edit_catalog: bool,
+    pub config_path: Option<PathBuf>,
+}
+
 pub fn endpoint(s: &str) -> Result<String> {
     let s = s.trim().trim_end_matches('/');
     let uri = s.parse::<ureq::http::Uri>()?;
@@ -101,27 +114,22 @@ pub fn save_advertise(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub fn reload(addr: std::net::SocketAddr) -> Result<()> {
+/// Returns false when the engine has requests in flight.
+pub fn reload(addr: std::net::SocketAddr) -> Result<bool> {
     if !addr.ip().is_loopback() {
         return Err("Reload requires a local engine".into());
     }
-    let http = agent(15);
-    for _ in 0..10 {
-        let url = format!("http://{addr}/_control/v1/reload");
-        let mut request = http.post(&url);
-        if let Some(auth) = local_auth(&url)? {
-            request = request.header("Authorization", auth);
-        }
-        match request.send_empty() {
-            Ok(r) if r.status() == 409 => std::thread::sleep(Duration::from_millis(300)),
-            Ok(mut r) => {
-                oxe_control::check_response(&mut r)?;
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        }
+    let url = format!("http://{addr}/_control/v1/reload");
+    let mut request = agent(15).post(&url);
+    if let Some(auth) = local_auth(&url)? {
+        request = request.header("Authorization", auth);
     }
-    Err("Engine busy. Choose Reload catalog when the current request finishes.".into())
+    let mut response = request.send_empty()?;
+    if response.status() == 409 {
+        return Ok(false);
+    }
+    oxe_control::check_response(&mut response)?;
+    Ok(true)
 }
 
 pub fn unload(addr: std::net::SocketAddr) -> Result<Json> {
@@ -225,7 +233,18 @@ fn discover_until(base: &str, deadline: Option<Instant>) -> Result<Snapshot> {
         && let Some(models) = catalog["installed"].as_array_mut()
     {
         let mut jobs = get("/_control/v1/jobs").unwrap_or_default();
+        let direct = caps["direct"] == true;
+        let can_edit_catalog = !direct && caps["can_edit_catalog"].as_bool().unwrap_or(true);
+        let advertise_config = can_edit_catalog && caps["advertise_config"] == true;
         return Ok(Snapshot {
+            catalog_access: CatalogAccess {
+                direct,
+                can_reload: !direct && caps["can_reload"].as_bool().unwrap_or(true),
+                can_edit_catalog,
+                config_path: (!direct)
+                    .then(|| caps["config_path"].as_str().map(PathBuf::from))
+                    .flatten(),
+            },
             local: crate::control::status(&status),
             models: std::mem::take(models),
             curated: catalog["curated"]
@@ -233,8 +252,8 @@ fn discover_until(base: &str, deadline: Option<Instant>) -> Result<Snapshot> {
                 .map(std::mem::take)
                 .unwrap_or_default(),
             control: Some(addr),
-            advertise_config: caps["advertise_config"] == true,
-            advertise: (caps["advertise_config"] == true)
+            advertise_config,
+            advertise: advertise_config
                 .then(|| serde_json::from_value(get("/_control/v1/advertise").ok()?).ok())
                 .flatten(),
             jobs: jobs.get_mut("jobs").map(Json::take).unwrap_or_default(),
@@ -259,6 +278,24 @@ fn discover_until(base: &str, deadline: Option<Instant>) -> Result<Snapshot> {
             .or_else(|| nodes.first())
             .cloned()
             .unwrap_or_default();
+    }
+    let mut local = crate::control::status(&local);
+    if local["active_requests"].is_number()
+        && local.get("active_model").is_none()
+        && let [row] = models.as_slice()
+        && row["id"].is_string()
+    {
+        local["active_model"] = row["id"].clone();
+    }
+    if local["state"].is_null() {
+        let state = if local["active_requests"].as_u64().unwrap_or_default() > 0 {
+            "busy"
+        } else if local["active_model"].is_string() {
+            "ready"
+        } else {
+            "idle"
+        };
+        local["state"] = state.into();
     }
     Ok(Snapshot {
         local,
@@ -300,7 +337,7 @@ fn stream(reader: impl Read, start: Instant, tx: &Sender<Event>) -> Result<()> {
     }
     Err("Chat stream interrupted before [DONE]".into())
 }
-pub(super) fn mask_png(path: &std::path::Path) -> Result<Json> {
+pub(super) fn mask_png(path: &Path) -> Result<Vec<u8>> {
     const LIMIT: u64 = 4 << 20;
     let mut data = Vec::new();
     std::fs::File::open(path)?
@@ -309,7 +346,7 @@ pub(super) fn mask_png(path: &std::path::Path) -> Result<Json> {
     if data.len() as u64 > LIMIT || !data.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Err("Choose a PNG mask up to 4 MiB".into());
     }
-    Ok(Json::String(STANDARD.encode(data)))
+    Ok(data)
 }
 #[test]
 fn bounded_png_mask() {
@@ -317,17 +354,32 @@ fn bounded_png_mask() {
     assert!(mask_png(file.path()).is_err());
     let png = b"\x89PNG\r\n\x1a\n";
     file.write_all(png).unwrap();
-    assert_eq!(mask_png(file.path()).unwrap(), STANDARD.encode(png));
+    assert_eq!(mask_png(file.path()).unwrap(), png);
     file.as_file().set_len((4 << 20) + 1).unwrap();
     assert!(mask_png(file.path()).is_err());
 }
-pub(super) fn references(sources: &[crate::Source]) -> Result<Json> {
+fn image_geometry(bytes: &[u8]) -> Result<(image::ImageFormat, (u32, u32))> {
+    let format = image::guess_format(bytes)?;
+    if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg) {
+        return Err("Choose a PNG or JPEG image".into());
+    }
+    let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(32 << 20);
+    reader.limits(limits);
+    let dimensions = reader.into_dimensions()?;
+    Ok((format, dimensions))
+}
+
+pub(super) fn references(sources: &[crate::Source], mask: Option<&[u8]>) -> Result<Json> {
     if !(1..=4).contains(&sources.len()) {
         return Err("Choose 1–4 references".into());
     }
     let mut remaining = 20 << 20;
     let mut files = Vec::new();
-    for source in sources {
+    for (index, source) in sources.iter().enumerate() {
         let mut buf = vec![];
         let bytes = match source {
             crate::Source::File(path) => {
@@ -344,10 +396,43 @@ pub(super) fn references(sources: &[crate::Source]) -> Result<Json> {
         if !(bytes.starts_with(b"\x89PNG\r\n\x1a\n") || bytes.starts_with(b"\xff\xd8\xff")) {
             return Err("Choose a PNG or JPEG reference".into());
         }
+        if index == 0
+            && let Some(mask) = mask
+        {
+            let (_, (w, h)) = image_geometry(bytes)?;
+            let (_, (mw, mh)) = image_geometry(mask)?;
+            if (w, h) != (mw, mh) {
+                return Err(format!(
+                    "Mask is {mw} × {mh} px. Match Canvas (Image 1) at {w} × {h} px."
+                )
+                .into());
+            }
+        }
         files.push(Json::String(STANDARD.encode(bytes)))
     }
     Ok(Json::Array(files))
 }
+#[test]
+fn mask_must_match_canvas_pixels() {
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        let mut data = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(w, h)
+            .write_to(&mut data, image::ImageFormat::Png)
+            .unwrap();
+        data.into_inner()
+    }
+    let canvas = crate::Source::Generated(std::sync::Arc::new(gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        png(2, 3),
+    )));
+    assert!(references(std::slice::from_ref(&canvas), Some(&png(2, 3))).is_ok());
+    let error = references(&[canvas], Some(&png(3, 2)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Mask is 3 × 2 px"));
+    assert!(error.contains("at 2 × 3 px"));
+}
+
 #[test]
 fn ordered_references_share_one_budget() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -358,12 +443,12 @@ fn ordered_references_share_one_budget() {
         b"\x89PNG\r\n\x1a\n".to_vec(),
     )));
     let pair = [input.clone(), generated.clone()];
-    let encoded = references(&pair).unwrap();
+    let encoded = references(&pair, None).unwrap();
     assert_eq!(encoded[0], STANDARD.encode(b"\xff\xd8\xff"));
     assert_eq!(encoded[1], STANDARD.encode(b"\x89PNG\r\n\x1a\n"));
     file.as_file().set_len(11 << 20).unwrap();
-    assert!(references(&[input.clone(), input]).is_err());
-    assert!(references(&vec![generated; 5]).is_err());
+    assert!(references(&[input.clone(), input], None).is_err());
+    assert!(references(&vec![generated; 5], None).is_err());
 }
 fn image_stream(reader: impl Read, tx: &Sender<Event>) -> Result<Json> {
     for line in BufReader::new(reader.take(96 << 20)).lines() {
@@ -510,45 +595,71 @@ pub fn submit_with_agent(
                 serde_json::from_slice(&data)?
             };
             let item = if sse { &reply } else { &reply["data"][0] };
-            let png =
-                STANDARD.decode(item["b64_json"].as_str().ok_or("Expected a PNG response")?)?;
-            if !png.starts_with(b"\x89PNG\r\n\x1a\n")
-                || png.len() < 24
-                || [16, 20]
-                    .iter()
-                    .any(|i| u32::from_be_bytes(png[*i..*i + 4].try_into().unwrap()) > 8192)
+            let bytes = STANDARD.decode(item["b64_json"].as_str().ok_or("Expected image data")?)?;
+            let (format, (w, h)) = image_geometry(&bytes)?;
+            if w == 0 || h == 0 || w > 8192 || h > 8192 || u64::from(w) * u64::from(h) > 20_000_000
             {
-                return Err("Invalid or oversized PNG".into());
-            }
-            let side = |i: usize| u32::from_be_bytes(png[i..i + 4].try_into().unwrap());
-            let (w, h) = (side(16), side(20));
-            if w == 0 || h == 0 || w * h > 20_000_000 {
-                return Err("Invalid PNG dimensions".into());
+                return Err("Invalid or oversized image dimensions".into());
             }
             let size = format!("{w} × {h}");
             let detail = &reply["oxe"];
-            let mode = detail["mode"]
+            let effective = &detail["effective"];
+            let mode = effective["mode"]
                 .as_str()
-                .and_then(|id| {
-                    oxe_control::opt_ins::IMAGE_MODES
-                        .iter()
-                        .find(|d| d.id == id)
-                })
-                .map_or("Image", |d| d.title);
-            let seed = detail["seed"]
+                .or_else(|| detail["mode"].as_str())
+                .map(crate::image_mode_title)
+                .unwrap_or("Image");
+            let mut summary = format!("{mode} · {size}");
+            if let Some(steps) = effective["steps"]
                 .as_u64()
-                .map(|s| format!(" · Seed {s}"))
-                .unwrap_or_default();
+                .or_else(|| detail["steps"].as_u64())
+            {
+                summary.push_str(&format!(" · {steps} steps"));
+            }
+            if let Some(seed) = effective["seed"]
+                .as_u64()
+                .or_else(|| detail["seed"].as_u64())
+            {
+                summary.push_str(&format!(" · Seed {seed}"));
+            }
+            let magic_status = detail["magic_prompt_status"]
+                .as_str()
+                .or_else(|| effective["magic_prompt_status"].as_str());
+            let (magic_note, expanded) =
+                magic_result(magic_status, item["revised_prompt"].as_str());
+            if let Some(note) = magic_note {
+                summary.push_str(" · ");
+                summary.push_str(note);
+            }
+            summary.push_str(&format!(" · {:.1} seconds", start.elapsed().as_secs_f32()));
+            let format = if format == image::ImageFormat::Png {
+                gpui::ImageFormat::Png
+            } else {
+                gpui::ImageFormat::Jpeg
+            };
             tx.send_blocking(Event::Image(
-                png,
-                format!(
-                    "{mode} · {size}{seed} · {:.1} seconds",
-                    start.elapsed().as_secs_f32()
-                ),
-                item["revised_prompt"].as_str().map(str::to_owned),
+                gpui::Image::from_bytes(format, bytes),
+                summary,
+                expanded.map(str::to_owned),
             ))?;
             Ok(())
         }
+    }
+}
+fn magic_result<'a>(
+    status: Option<&str>,
+    prompt: Option<&'a str>,
+) -> (Option<&'static str>, Option<&'a str>) {
+    match status {
+        Some("off") => (Some("Magic Prompt off"), None),
+        Some("applied") => (Some("Magic Prompt applied"), prompt),
+        Some("repaired") => (Some("Magic Prompt applied after repair"), prompt),
+        Some("fallback_unavailable") => (Some("Magic Prompt unavailable, used your prompt"), None),
+        Some("fallback_invalid") => (
+            Some("Magic Prompt returned an invalid expansion, used your prompt"),
+            None,
+        ),
+        _ => (None, None),
     }
 }
 // oxe speech returns mono PCM16 with a canonical WAV header. Sample a
@@ -610,13 +721,17 @@ fn play(wav: Vec<u8>, tx: &Sender<Event>) -> Result<()> {
     Ok(())
 }
 // Use the sibling CLI so inspection and registration share the runner's
-// manifest checks and the same locked catalogue transaction.
+// manifest checks and the same locked catalog transaction.
 pub enum LocalAction {
     Inspect,
     RegisterImage,
     RegisterFitq { streamed: bool },
 }
-pub fn local_setup(input: &str, action: LocalAction) -> std::result::Result<Json, String> {
+pub fn local_setup(
+    input: &str,
+    action: LocalAction,
+    config: Option<&Path>,
+) -> std::result::Result<Json, String> {
     let register = !matches!(action, LocalAction::Inspect);
     let mut cmd = std::process::Command::new(crate::terminal::resolve_sibling_oxe());
     let folder = std::path::Path::new(input);
@@ -641,6 +756,9 @@ pub fn local_setup(input: &str, action: LocalAction) -> std::result::Result<Json
         if !register {
             cmd.arg("--json");
         }
+    }
+    if register && let Some(config) = config {
+        cmd.arg("--config").arg(config);
     }
     let mut output = cmd.output().map_err(|e| format!("Cannot run oxe · {e}"))?;
     // Offer the admitted streamed route only when the resident budget failed.
@@ -679,10 +797,9 @@ pub fn local_setup(input: &str, action: LocalAction) -> std::result::Result<Json
 }
 
 pub fn hf_spec(url: &str) -> Option<String> {
-    let path = url
-        .trim()
-        .strip_prefix("https://huggingface.co/")?
-        .trim_end_matches('/');
+    let url = url.trim().trim_end_matches('/');
+    let from_url = url.strip_prefix("https://huggingface.co/");
+    let path = from_url.or_else(|| url.strip_prefix("hf:")).unwrap_or(url);
     let parts = path.split('/').collect::<Vec<_>>();
     if parts.iter().any(|s| {
         s.is_empty()
@@ -695,18 +812,24 @@ pub fn hf_spec(url: &str) -> Option<String> {
     }
     match parts.as_slice() {
         [org, repo] => Some(format!("hf:{org}/{repo}")),
-        [org, repo, "resolve" | "blob", "main", file] => Some(format!("hf:{org}/{repo}:{file}")),
+        [org, repo, "resolve" | "blob", "main", file] if from_url.is_some() => {
+            Some(format!("hf:{org}/{repo}:{file}"))
+        }
         _ => None,
     }
 }
 pub fn pull(
     spec: &str,
+    config: Option<&Path>,
     dry: bool,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tx: &Sender<Event>,
 ) -> Result<()> {
     let mut cmd = Command::new(crate::terminal::resolve_sibling_oxe());
     cmd.args(["pull", spec]);
+    if let Some(config) = config {
+        cmd.arg("--config").arg(config);
+    }
     if dry {
         cmd.arg("--dry-run");
     }
@@ -792,7 +915,10 @@ mod tests {
             hf_spec("https://huggingface.co/org/repo/blob/main/a.gguf").unwrap(),
             "hf:org/repo:a.gguf"
         );
+        assert_eq!(hf_spec("org/repo").as_deref(), Some("hf:org/repo"));
+        assert_eq!(hf_spec("hf:org/repo").as_deref(), Some("hf:org/repo"));
         assert!(hf_spec("https://huggingface.co/../x").is_none());
+        assert!(hf_spec("https://example.org/org/repo").is_none());
         assert!(endpoint("http://localhost:8090/").is_ok());
         assert!(endpoint("https://u@host").is_err());
         assert!(endpoint("http://host/v1").is_err());
@@ -805,7 +931,9 @@ mod tests {
         assert!(matches!(rx.try_recv(),Ok(Event::ReasoningDelta(s,_)) if s=="why"));
         assert!(matches!(rx.try_recv(),Ok(Event::Delta(s,_)) if s=="ø"));
         assert!(matches!(rx.try_recv(),Ok(Event::Timings(t)) if t["cache_n"]==7));
-        assert!(stream("data: {}".as_bytes(), Instant::now(), &tx).is_err());
+        let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n";
+        assert!(stream(truncated.as_bytes(), Instant::now(), &tx).is_err());
+        assert!(matches!(rx.try_recv(), Ok(Event::Delta(s, _)) if s == "partial"));
     }
 }
 
@@ -999,6 +1127,35 @@ mod http_tests {
     }
 
     #[test]
+    fn busy_reload_is_reported_without_retrying() {
+        let (base, worker) = server_with_status(
+            vec![("POST /_control/v1/reload", "{}".into())],
+            "409 Conflict",
+        );
+        assert!(!reload(crate::control::address(&base).unwrap()).unwrap());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn direct_control_discovery_disables_catalog_writes() {
+        let (base, worker) = server(vec![
+            ("GET /_control/v1/capabilities", json!({"protocol":1,"direct":true,"can_reload":false,"can_edit_catalog":false,"advertise_config":true}).to_string()),
+            ("GET /_control/v1/status", json!({"state":"Ready","model":"demo"}).to_string()),
+            ("GET /_control/v1/models", json!({"installed":[{"id":"demo"}]}).to_string()),
+            ("GET /_control/v1/jobs", "{}".into()),
+            ("GET /_control/v1/integrations", "{}".into()),
+        ]);
+        let snap = discover(&base).unwrap();
+        assert!(snap.catalog_access.direct && snap.control.is_some());
+        assert!(
+            !snap.catalog_access.can_edit_catalog
+                && !snap.catalog_access.can_reload
+                && !snap.advertise_config
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn refreshes_models_and_integrations_together() {
         let (base, worker) = server(vec![
             (
@@ -1022,7 +1179,7 @@ mod http_tests {
     #[test]
     fn protocol_one() {
         let (base, worker) = server(vec![
-            ("GET /_control/v1/capabilities", json!({"protocol":1,"single_file_qwen4_mtp":true}).to_string()),
+            ("GET /_control/v1/capabilities", json!({"protocol":1,"single_file_qwen4_mtp":true,"config_path":"/etc/oxe/catalog.toml"}).to_string()),
             ("GET /_control/v1/status", json!({"state":"Busy","model":"demo","hardware":{"silicon":"M4"}}).to_string()),
             ("GET /_control/v1/models", json!({"installed":[{"id":"demo","mode":"fast"}],"curated":[{"id":"qwen4","kind":"text","draft":"single-file built-in blk.40 MTP + SAM"}]}).to_string()),
             ("GET /_control/v1/jobs", json!({"jobs":[{"id":1}]}).to_string()),
@@ -1030,6 +1187,10 @@ mod http_tests {
             ("GET /_control/v1/events", "event: snapshot\ndata: {\"status\":{\"state\":\"Ready\"},\"jobs\":[]}\n\nevent: jobs\ndata: [{\"id\":2}]\n\nevent: status\ndata: {\"state\":\"Empty\"}\n\n".into()),
         ]);
         let snap = discover(&base).unwrap();
+        assert_eq!(
+            snap.catalog_access.config_path.as_deref(),
+            Some(Path::new("/etc/oxe/catalog.toml"))
+        );
         assert_eq!(snap.local["active_model"], "demo");
         assert_eq!(snap.local["silicon"], "M4");
         assert_eq!(snap.models[0]["mode"], "fast");
@@ -1117,6 +1278,40 @@ mod http_tests {
         assert!(handle.join().unwrap().is_err());
     }
     #[test]
+    fn jpeg_results_report_effective_settings_and_magic_fallback() {
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[0, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let reply = json!({
+            "data":[{"b64_json": STANDARD.encode(&jpeg), "revised_prompt":"original prompt"}],
+            "oxe":{"magic_prompt_status":"fallback_invalid","effective":{"mode":"turbo","steps":6,"seed":4}}
+        });
+        let (base, worker) = server(vec![("POST /v1/images/generations", reply.to_string())]);
+        let (tx, rx) = async_channel::bounded(1);
+        submit(
+            &base,
+            None,
+            "images/generations",
+            json!({"output_format":"jpeg"}),
+            &tx,
+        )
+        .unwrap();
+        let Event::Image(image, summary, expanded) = rx.try_recv().unwrap() else {
+            panic!("expected image")
+        };
+        assert_eq!(image.format, gpui::ImageFormat::Jpeg);
+        assert!(summary.starts_with("Turbo (Draft) · 1 × 1 · 6 steps · Seed 4"));
+        assert!(summary.contains("invalid expansion, used your prompt"));
+        assert!(expanded.is_none());
+        assert_eq!(
+            magic_result(Some("repaired"), Some("expansion")).1,
+            Some("expansion")
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn png_generation_and_edit() {
         let png=STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=").unwrap();
         let reply = json!({"data":[{"b64_json":STANDARD.encode(&png)}]}).to_string();
@@ -1139,12 +1334,12 @@ mod http_tests {
             &base,
             None,
             "images/edits",
-            json!({"image":references(&[crate::Source::File(source.path().into())]).unwrap(),"prompt":"green"}),
+            json!({"image":references(&[crate::Source::File(source.path().into())], None).unwrap(),"prompt":"green"}),
             &tx,
         )
         .unwrap();
         for _ in 0..2 {
-            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes,_,_)) if bytes==png))
+            assert!(matches!(rx.try_recv(),Ok(Event::Image(bytes,_,_)) if bytes.bytes==png))
         }
         let edits = &worker.join().unwrap()[1];
         assert!(edits.get("source_path").is_none());

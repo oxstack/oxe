@@ -52,7 +52,33 @@ enum Mode {
     Create,
 }
 const RESOLUTIONS: [usize; 4] = [512, 1024, 2048, 4096];
-const QUALITY: [&str; 3] = ["fast", "turbo", "strict"];
+const IMAGE_MODES: [&str; 3] = ["strict", "fast", "turbo"];
+const DEFAULT_IMAGE_MODE: &str = "fast";
+const IMAGE_QUALITY: [&str; 4] = ["auto", "low", "medium", "high"];
+
+fn image_mode_title(mode: &str) -> &str {
+    match mode {
+        "turbo" => "Turbo (Draft)",
+        _ => oxe_control::opt_ins::mode(mode).map_or(mode, |d| d.title),
+    }
+}
+
+fn image_steps(model: &Json, mode: &str, editing: bool, size: &str, quality: usize) -> Option<u64> {
+    let caps = &model["capabilities"];
+    if mode != "strict"
+        && let Some(steps) = caps["quality_steps"][IMAGE_QUALITY[quality]].as_u64()
+    {
+        return Some(steps);
+    }
+    let operation = if editing { "edit" } else { "generation" };
+    caps["step_overrides"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|row| row["mode"] == mode && row["operation"] == operation && row["size"] == size)
+        .and_then(|row| row["steps"].as_u64())
+        .or_else(|| caps["step_defaults"][mode].as_u64())
+}
 use oxe_control::catalog::CATALOG;
 fn kind(row: &Json) -> Mode {
     match row["kind"].as_str() {
@@ -62,15 +88,33 @@ fn kind(row: &Json) -> Mode {
         _ => Mode::Chat,
     }
 }
-fn can_unload(local: &Json) -> bool {
-    local["state"].as_str().is_some_and(|state| {
-        state.eq_ignore_ascii_case("ready") || state.eq_ignore_ascii_case("hibernated")
-    }) && local["active_model"]
+fn engine_busy(local: &Json) -> bool {
+    local["active_requests"].as_u64().unwrap_or_default() > 0
+        || local["queued_requests"].as_u64().unwrap_or_default() > 0
+        || local["busy"] == true
+        || local["state"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("busy"))
+}
+
+fn model_resident(local: &Json) -> bool {
+    local["active_model"]
         .as_str()
         .is_some_and(|id| !id.is_empty())
-        && local["active_requests"].as_u64().unwrap_or_default() == 0
-        && local["queued_requests"].as_u64().unwrap_or_default() == 0
-        && local["busy"].as_bool() != Some(true)
+        || local["parked_workers"]
+            .as_array()
+            .is_some_and(|workers| !workers.is_empty())
+}
+
+fn can_unload(local: &Json) -> bool {
+    !engine_busy(local)
+        && (local["has_unloadable_workers"] == true
+            || (local["active_model"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty())
+                && local["state"].as_str().is_some_and(|state| {
+                    state.eq_ignore_ascii_case("ready") || state.eq_ignore_ascii_case("hibernated")
+                })))
 }
 
 fn image_resolutions(model: &Json) -> &'static [usize] {
@@ -100,20 +144,23 @@ fn image_resolution_limit() {
 
 fn image_route<'a>(rows: &'a [Json], base: &str, mode: &str) -> Option<&'a str> {
     rows.iter().find_map(|row| {
-        (row["kind"] == "image" && row["base_id"] == base && row["mode"] == mode)
+        (row["kind"] == "image"
+            && row["base_id"] == base
+            && row["mode"] == mode
+            && row["advertised"] != false)
             .then(|| row["id"].as_str())
             .flatten()
             .filter(|id| !id.is_empty())
     })
 }
 
-fn image_quality(rows: &[Json], base: &str, current: usize) -> usize {
-    if image_route(rows, base, QUALITY[current]).is_some() {
+fn available_image_mode(rows: &[Json], base: &str, current: &'static str) -> &'static str {
+    if image_route(rows, base, current).is_some() {
         return current;
     }
-    QUALITY
-        .iter()
-        .position(|mode| image_route(rows, base, mode).is_some())
+    [DEFAULT_IMAGE_MODE, "turbo", "strict"]
+        .into_iter()
+        .find(|mode| image_route(rows, base, mode).is_some())
         .unwrap_or(current)
 }
 
@@ -142,7 +189,7 @@ fn choices(rows: &[Json]) -> impl Iterator<Item = (&str, Mode)> {
             return Some((id, mode));
         }
         let base = row["base_id"].as_str()?;
-        (!base.is_empty() && QUALITY.contains(&row["mode"].as_str()?) && images.insert(base))
+        (!base.is_empty() && IMAGE_MODES.contains(&row["mode"].as_str()?) && images.insert(base))
             .then_some((base, mode))
     })
 }
@@ -393,6 +440,8 @@ fn route_badge(row: &Json) -> &'static str {
 struct Desktop {
     revision: u64,
     background: bool,
+    background_running: bool,
+    engine_service: autostart::EngineService,
     login: bool,
     terminal: cli_path::Status,
     channel_valid: bool,
@@ -486,6 +535,7 @@ impl CatalogRetry {
 struct Chat {
     turns: Vec<Json>,
     retry: Option<String>,
+    pending: bool,
     timings: Json,
     ttft: Option<u128>,
     // Dropping the task closes the callback receiver, including queued failures.
@@ -512,10 +562,30 @@ impl Chat {
         }
     }
 
-    fn empty_response(&self) -> bool {
-        self.turns.last().is_some_and(|row| {
-            row["content"] == "" && row["reasoning_content"].as_str().is_none_or(str::is_empty)
-        })
+    fn interrupt(&mut self) {
+        if !std::mem::take(&mut self.pending) {
+            return;
+        }
+        if let [.., user, assistant] = self.turns.as_mut_slice() {
+            assistant["interrupted"] = json!(true);
+            self.retry = user["content"].as_str().map(str::to_owned);
+        }
+    }
+
+    fn request_history(&self) -> Vec<&Json> {
+        // Chat templates can require alternating roles. An unanswered prompt
+        // remains visible but goes back on the wire only if the user retries it.
+        self.turns
+            .chunks(2)
+            .filter(|pair| pair.get(1).is_none_or(|turn| turn["interrupted"] != true))
+            .flatten()
+            .collect()
+    }
+
+    fn take_retry(&mut self) -> Option<String> {
+        let prompt = self.retry.take()?;
+        self.turns.truncate(self.turns.len().saturating_sub(2));
+        Some(prompt)
     }
 
     fn leave_fleet(&mut self, fleet: &mut Fleet, busy: &mut Option<&'static str>) {
@@ -527,6 +597,7 @@ impl Chat {
     fn clear(&mut self, busy: &mut Option<&'static str>) {
         // Create and Talk share the transport but never route through Fleet.
         self.turns.clear();
+        self.pending = false;
         self.retry = None;
         self.timings = Json::Null;
         self.ttft = None;
@@ -564,6 +635,9 @@ struct Studio {
     preview: Option<Arc<Image>>,
     sources: Vec<Source>,
     mask: Option<std::path::PathBuf>,
+    luma: bool,
+    jpeg: bool,
+    sampling: usize,
     history: Vec<Arc<Image>>,
     magic: usize,
     progress: Option<(u64, u64)>,
@@ -651,14 +725,21 @@ pub struct OxeArcadeView {
     mode: Mode,
     cockpit: Option<client::Cockpit>,
     snapshot: Option<Snapshot>,
+    last_models: Vec<Json>,
+    catalog_access: Option<client::CatalogAccess>,
+    reload_needed: bool,
+    technical_telemetry: bool,
+    advertise_open: bool,
     advertise: Option<AdvertiseDraft>,
     status_revision: u64,
     model: String,
+    mode_models: [String; 3],
     node: usize,
     busy: Option<&'static str>,
     note: String,
     agents: Vec<oxe_control::agent_setup::Entry>,
     agent_busy: bool,
+    agent_mcp_only: Option<bool>,
     agent_note: String,
     endpoint: Entity<InputState>,
     prompt: Entity<gpui_component::input::TextareaState>,
@@ -681,7 +762,7 @@ pub struct OxeArcadeView {
     wave: Vec<f32>,
     png: Option<Arc<Image>>,
     resolution: usize,
-    quality: usize,
+    image_mode: &'static str,
     seed: Option<u32>,
     transfer: Option<ActivePull>,
     scroll: ScrollHandle,
@@ -741,20 +822,27 @@ impl OxeArcadeView {
             chat: Chat::default(),
             cockpit: None,
             snapshot: None,
+            last_models: Vec::new(),
+            catalog_access: None,
+            reload_needed: false,
+            technical_telemetry: false,
+            advertise_open: false,
             advertise: None,
             status_revision: 0,
             model: String::new(),
+            mode_models: Default::default(),
             node: 0,
             busy: None,
             note: String::new(),
             agents: Vec::new(),
             agent_busy: false,
+            agent_mcp_only: None,
             agent_note: String::new(),
             temperature: 6,
             wave: vec![],
             png: None,
             resolution: 0,
-            quality: 0,
+            image_mode: DEFAULT_IMAGE_MODE,
             seed: None,
             transfer: None,
             scroll: ScrollHandle::new(),
@@ -867,7 +955,7 @@ impl OxeArcadeView {
                     .await;
                 if this
                     .update(cx, |v, cx| {
-                        if v.settings.endpoint == url && v.cockpit != data {
+                        if v.settings.endpoint == url && v.snapshot.is_some() && v.cockpit != data {
                             v.cockpit = data;
                             cx.notify();
                         }
@@ -886,53 +974,63 @@ impl OxeArcadeView {
         choices(self.snapshot.as_ref().map_or(&[], |s| s.models.as_slice()))
     }
     fn select_mode(&mut self, mode: Mode) {
+        let preferred = &self.mode_models[mode as usize];
         let id = self
             .models()
             .filter(|(_, m)| *m == mode)
-            .min_by_key(|(id, _)| *id != self.model)
+            .min_by_key(|(id, _)| *id != preferred)
             .map(|(id, _)| id.to_owned())
-            .unwrap_or_default();
-        self.switch_model(id, mode);
+            .or_else(|| {
+                choices(&self.last_models)
+                    .filter(|(_, m)| *m == mode)
+                    .min_by_key(|(id, _)| *id != preferred)
+                    .map(|(id, _)| id.to_owned())
+            });
+        if let Some(id) = id {
+            self.switch_model(id, mode);
+        } else if mode != self.mode {
+            self.switch_model(String::new(), mode);
+        }
     }
+
+    fn reconcile_selection(&mut self) {
+        if self.generating() || self.snapshot.as_ref().is_none_or(|s| s.models.is_empty()) {
+            return;
+        }
+        self.select_mode(self.mode);
+    }
+
     fn base_id<'b>(&'b self, id: &'b str) -> &'b str {
         self.snapshot
             .iter()
             .flat_map(|s| &s.models)
+            .chain(&self.last_models)
             .find(|r| r["id"] == id)
             .and_then(|r| r["base_id"].as_str())
             .unwrap_or(id)
     }
+
     fn switch_model(&mut self, id: String, mode: Mode) {
         if self.model != id || self.mode != mode {
             self.stop();
             self.note.clear();
-            if self.mode != mode || self.base_id(&id) != self.base_id(&self.model) {
-                self.clear_chat();
-                self.png = None;
-                self.studio_state = Studio::default();
-                self.seed = None;
-                self.aspect = 0;
-                self.resolution = 0;
-                self.render_info.clear();
-                self.reset_composer = true;
-                self.quality = self
-                    .snapshot
-                    .iter()
-                    .flat_map(|s| &s.models)
-                    .find(|r| r["id"] == id)
-                    .and_then(|r| QUALITY.iter().position(|q| r["mode"] == *q))
-                    .unwrap_or(0);
+            if mode == Mode::Create && self.mode_models[Mode::Create as usize] != id {
+                self.image_mode = DEFAULT_IMAGE_MODE;
             }
             self.mode = mode;
+            self.mode_models[mode as usize] = id.clone();
             self.model = id;
         }
-        if mode == Mode::Create
-            && let Some(s) = &self.snapshot
-        {
+        if mode == Mode::Create {
+            let models = self
+                .snapshot
+                .as_ref()
+                .filter(|s| !s.models.is_empty())
+                .map_or(self.last_models.as_slice(), |s| s.models.as_slice());
+            self.image_mode = available_image_mode(models, &self.model, self.image_mode);
             self.resolution = self
                 .resolution
                 .min(image_resolutions(self.selected()).len() - 1);
-            self.quality = image_quality(&s.models, &self.model, self.quality);
         }
     }
     fn generating(&self) -> bool {
@@ -945,13 +1043,8 @@ impl OxeArcadeView {
         if !self.generating() {
             return;
         }
-        if self.busy == Some("Generating") && self.chat.empty_response() {
-            self.chat.turns.pop();
-            self.chat.retry = self
-                .chat
-                .turns
-                .pop()
-                .and_then(|r| r["content"].as_str().map(str::to_owned));
+        if self.busy == Some("Generating") {
+            self.chat.interrupt();
         }
         self.chat.generation = None;
         self.chat.request = None;
@@ -967,6 +1060,106 @@ impl OxeArcadeView {
     fn supports_magic(&self) -> bool {
         self.selected()["capabilities"]["magic_prompt"] == true
     }
+    fn magic_ready(&self) -> bool {
+        self.supports_magic() && self.selected()["capabilities"]["magic_prompt_ready"] == true
+    }
+
+    fn image_size(&self) -> String {
+        if self.studio_state.mask.is_some() {
+            return "auto".into();
+        }
+        if self.aspect == 0 && self.studio_state.sources.is_empty() {
+            let sizes = image_resolutions(self.selected());
+            let side = sizes[self.resolution.min(sizes.len() - 1)];
+            return format!("{side}x{side}");
+        }
+        ASPECTS[self.aspect].into()
+    }
+
+    fn can_submit(&self) -> bool {
+        self.busy.is_none() && self.live_selected().is_some()
+    }
+
+    fn mark_offline(&mut self) {
+        if let Some(s) = self.snapshot.take()
+            && !s.models.is_empty()
+        {
+            self.last_models = s.models;
+        }
+        self.cockpit = None;
+        self.status_revision = self.status_revision.wrapping_add(1);
+    }
+
+    fn can_reload(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.catalog_access.can_reload)
+    }
+
+    fn can_edit_catalog(&self) -> bool {
+        control::address(&self.settings.endpoint).is_some()
+            && self
+                .catalog_access
+                .as_ref()
+                .is_none_or(|s| s.can_edit_catalog)
+    }
+
+    fn catalog_config(&self) -> Option<std::path::PathBuf> {
+        self.catalog_access
+            .as_ref()
+            .and_then(|s| s.config_path.clone())
+    }
+
+    fn catalog_notice(&self) -> Option<&'static str> {
+        let access = self.catalog_access.as_ref()?;
+        if access.direct {
+            Some(
+                "This engine serves a model file directly. Catalog editing and reload are unavailable. Restart the engine to apply settings.",
+            )
+        } else if !access.can_edit_catalog || !access.can_reload {
+            Some("Catalog management is limited for this engine connection.")
+        } else {
+            None
+        }
+    }
+
+    fn engine_lifetime(&self) -> Option<&'static str> {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.matches(&self.settings.endpoint))
+        {
+            Some("Session engine · stops when Arcade quits")
+        } else if self.desktop.as_ref().is_some_and(|d| {
+            (d.background || d.background_running)
+                && d.engine_service.listen.is_some()
+                && d.engine_service.listen == control::address(&self.settings.endpoint)
+        }) {
+            Some("Background service · stays running")
+        } else if self.snapshot.is_some() {
+            Some("Engine started outside Arcade")
+        } else {
+            None
+        }
+    }
+
+    fn downloads_active(&self) -> bool {
+        self.image_pending
+            || self.transfer.as_ref().is_some_and(ActivePull::active)
+            || self
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.jobs.as_array())
+                .is_some_and(|jobs| {
+                    jobs.iter().any(|j| {
+                        matches!(
+                            j["state"].as_str(),
+                            Some("Queued" | "Running" | "queued" | "downloading" | "running")
+                        )
+                    })
+                })
+    }
+
     // Discovery of the managed master is independent of local control/SSE.
     // Refresh membership while the radar is open without reconnecting SSE.
     fn discover_master(&mut self, cx: &mut Context<Self>) {
@@ -1114,7 +1307,12 @@ impl OxeArcadeView {
         let Some(addr) = control::address(&self.settings.endpoint) else {
             return;
         };
-        if self.desktop.as_ref().is_some_and(|d| d.background) && autostart::configured(addr) {
+        if self
+            .desktop
+            .as_ref()
+            .is_some_and(|d| d.background || d.background_running)
+            && autostart::configured(addr)
+        {
             self.wait_for_engine(addr, true, cx);
             return;
         }
@@ -1162,10 +1360,12 @@ impl OxeArcadeView {
     }
 
     fn launch_foreground_engine(&mut self, addr: std::net::SocketAddr, cx: &mut Context<Self>) {
-        match std::process::Command::new(terminal::resolve_sibling_oxe())
-            .args(autostart::engine_args(addr))
-            .spawn()
-        {
+        let mut command = std::process::Command::new(terminal::resolve_sibling_oxe());
+        command.args(autostart::engine_args(addr));
+        if let Some(config) = self.catalog_config() {
+            command.arg("--config").arg(config);
+        }
+        match command.spawn() {
             Ok(child) => self.engine = Some(Engine::new(child, &self.settings.endpoint)),
             Err(e) => {
                 self.note = format!("Cannot start oxe serve: {e}");
@@ -1265,12 +1465,45 @@ impl OxeArcadeView {
                 // Serialize refreshes with this subscription. Switching endpoints
                 // drops the task, so an old response or scheduled retry is cancelled.
                 if let Some(revision) = refresh_rev {
-                    let refresh = this
-                        .read_with(cx, |v, _| {
+                    let Ok((offline, refresh, base)) = this.read_with(cx, |v, _| {
+                        (
+                            v.snapshot.is_none(),
                             v.snapshot.as_ref().is_some_and(|s| s.advertise_config)
-                                && v.advertise.as_ref().is_none_or(AdvertiseDraft::can_refresh)
-                        })
-                        .unwrap_or(false);
+                                && v.advertise.as_ref().is_none_or(AdvertiseDraft::can_refresh),
+                            v.settings.endpoint.clone(),
+                        )
+                    }) else {
+                        break;
+                    };
+                    if offline {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move { client::discover(&base) })
+                            .await;
+                        match result {
+                            Ok(data) => {
+                                retry.record_success(revision);
+                                retry_at = None;
+                                if this
+                                    .update(cx, |v, cx| {
+                                        v.apply_snapshot(data);
+                                        if v.note.starts_with("Control stream disconnected") {
+                                            v.note.clear();
+                                        }
+                                        cx.notify();
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => {
+                                retry_at =
+                                    retry.record_failure(revision).map(|d| Instant::now() + d)
+                            }
+                        }
+                        continue;
+                    }
                     let (result, editor) = cx
                         .background_executor()
                         .spawn(async move {
@@ -1301,13 +1534,18 @@ impl OxeArcadeView {
                                     if let Some(editor) = editor {
                                         AdvertiseDraft::refresh(&mut v.advertise, editor);
                                     }
+                                    if live.models.is_empty() && !s.models.is_empty() {
+                                        v.last_models = std::mem::take(&mut s.models);
+                                    } else if !live.models.is_empty() {
+                                        v.last_models.clear();
+                                    }
                                     s.models = live.models;
                                     s.curated = live.curated;
                                     s.integrations = live.integrations;
                                     if v.note.starts_with("Catalog refresh failed:") {
                                         v.note.clear();
                                     }
-                                    v.select_mode(v.mode);
+                                    v.reconcile_selection();
                                 }
                                 Err(e) => v.note = format!("Catalog refresh failed: {e}"),
                             }
@@ -1326,28 +1564,31 @@ impl OxeArcadeView {
                 }
                 if this
                     .update(cx, |v, cx| {
-                        let Some(s) = &mut v.snapshot else {
-                            return;
-                        };
-                        match update {
-                            control::Update::Snapshot(local, jobs, _) => {
-                                if restored && v.note.starts_with("Control stream disconnected") {
-                                    v.note.clear();
-                                }
-                                v.status_revision = v.status_revision.wrapping_add(1);
-                                s.local = local;
-                                s.jobs = jobs;
-                            }
-                            control::Update::Catalog(_) => unreachable!(),
-                            control::Update::Status(local) => {
-                                v.status_revision = v.status_revision.wrapping_add(1);
-                                s.local = local;
-                            }
-                            control::Update::Jobs(jobs) => s.jobs = jobs,
-                            control::Update::Disconnected(e) => {
-                                s.local = Json::Null;
+                        if let control::Update::Disconnected(e) = update {
+                            if v.snapshot.is_some() {
+                                v.mark_offline();
                                 v.note =
                                     format!("Control stream disconnected ({e}). Reconnecting…");
+                            }
+                        } else if let Some(s) = &mut v.snapshot {
+                            match update {
+                                control::Update::Snapshot(local, jobs, _) => {
+                                    if restored && v.note.starts_with("Control stream disconnected")
+                                    {
+                                        v.note.clear();
+                                    }
+                                    v.status_revision = v.status_revision.wrapping_add(1);
+                                    s.local = local;
+                                    s.jobs = jobs;
+                                }
+                                control::Update::Status(local) => {
+                                    v.status_revision = v.status_revision.wrapping_add(1);
+                                    s.local = local;
+                                }
+                                control::Update::Jobs(jobs) => s.jobs = jobs,
+                                control::Update::Catalog(_) | control::Update::Disconnected(_) => {
+                                    unreachable!()
+                                }
                             }
                         }
                         cx.notify()
@@ -1378,6 +1619,13 @@ impl OxeArcadeView {
     }
 
     fn reload_catalog(&mut self, cx: &mut Context<Self>) {
+        if self.catalog_access.as_ref().is_some_and(|s| !s.can_reload) {
+            self.note = self
+                .catalog_notice()
+                .unwrap_or("Reload is unavailable.")
+                .into();
+            return;
+        }
         let Some(addr) = control::address(&self.settings.endpoint) else {
             self.note = "Registered locally. Choose a loopback engine to load the catalog.".into();
             return;
@@ -1397,7 +1645,11 @@ impl OxeArcadeView {
                 }
                 return Err(e.into());
             }
-            client::reload(addr)?;
+            if !client::reload(addr)? {
+                tx.send_blocking(Event::ReloadNeeded)?;
+                return Ok(());
+            }
+            tx.send_blocking(Event::Reloaded)?;
             tx.send_blocking(Event::Snapshot(Box::new(client::discover(&url)?)))?;
             tx.send_blocking(Event::Note("Catalog reloaded.".into()))?;
             Ok(())
@@ -1409,7 +1661,9 @@ impl OxeArcadeView {
         if self.busy.is_some() {
             return;
         }
-        self.events = None;
+        if self.snapshot.is_some() {
+            self.events = None;
+        }
         let url = self.settings.endpoint.clone();
         let wait = pending_shutdowns_for(&mut self.shutdowns, &url);
         self.work("Connecting", cx, move |tx| {
@@ -1502,70 +1756,90 @@ impl OxeArcadeView {
             callbacks.detach();
         }
     }
+    fn apply_snapshot(&mut self, mut data: Snapshot) {
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.control != data.control)
+            || !data.advertise_config
+        {
+            self.advertise = None;
+        }
+        if let Some(editor) = data.advertise.take() {
+            AdvertiseDraft::refresh(&mut self.advertise, editor);
+        }
+        if let Some(p) = &mut self.transfer {
+            p.catalog_loaded(&data.models);
+        }
+        if data.models.is_empty() {
+            if let Some(previous) = self.snapshot.as_mut()
+                && !previous.models.is_empty()
+            {
+                self.last_models = std::mem::take(&mut previous.models);
+            }
+        } else {
+            self.last_models.clear();
+        }
+        self.catalog_access = Some(data.catalog_access.clone());
+        self.snapshot = Some(data);
+        if self.model.is_empty() && self.page != Page::Playground {
+            let recommended = self
+                .advertise
+                .as_ref()
+                .and_then(|draft| draft.original.recommended_client_model.as_deref())
+                .or_else(|| self.local()["active_model"].as_str());
+            let selection = self
+                .models()
+                .min_by_key(|(id, _)| Some(*id) != recommended)
+                .map(|(id, mode)| (id.to_owned(), mode));
+            if let Some((id, mode)) = selection {
+                self.switch_model(id, mode);
+            }
+        }
+        self.reconcile_selection();
+        if self.node >= self.nodes().len() {
+            self.node = 0;
+        }
+    }
+
     fn receive(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::Registered => {
                 if let Some(p) = &mut self.transfer {
                     p.phase = Phase::Reloading;
                 }
+                self.reload_needed = true;
                 self.reload_catalog(cx);
                 self.check_reload_started();
             }
             Event::Offline => {
                 self.events = None;
-                self.snapshot = None;
+                self.mark_offline();
                 self.start_engine(cx);
                 self.check_reload_started();
             }
-            Event::Snapshot(mut data) => {
-                if self.snapshot.as_ref().and_then(|s| s.control) != data.control
-                    || !data.advertise_config
-                {
-                    self.advertise = None;
+            Event::Snapshot(data) => {
+                if self.busy == Some("Starting") {
+                    self.reload_needed = false;
                 }
-                if let Some(editor) = data.advertise.take() {
-                    AdvertiseDraft::refresh(&mut self.advertise, editor);
-                }
+                self.events = None;
                 if let Some(addr) = data.control {
                     self.listen(addr, cx);
                 }
-                if let Some(p) = &mut self.transfer {
-                    p.catalog_loaded(&data.models);
-                }
-                self.snapshot = Some(*data);
-                if self.model.is_empty() && self.page != Page::Playground {
-                    let recommended = self
-                        .advertise
-                        .as_ref()
-                        .and_then(|draft| draft.original.recommended_client_model.as_deref())
-                        .or_else(|| self.local()["active_model"].as_str());
-                    let selection = self
-                        .models()
-                        .min_by_key(|(id, _)| Some(*id) != recommended)
-                        .map(|(id, mode)| (id.to_owned(), mode));
-                    if let Some((id, mode)) = selection {
-                        self.switch_model(id, mode);
-                    }
-                }
-                self.select_mode(self.mode);
-                let limit = reference_limit(self.selected());
-                self.studio_state.sources.truncate(limit);
-                if limit == 0 {
-                    self.studio_state.mask = None;
-                }
-                if !self.supports_magic() {
-                    self.studio_state.magic = 0
-                }
-                if self.model.is_empty() && self.page == Page::Home {
-                    let fallback = self.models().next().map(|(_, mode)| mode);
-                    if let Some(mode) = fallback {
-                        self.select_mode(mode)
-                    }
-                }
-                if self.node >= self.nodes().len() {
-                    self.node = 0
+                self.apply_snapshot(*data);
+            }
+            Event::Reloaded => self.reload_needed = false,
+            Event::ReloadNeeded => {
+                self.reload_needed = true;
+                if let Some(p) = &mut self.transfer
+                    && p.phase == Phase::Reloading
+                {
+                    p.phase = Phase::NeedsReload;
+                    p.message =
+                        "Registered. Reload the catalog after current requests finish.".into();
                 }
             }
+            Event::ChatComplete => self.chat.pending = false,
             Event::Unloaded(revision, Ok(result)) => {
                 // A subsequent load can already have published a newer SSE status.
                 if revision == self.status_revision
@@ -1584,18 +1858,11 @@ impl OxeArcadeView {
                     p.message = msg;
                     return;
                 }
-                if self.busy == Some("Generating") && self.chat.empty_response() {
-                    self.chat.turns.pop();
-                    self.chat.retry = self
-                        .chat
-                        .turns
-                        .pop()
-                        .and_then(|t| t["content"].as_str().map(str::to_owned));
+                if self.busy == Some("Generating") {
+                    self.chat.interrupt();
                 }
-                if self.busy == Some("Connecting") {
-                    self.snapshot = None;
-                    self.advertise = None;
-                    self.switch_model(String::new(), self.mode)
+                if matches!(self.busy, Some("Connecting" | "Starting")) && self.events.is_none() {
+                    self.mark_offline();
                 }
                 self.note = if self.busy == Some("Connecting") && msg.contains("Connection refused")
                 {
@@ -1638,31 +1905,38 @@ impl OxeArcadeView {
                 self.studio_state.preview = Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
             }
             Event::Denoising(k, n) => self.studio_state.progress = Some((k, n)),
-            Event::Image(png, summary, caption) => {
+            Event::Image(image, summary, caption) => {
                 self.studio_state.preview = None;
                 self.studio_state.caption = caption;
                 self.studio_state.expanded = false;
                 self.studio_state.progress = None;
                 self.render_info = summary;
-                let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
-                if self.supports_edit() {
-                    self.studio_state.record(image.clone())
-                }
+                let image = Arc::new(image);
+                self.studio_state.record(image.clone());
                 self.png = Some(image)
             }
         }
     }
-    fn selected(&self) -> &Json {
+    fn selected_from<'a>(&self, rows: &'a [Json]) -> Option<&'a Json> {
+        rows.iter().find(|r| {
+            if self.mode == Mode::Create {
+                r["kind"] == "image" && r["base_id"] == self.model && r["mode"] == self.image_mode
+            } else {
+                r["id"] == self.model
+            }
+        })
+    }
+
+    fn live_selected(&self) -> Option<&Json> {
         self.snapshot
-            .iter()
-            .flat_map(|s| &s.models)
-            .find(|r| {
-                if self.mode == Mode::Create {
-                    r["base_id"] == self.model && r["mode"] == QUALITY[self.quality]
-                } else {
-                    r["id"] == self.model
-                }
-            })
+            .as_ref()
+            .and_then(|s| self.selected_from(&s.models))
+            .filter(|row| row["advertised"] != false)
+    }
+
+    fn selected(&self) -> &Json {
+        self.live_selected()
+            .or_else(|| self.selected_from(&self.last_models))
             .unwrap_or(&Json::Null)
     }
     fn local(&self) -> &Json {
@@ -1695,13 +1969,23 @@ impl OxeArcadeView {
         }
     }
     fn pull(&mut self, spec: String, dry: bool, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.transfer.as_ref().is_some_and(ActivePull::active) {
+        if self.busy.is_some() || self.downloads_active() {
+            return;
+        }
+        if !dry && !self.can_edit_catalog() {
+            self.note = self
+                .catalog_notice()
+                .unwrap_or("Choose a local catalog to download models.")
+                .into();
             return;
         }
         let transfer = ActivePull::new(spec.clone(), dry);
         let cancel = transfer.cancel.clone();
         self.transfer = Some(transfer);
-        self.start_job(None, cx, move |tx| client::pull(&spec, dry, cancel, tx))
+        let config = self.catalog_config();
+        self.start_job(None, cx, move |tx| {
+            client::pull(&spec, config.as_deref(), dry, cancel, tx)
+        })
     }
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy.is_some() {
@@ -1716,12 +2000,11 @@ impl OxeArcadeView {
         composer: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        if prompt.is_empty() || prompt.len() > 16384 {
-            self.note = "Enter a prompt of 1–16384 bytes.".into();
+        if prompt.is_empty() || !self.can_submit() {
             return;
         }
-        if self.model.is_empty() {
-            self.note = "Select a configured model first.".into();
+        if prompt.len() > 16384 {
+            self.note = "Enter a prompt of 1–16384 bytes.".into();
             return;
         }
         let model = &self.model;
@@ -1738,7 +2021,7 @@ impl OxeArcadeView {
                     .turns
                     .push(json!({"role":"user","content":prompt}));
                 let mut body = json!({
-                    "model":model,"messages":self.chat.turns,"chat_template_kwargs":{"enable_thinking":self.thinking},"temperature":self.temperature as f32/10.,
+                    "model":model,"messages":self.chat.request_history(),"chat_template_kwargs":{"enable_thinking":self.thinking},"temperature":self.temperature as f32/10.,
                     "stream":true,"stream_options":{"include_usage":true}
                 });
                 if self.selected()["mode"] == "strict" {
@@ -1747,6 +2030,7 @@ impl OxeArcadeView {
                 self.chat
                     .turns
                     .push(json!({"role":"assistant","content":""}));
+                self.chat.pending = true;
                 if let Some(window) = composer {
                     self.prompt.update(cx, |s, cx| s.set_value("", window, cx));
                 }
@@ -1763,33 +2047,41 @@ impl OxeArcadeView {
                 )
             }
             Mode::Create => {
-                let sizes = image_resolutions(self.selected());
-                let side = sizes[self.resolution.min(sizes.len() - 1)];
                 let Some(route) = self
                     .snapshot
                     .as_ref()
-                    .and_then(|s| image_route(&s.models, model, QUALITY[self.quality]))
+                    .and_then(|s| image_route(&s.models, model, self.image_mode))
                 else {
-                    self.note = format!(
-                        "No {} image route advertised for {model}.",
-                        QUALITY[self.quality]
-                    );
+                    self.note =
+                        format!("No {} image route advertised for {model}.", self.image_mode);
                     return;
                 };
-                let size = if self.aspect == 0 && self.studio_state.sources.is_empty() {
-                    format!("{side}x{side}")
+                let studio = &self.studio_state;
+                let output = if studio.jpeg && studio.mask.is_none() {
+                    "jpeg"
                 } else {
-                    ASPECTS[self.aspect].into()
+                    "png"
                 };
-                let mut body = json!({"model":route,"prompt":prompt,"size":size,"stream":true,"partial_images":3,"oxe_progress":true,"response_format":"b64_json","output_format":"png"});
-                if self.supports_magic() {
-                    body["magic_prompt"] = json!(MAGIC[self.studio_state.magic])
+                let mut body = json!({"model":route,"prompt":prompt,"size":self.image_size(),"stream":true,"partial_images":3,"oxe_progress":true,"response_format":"b64_json","output_format":output});
+                if self.image_mode != "strict"
+                    && studio.sampling != 0
+                    && self.selected()["capabilities"]["quality_steps"].is_object()
+                {
+                    body["quality"] = json!(IMAGE_QUALITY[studio.sampling]);
+                }
+                if self.magic_ready() {
+                    body["magic_prompt"] = json!(MAGIC[studio.magic]);
+                } else if self.supports_magic() {
+                    body["magic_prompt"] = json!("off");
+                }
+                if studio.mask.is_some() && studio.luma {
+                    body["mask_mode"] = json!("luma");
                 }
                 if let Some(seed) = self.seed {
                     body["seed"] = json!(seed)
                 }
                 if self.studio_state.sources.len() > reference_limit(self.selected()) {
-                    self.note = "Too many references for this route.".into();
+                    self.note = "Remove references to generate with this route, or select an editing model.".into();
                     return;
                 }
                 self.studio_state.progress = None;
@@ -1814,12 +2106,18 @@ impl OxeArcadeView {
         self.work(label, cx, move |tx| {
             let mut payload = payload;
             if path == "images/edits" {
-                payload["image"] = client::references(&sources)?;
-                if let Some(path) = mask {
-                    payload["mask"] = client::mask_png(&path)?;
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
+                let mask = mask.as_deref().map(client::mask_png).transpose()?;
+                payload["image"] = client::references(&sources, mask.as_deref())?;
+                if let Some(bytes) = mask {
+                    payload["mask"] = json!(STANDARD.encode(bytes));
                 }
             }
-            client::submit_with_agent(&http, &base, master.as_deref(), path, payload, tx)
+            client::submit_with_agent(&http, &base, master.as_deref(), path, payload, tx)?;
+            if path == "chat/completions" {
+                tx.send_blocking(Event::ChatComplete)?;
+            }
+            Ok(())
         });
     }
     fn local_setup(&mut self, register: bool, cx: &mut Context<Self>) {
@@ -1830,6 +2128,14 @@ impl OxeArcadeView {
         {
             return;
         }
+        if register && !self.can_edit_catalog() {
+            self.note = self
+                .catalog_notice()
+                .unwrap_or("Choose a local catalog to register models.")
+                .into();
+            return;
+        }
+        let config = self.catalog_config();
         let action = if register {
             let Some((_, report)) = self.image_result.as_ref().filter(|(source, r)| {
                 source == &input && r["local"] == true && r["readiness"] == "RunnableNow"
@@ -1854,7 +2160,7 @@ impl OxeArcadeView {
             let source = input.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { client::local_setup(&input, action) })
+                .spawn(async move { client::local_setup(&input, action, config.as_deref()) })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.image_pending = false;
@@ -1866,6 +2172,7 @@ impl OxeArcadeView {
                     if v.busy.is_none() {
                         v.reload_catalog(cx);
                     } else {
+                        v.reload_needed = true;
                         v.note = "Registered. Reload the catalog when idle.".into();
                     }
                 }
@@ -1879,10 +2186,12 @@ impl OxeArcadeView {
         let Some(image) = self.png.clone() else {
             return;
         };
-        let path = cx.prompt_for_new_path(
-            &std::env::home_dir().unwrap_or_default(),
-            Some("OXE Arcade.png"),
-        );
+        let name = if image.format == ImageFormat::Jpeg {
+            "OXE Arcade.jpg"
+        } else {
+            "OXE Arcade.png"
+        };
+        let path = cx.prompt_for_new_path(&std::env::home_dir().unwrap_or_default(), Some(name));
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = path.await {
                 let result = cx
@@ -1890,7 +2199,7 @@ impl OxeArcadeView {
                     .spawn(async move { std::fs::write(path, &image.bytes) })
                     .await;
                 let _ = this.update(cx, |v, cx| {
-                    v.note = result.map_or_else(|e| e.to_string(), |_| "PNG exported".into());
+                    v.note = result.map_or_else(|e| e.to_string(), |_| "Image exported".into());
                     cx.notify()
                 });
             }
@@ -2222,6 +2531,40 @@ fn leaving_fleet_keeps_local_media_callbacks_alive() {
 }
 
 #[test]
+fn interrupted_chat_keeps_partial_output_and_retries_without_duplicate_prompt() {
+    let mut chat = Chat {
+        turns: vec![
+            json!({"role":"user","content":"earlier"}),
+            json!({"role":"assistant","content":"complete"}),
+            json!({"role":"user","content":"retry me"}),
+            json!({"role":"assistant","content":"partial"}),
+        ],
+        pending: true,
+        ..Default::default()
+    };
+    chat.interrupt();
+    assert_eq!(chat.turns[3]["content"], "partial");
+    assert_eq!(chat.turns[3]["interrupted"], true);
+    assert_eq!(chat.request_history().len(), 2);
+    assert_eq!(chat.take_retry().as_deref(), Some("retry me"));
+    assert_eq!(chat.request_history().len(), 2);
+}
+
+#[test]
+fn image_step_estimates_follow_server_capabilities() {
+    let model = json!({"capabilities":{
+        "step_defaults":{"strict":12,"fast":12,"turbo":6},
+        "step_overrides":[{"mode":"fast","operation":"generation","size":"512x512","steps":8}],
+        "quality_steps":{"low":6,"medium":8,"high":12}
+    }});
+    assert_eq!(image_steps(&model, "fast", false, "512x512", 0), Some(8));
+    assert_eq!(image_steps(&model, "fast", true, "512x512", 0), Some(12));
+    assert_eq!(image_steps(&model, "turbo", false, "512x512", 0), Some(6));
+    assert_eq!(image_steps(&model, "turbo", false, "512x512", 3), Some(12));
+    assert_eq!(image_steps(&model, "strict", false, "512x512", 1), Some(12));
+}
+
+#[test]
 fn chat_reset_invalidates_generation_and_retry() {
     let mut chat = Chat {
         turns: vec![json!("private")],
@@ -2261,8 +2604,8 @@ fn catalog_modalities_and_aliases() {
     assert_eq!(image_route(&rows, "draw:fast", "strict"), Some("my:fast"));
     assert_eq!(image_route(&rows, "draw", "strict"), None);
     assert_eq!(image_route(&rows, "draw:fast", "fast"), None);
-    assert_eq!(image_quality(&rows, "draw:fast", 0), 1);
-    assert_eq!(image_quality(&rows, "draw:fast", 2), 2);
+    assert_eq!(available_image_mode(&rows, "draw:fast", "fast"), "turbo");
+    assert_eq!(available_image_mode(&rows, "draw:fast", "strict"), "strict");
     assert!(kind(&json!({"kind":"audio"})) == Mode::Talk);
     assert!(kind(&json!({"kind":"image"})) == Mode::Create);
     assert!(kind(&json!({"id":"qwen4"})) == Mode::Chat);
@@ -2302,25 +2645,33 @@ fn text_choices_hide_legacy_aliases_and_image_modes_stay_addressable() {
         json!({"id":"quick","base_id":"qwen4","kind":"text","mode":"fast"}),
         json!({"id":"hidden","kind":"text","advertised":false}),
     ];
-    for mode in QUALITY {
+    for mode in IMAGE_MODES {
         rows.push(json!({"id":format!("art:{mode}"),"base_id":"art","kind":"image","mode":mode}));
     }
     assert_eq!(
         choices(&rows).map(|(s, _)| s).collect::<Vec<_>>(),
         ["qwen4", "quick", "art"]
     );
-    for mode in QUALITY {
+    for mode in IMAGE_MODES {
         assert_eq!(
             image_route(&rows, "art", mode).unwrap(),
             format!("art:{mode}")
         );
     }
-    assert_eq!(QUALITY[image_quality(&rows, "art", 0)], "fast");
+    assert_eq!(
+        available_image_mode(&rows, "art", DEFAULT_IMAGE_MODE),
+        "fast"
+    );
 }
 
 #[test]
 fn generation_labels_match_the_control_registry() {
-    for (mode, title) in [("strict", "Exact"), ("fast", "Fast"), ("turbo", "Turbo")] {
+    for (mode, title) in [
+        ("strict", "Exact"),
+        ("fast", "Fast"),
+        ("turbo", "Turbo"),
+        ("1m", "1M Context"),
+    ] {
         assert_eq!(route_badge(&json!({"id":"demo","mode":mode})), title);
     }
 }
@@ -2329,9 +2680,7 @@ fn generation_labels_match_the_control_registry() {
 fn reasoning_counts_as_the_first_token_and_keeps_the_turn() {
     let mut chat = Chat::default();
     chat.turns.push(json!({"role":"assistant","content":""}));
-    assert!(chat.empty_response());
     chat.append_delta("reasoning_content", "why", 12);
-    assert!(!chat.empty_response());
     chat.append_delta("reasoning_content", "?", 15);
     chat.append_delta("content", "answer", 27);
     assert_eq!(chat.ttft, Some(12));

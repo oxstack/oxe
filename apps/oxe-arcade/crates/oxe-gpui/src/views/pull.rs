@@ -57,7 +57,7 @@ impl OxeArcadeView {
             }));
         }
         if t.phase == Phase::NeedsReload
-            && control::address(&self.settings.endpoint).is_some()
+            && (self.can_reload() || (self.snapshot.is_none() && self.can_edit_catalog()))
             && self.busy.is_none()
         {
             header = header.child(key(p, "Retry reload", true, cx, |v, _, cx| {
@@ -124,7 +124,7 @@ impl OxeArcadeView {
     }
 
     pub(super) fn pull_button(&self, name: String, id: &str, cx: &Cx) -> Div {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.downloads_active() || !self.can_edit_catalog() {
             return muted_key(self.p, name);
         }
         let id = id.to_owned();

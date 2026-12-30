@@ -1,4 +1,4 @@
-//! An edit belongs to one loopback catalogue revision, even across live refreshes.
+//! An edit belongs to one loopback catalog revision, even across live refreshes.
 use super::*;
 use oxe_control::advertise::*;
 
@@ -172,7 +172,7 @@ impl OxeArcadeView {
                     (Ok(reply), None) => {
                         d.needs_reload = reply.needs_reload;
                         d.original = d.data.clone();
-                        d.error = Some("Saved. Refresh to get the latest catalogue.".into());
+                        d.error = Some("Saved. Refresh to get the latest catalog.".into());
                     }
                 }
                 cx.notify();
