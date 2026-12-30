@@ -1,6 +1,6 @@
 //! Shared storage for CLI and desktop preferences. Service registrations and
 //! the updater's channel have their own authoritative OS / installer state.
-use oxe_control::settings::{read, Settings};
+use oxe_control::settings::{self, Settings};
 use std::{fs, io, path::Path};
 
 pub use oxe_control::settings::load;
@@ -18,7 +18,7 @@ fn write(path: &Path, previous: &Settings, next: &Settings) -> io::Result<()> {
     directory.lock()?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     // An open window may predate a CLI change. Only persist edited fields.
-    let mut current = serde_json::to_value(read(path)?)?;
+    let mut current = serde_json::to_value(settings::read(path)?)?;
     let old = serde_json::to_value(previous)?;
     for (key, value) in serde_json::to_value(next)?.as_object().unwrap() {
         if old[key] != *value {
@@ -35,7 +35,7 @@ fn cli_and_desktop_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("arcade.json");
     fs::write(&path, r#"{"theme":0,"auto_check":true}"#).unwrap();
-    let original = read(&path).unwrap();
+    let original = settings::read(&path).unwrap();
     assert!(original.multi_stream);
     assert_eq!(original, Settings::default());
     let mut cli = original.clone();
@@ -50,6 +50,6 @@ fn cli_and_desktop_round_trip() {
     gui.dev = false;
     gui.endpoint = cli.endpoint;
     gui.multi_stream = false;
-    assert_eq!(read(&path).unwrap(), gui);
+    assert_eq!(settings::read(&path).unwrap(), gui);
     assert!(!fs::read_to_string(path).unwrap().contains("dev"));
 }
