@@ -298,6 +298,12 @@ fn discover_until(base: &str, deadline: Option<Instant>) -> Result<Snapshot> {
         local["state"] = state.into();
     }
     Ok(Snapshot {
+        catalog_access: CatalogAccess {
+            direct: false,
+            can_reload: false,
+            can_edit_catalog: crate::control::address(&base).is_some(),
+            config_path: None,
+        },
         local,
         cluster,
         models,

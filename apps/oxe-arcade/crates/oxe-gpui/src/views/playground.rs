@@ -517,7 +517,12 @@ impl OxeArcadeView {
                     "×",
                     false,
                     cx,
-                    move |v, _, _| v.studio_state.remove(i),
+                    move |v, _, _| {
+                        v.studio_state.remove(i);
+                        if v.studio_state.sources.is_empty() && v.aspect == 1 {
+                            v.aspect = 0;
+                        }
+                    },
                 )));
             }
             if studio.sources.len() < reference_limit(self.selected()) {

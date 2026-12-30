@@ -1130,12 +1130,16 @@ impl OxeArcadeView {
             .is_some_and(|engine| engine.matches(&self.settings.endpoint))
         {
             Some("Session engine · stops when Arcade quits")
-        } else if self.desktop.as_ref().is_some_and(|d| {
+        } else if let Some(d) = self.desktop.as_ref().filter(|d| {
             (d.background || d.background_running)
                 && d.engine_service.listen.is_some()
                 && d.engine_service.listen == control::address(&self.settings.endpoint)
         }) {
-            Some("Background service · stays running")
+            if d.background_running || self.snapshot.is_some() {
+                Some("Background service · stays running")
+            } else {
+                Some("Background service · stopped")
+            }
         } else if self.snapshot.is_some() {
             Some("Engine started outside Arcade")
         } else {

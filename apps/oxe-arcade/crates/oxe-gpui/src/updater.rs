@@ -460,9 +460,10 @@ mod mac {
         let app = exe.ancestors().nth(3).ok_or("Missing app bundle")?;
         let parent = app.parent().ok_or("Missing install directory")?;
         use rustix::fs::{Access, access};
-        access(parent, Access::WRITE | Access::EXEC_OK)
+        access(parent, Access::WRITE_OK | Access::EXEC_OK)
             .map_err(|_| "Arcade needs a writable install directory to update.")?;
-        access(app, Access::WRITE).map_err(|_| "Arcade needs a writable app bundle to update.")?;
+        access(app, Access::WRITE_OK)
+            .map_err(|_| "Arcade needs a writable app bundle to update.")?;
         Ok(app.to_owned())
     }
 

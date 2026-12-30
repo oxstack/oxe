@@ -90,13 +90,13 @@ impl OxeArcadeView {
         if self.agent_busy {
             return;
         }
-        let opts = action.and_then(|(agent, _)| self.agent_options(agent));
+        let opts = match action {
+            Some((agent, AgentAction::Connect | AgentAction::Update)) => self.agent_options(agent),
+            _ => None,
+        };
         if matches!(
             action,
-            Some((
-                _,
-                AgentAction::Connect | AgentAction::Update | AgentAction::Check
-            ))
+            Some((_, AgentAction::Connect | AgentAction::Update))
         ) {
             if control::address(&self.settings.endpoint).is_none() {
                 self.agent_note = "Choose a local engine address in Settings.".into();
@@ -119,7 +119,7 @@ impl OxeArcadeView {
                             AgentAction::Connect | AgentAction::Update => {
                                 setup::apply(a, opts.as_ref().expect("validated options"))
                             }
-                            AgentAction::Check => setup::check(a, opts.as_ref(), true),
+                            AgentAction::Check => setup::check(a, None, true),
                             AgentAction::Remove => setup::uninstall(a),
                         };
                         note = match result {
@@ -212,7 +212,10 @@ impl OxeArcadeView {
                             AgentAction::Update => "Update",
                             AgentAction::Remove => "Disconnect",
                         };
-                        if self.agent_busy || (!matches!(op, AgentAction::Remove) && (!cli_ready || !local)) {
+                        if self.agent_busy
+                            || (matches!(op, AgentAction::Connect | AgentAction::Update)
+                                && (!cli_ready || !local))
+                        {
                             return muted_key(p, label);
                         }
                         div().child(key_id(

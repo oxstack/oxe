@@ -112,7 +112,14 @@ impl OxeArcadeView {
                         .map(|note| label(note, p.secondary)),
                     );
             } else {
-                card = card.child(label("Requires a local text model", p.muted))
+                let reason = if self.snapshot.as_ref().is_some_and(|s| {
+                    s.integrations[integration]["reason"] == "keyless loopback required"
+                }) {
+                    "Requires an engine without an API key"
+                } else {
+                    "Requires a local text model"
+                };
+                card = card.child(label(reason, p.muted))
             }
             keys = keys.child(card)
         }
