@@ -1,18 +1,9 @@
 //! Shared storage for CLI and desktop preferences. Service registrations and
 //! the updater's channel have their own authoritative OS / installer state.
-use oxe_control::settings::Settings;
+use oxe_control::settings::{read, Settings};
 use std::{fs, io, path::Path};
 
-fn read(path: &Path) -> io::Result<Settings> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(e) => Err(e),
-    }
-}
-pub fn load() -> io::Result<Settings> {
-    read(&oxe_control::settings::config())
-}
+pub use oxe_control::settings::load;
 
 pub fn save(previous: &Settings, next: &Settings) -> io::Result<()> {
     write(&oxe_control::settings::config(), previous, next)

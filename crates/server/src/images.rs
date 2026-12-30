@@ -178,7 +178,7 @@ impl Service {
 
     fn models_response(&self) -> Reply {
         let edit = matches!(self.manifest, Manifest::Ideogram { .. });
-        let capabilities = image_flow::images::capabilities(edit, self.manifest.is_declarative());
+        let capabilities = image_flow::images::capabilities(&self.manifest);
         let data: Vec<_> = self
             .models
             .iter()

@@ -315,9 +315,7 @@ impl Server {
                     return Err("invalid local model catalog".into());
                 }
                 if let Ok(control) = self.get("/_control/v1/models") {
-                    if control["installed"].is_array() {
-                        catalog["data"] = control["installed"].clone()
-                    }
+                    enrich_catalog(&mut catalog, &control);
                 }
                 filter_catalog(&mut catalog);
                 if self.fleet {
@@ -589,9 +587,33 @@ mod tests {
     }
 }
 
+fn enrich_catalog(catalog: &mut Value, control: &Value) {
+    let Some(installed) = control["installed"].as_array() else {
+        return;
+    };
+    let metadata: std::collections::BTreeMap<_, _> = installed
+        .iter()
+        .filter_map(|row| Some((row["id"].as_str()?, row.as_object()?)))
+        .collect();
+    if let Some(rows) = catalog["data"].as_array_mut() {
+        for row in rows {
+            if let Some(installed) = row["id"].as_str().and_then(|id| metadata.get(id)) {
+                if let Some(public) = row.as_object_mut() {
+                    for (key, value) in *installed {
+                        public.entry(key.clone()).or_insert_with(|| value.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn filter_catalog(catalog: &mut Value) {
     if let Some(rows) = catalog["data"].as_array_mut() {
         rows.retain(|row| {
+            if row["advertised"] == false {
+                return false;
+            }
             matches!(
                 row["kind"].as_str(),
                 Some("image" | "audio" | "speech" | "realtime" | "tts")

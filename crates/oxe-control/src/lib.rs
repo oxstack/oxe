@@ -66,6 +66,18 @@ pub fn local_auth(url: &str) -> Result<Option<String>, Box<dyn std::error::Error
     Ok(Some(format!("Bearer {key}")))
 }
 
+/// Attach the local key only for loopback requests. Clients should disable redirects and proxies.
+pub fn local_get(
+    agent: &ureq::Agent,
+    url: &str,
+) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>, String> {
+    let mut request = agent.get(url);
+    if let Some(auth) = local_auth(url).map_err(|e| e.to_string())? {
+        request = request.header("Authorization", auth);
+    }
+    Ok(request)
+}
+
 /// Ask the loopback supervisor to release its resident model.
 pub fn unload(addr: std::net::SocketAddr) -> Result<serde_json::Value, String> {
     if !addr.ip().is_loopback() || addr.port() == 0 {

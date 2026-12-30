@@ -1,4 +1,4 @@
-//! Read-only host and router diagnostics. Never load a model or forward credentials.
+//! Read-only host diagnostics and authenticated local router probes.
 use crate::models_cmd::{default_config_path, Config};
 use oxe_control::opt_ins;
 use serde::Serialize;
@@ -130,24 +130,29 @@ fn service() -> Service {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn engine_launch_agent_state(list: &str) -> &'static str {
+    list.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next()?;
+            let _status = fields.next()?;
+            let label = fields.next()?;
+            matches!(label, "eu.oxstack.oxe" | "eu.oxstack.oxe.serve").then_some(if pid == "-" {
+                "idle"
+            } else {
+                "running"
+            })
+        })
+        .max_by_key(|state| *state == "running")
+        .unwrap_or("not loaded")
+}
+
 #[cfg(target_os = "macos")]
 fn service() -> Service {
     let state = command("launchctl", &["list"])
-        .map(|list| {
-            list.lines()
-                .find(|l| {
-                    l.split_whitespace().last().is_some_and(|label| {
-                        label.split('.').any(|part| part == "oxe") && !label.contains("update")
-                    })
-                })
-                .map_or("not loaded", |line| {
-                    if line.starts_with('-') {
-                        "idle"
-                    } else {
-                        "running"
-                    }
-                })
-        })
+        .as_deref()
+        .map(engine_launch_agent_state)
         .unwrap_or("unknown");
     Service {
         state: state.into(),
@@ -188,17 +193,22 @@ fn hardware(r: &mut Report) {
     if let Ok(exe) = env::current_exe() {
         dirs.push(exe.with_file_name("dsp"));
     }
-    if cfg!(target_os = "linux") && Path::new("/dev/fastrpc-cdsp").exists() {
+    let device = Path::new("/dev/fastrpc-cdsp").exists();
+    let skeleton = dirs.iter().any(|p| p.join("liboxn_skel_v73.so").is_file());
+    r.accelerators
+        .insert("Hexagon AI chip device (/dev/fastrpc-cdsp)".into(), device);
+    r.accelerators.insert(
+        "Hexagon AI chip worker library (liboxn_skel_v73.so)".into(),
+        skeleton,
+    );
+    if device {
         r.tips.push(r#"On Linux and Omarchy, TAG+="uaccess" grants AI chip access to the active desktop session. Headless services or services running after logout may need a udev group rule."#.into());
+    } else if cfg!(target_arch = "aarch64") {
+        r.tips.push("If this is a Snapdragon host, check that the Linux FastRPC driver and CDSP firmware are installed and that /dev/fastrpc-cdsp appears.".into());
     }
-    r.accelerators.insert(
-        "Hexagon v73 CDSP (/dev/fastrpc-cdsp)".into(),
-        Path::new("/dev/fastrpc-cdsp").exists(),
-    );
-    r.accelerators.insert(
-        "liboxn_skel_v73.so".into(),
-        dirs.iter().any(|p| p.join("liboxn_skel_v73.so").is_file()),
-    );
+    if !skeleton && (device || cfg!(target_arch = "aarch64")) {
+        r.tips.push("To enable Hexagon acceleration, build the matching worker library with your Qualcomm SDK and add its directory to DSP_LIBRARY_PATH. See docs/HEXAGON-NPU.md.".into());
+    }
     let (ane, accessible) = oxe_ane::drm::probe();
     r.accelerators.insert(ane, accessible);
     if let Some(info) = command("vulkaninfo", &["--summary"]) {
@@ -302,13 +312,11 @@ fn router(listen: &str) -> (bool, Option<Vec<Model>>) {
         .timeout_global(Some(Duration::from_millis(350)))
         .build()
         .new_agent();
-    let health = agent
-        .get(format!("http://{addr}/health"))
-        .call()
-        .is_ok_and(|r| r.status().is_success());
+    let health = oxe_control::local_get(&agent, &format!("http://{addr}/health"))
+        .is_ok_and(|req| req.call().is_ok_and(|r| r.status().is_success()));
     let models = (|| {
-        let body = agent
-            .get(format!("http://{addr}/v1/models"))
+        let body = oxe_control::local_get(&agent, &format!("http://{addr}/v1/models"))
+            .ok()?
             .call()
             .ok()?
             .body_mut()
@@ -607,4 +615,27 @@ margin_bytes=1
             ["qwen4 companion drafter missing or empty"]
         );
     }
+}
+
+#[test]
+fn launch_agent_probe_selects_only_the_engine() {
+    let other = "123 0 eu.oxstack.oxe.arcade
+456 0 eu.oxstack.oxe.update
+";
+    assert_eq!(engine_launch_agent_state(other), "not loaded");
+    assert_eq!(
+        engine_launch_agent_state(&format!(
+            "{other}- 0 eu.oxstack.oxe
+"
+        )),
+        "idle"
+    );
+    assert_eq!(
+        engine_launch_agent_state(&format!(
+            "{other}- 0 eu.oxstack.oxe
+123 0 eu.oxstack.oxe.serve
+"
+        )),
+        "running"
+    );
 }

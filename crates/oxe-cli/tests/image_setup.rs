@@ -24,6 +24,10 @@ fn inspect_json_and_pending_dry_run_are_read_only() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["family"], "ZImage");
     assert_eq!(report["readiness"], "RecognizedPending");
+    let human = run("inspect", &[]);
+    assert!(human.status.success());
+    let output = String::from_utf8(human.stdout).unwrap();
+    assert!(output.contains("Support in progress") && !output.contains("RecognizedPending"));
     let dry = run("add", &["--alias", "art", "--dry-run"]);
     assert!(dry.status.success());
     assert!(String::from_utf8_lossy(&dry.stdout).contains("registration unavailable"));
@@ -116,6 +120,7 @@ fn klein_dry_run_register_remove_and_register_again() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
     let config = dir.join("config");
+    let catalog = dir.join("alternate/models.toml");
     let dit = dir.join("dit.gguf");
     gguf(
         &dit,
@@ -129,8 +134,10 @@ fn klein_dry_run_register_remove_and_register_again() {
     let run = |dry: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_oxe"));
         cmd.env("XDG_CONFIG_HOME", &config)
+            .current_dir(dir)
             .args(["image", "add"])
-            .arg(&dit);
+            .arg(&dit)
+            .args(["--config", "alternate/models.toml"]);
         if dry {
             cmd.arg("--dry-run");
         }
@@ -215,7 +222,7 @@ fn klein_dry_run_register_remove_and_register_again() {
     write_vae(&header.replace("nin_shortcut", "unused"));
     let incomplete = run(false);
     assert!(!incomplete.status.success());
-    assert!(String::from_utf8_lossy(&incomplete.stdout).contains("NeedsSetup"));
+    assert!(String::from_utf8_lossy(&incomplete.stdout).contains("Needs additional files"));
     assert!(!config.exists());
     write_vae(&header);
     let dry = run(true);
@@ -226,7 +233,8 @@ fn klein_dry_run_register_remove_and_register_again() {
     assert!(!config.exists());
     let add = run(false);
     assert!(add.status.success(), "{add:?}");
-    let catalog = config.join("oxe/models.toml");
+    assert!(String::from_utf8_lossy(&add.stdout).contains("Ready to add"));
+    assert!(!config.exists());
     let saved = fs::read_to_string(&catalog).unwrap();
     assert!(saved.contains("turbo_mode = true"));
     assert!(saved.contains("flux2-klein") && saved.contains("manifest.json"));
@@ -234,11 +242,12 @@ fn klein_dry_run_register_remove_and_register_again() {
     assert_eq!(saved, fs::read_to_string(&catalog).unwrap());
     let removed = Command::new(env!("CARGO_BIN_EXE_oxe"))
         .env("XDG_CONFIG_HOME", &config)
-        .args(["models", "rm", "flux2-klein"])
+        .args(["models", "rm", "flux2-klein", "--config"])
+        .arg(&catalog)
         .output()
         .unwrap();
     assert!(removed.status.success(), "{removed:?}");
-    let manifest = config.join("oxe/images/flux2-klein/manifest.json");
+    let manifest = dir.join("alternate/images/flux2-klein/manifest.json");
     let generated = fs::read(&manifest).unwrap();
     fs::write(&manifest, b"unrelated file").unwrap();
     assert!(!run(false).status.success());
@@ -246,5 +255,18 @@ fn klein_dry_run_register_remove_and_register_again() {
     fs::write(&manifest, generated).unwrap();
     let again = run(false);
     assert!(again.status.success(), "{again:?}");
-    assert_eq!(saved, fs::read_to_string(catalog).unwrap());
+    assert_eq!(saved, fs::read_to_string(&catalog).unwrap());
+    let add_manifest = Command::new(env!("CARGO_BIN_EXE_oxe"))
+        .env("XDG_CONFIG_HOME", &config)
+        .args([
+            "models", "add", "--kind", "image", "--id", "another", "--config",
+        ])
+        .arg(&catalog)
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(add_manifest.status.success(), "{add_manifest:?}");
+    assert!(fs::read_to_string(&catalog)
+        .unwrap()
+        .contains("[models.another]"));
 }

@@ -4,7 +4,7 @@ use serde_json::json;
 const HELP: &str = "usage: oxe setup --list [--json]
        oxe setup <claude-code|codex|cursor|opencode|continue>
          [--apply] [--dry-run] [--check [--live]] [--no-mcp | --mcp-only]
-         [--url http://127.0.0.1:8090] [--model qwen4] [--fast-model ID | --no-fast] [--json]
+         [--endpoint URL] [--model qwen4] [--fast-model ID | --no-fast] [--json]
        oxe setup <agent> --uninstall [--json]
 Preview by default. --dry-run prevents writes even with --apply.
 --mcp-only registers tools without changing the chat provider or model.
@@ -53,7 +53,7 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
         _ => {}
     }
     let agent = AGENTS.into_iter().find(|a| a.id() == name).ok_or(HELP)?;
-    let mut opts = Options::default();
+    let mut opts = Options::local();
     let (mut apply, mut dry, mut remove, mut check, mut live, mut explicit) =
         (false, false, false, false, false, false);
     let mut fast_explicit = false;
@@ -82,7 +82,7 @@ fn execute(args: &[String], machine: bool) -> Result<(), String> {
                 fast_explicit = true;
                 explicit = true
             }
-            "--model" | "--url" | "--fast-model" => {
+            "--model" | "--url" | "--endpoint" | "--base-url" | "--fast-model" => {
                 let value = args.next().filter(|s| !s.starts_with("--")).ok_or(HELP)?;
                 if flag == "--model" {
                     model_explicit = true;

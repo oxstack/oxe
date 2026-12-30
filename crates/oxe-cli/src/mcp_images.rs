@@ -31,12 +31,11 @@ pub(super) fn definitions() -> [Value; 6] {
     let mut magic = props.clone();
     magic["images"] = refs.clone();
     props["output"] = json!({"type":"string","description":"Relative workspace path such as renders/poster.png or renders/photo.jpg"});
-    props["steps"] = json!({"type":"integer","minimum":1,"maximum":32});
+    props["steps"] = json!({"type":"integer","minimum":1,"maximum":32,"description":"Explicit denoising step count. Takes precedence over quality. Ideogram Exact requires 12 steps."});
     props["stream"] = json!({"type":"boolean","description":"Send step previews through notifications/oxe/image_preview"});
     props["preview"] = json!({"type":"boolean","default":true});
     props["magic_prompt"] = json!({"type":"string","enum":["off","auto","on"]});
-    props["quality"] =
-        json!({"type":"string","enum":["auto","standard","low","medium","high","hd"]});
+    props["quality"] = json!({"type":"string","enum":["auto","standard","low","medium","high","hd"],"description":"When steps is omitted, Ideogram Fast and Turbo use low (6 steps), medium or standard (8), or high or hd (12). With auto or omitted quality, Ideogram Turbo uses 6 steps for all sizes and edits."});
     props["n"] = json!({"type":"integer","minimum":1,"maximum":4});
     props["partial_images"] = json!({"type":"integer","minimum":0,"maximum":3});
     props["overwrite"] = json!({"type":"boolean","default":false});
@@ -44,17 +43,17 @@ pub(super) fn definitions() -> [Value; 6] {
     let required = &["model", "output"];
     let generate = tool(
         "oxe_generate_image",
-        "Choose an installed image route. Quote exact lettering and specify layout. Save to a workspace image and inspect the inline preview before editing.",
+        "Choose an installed image route. Quote exact lettering and specify layout. Save to a workspace image and inspect the inline preview before editing. Ideogram Turbo defaults to 6 steps at every size.",
         props.clone(), required,
     );
     props["image"] = string.clone();
     props["images"] = refs;
     props["mask"] = string;
     props["mask_mode"] = json!({"type":"string","enum":["alpha","luma"],"description":"Alpha (default): transparent edits, opaque keeps. Luma: white edits, black keeps. Use PNG output."});
-    props["snapback"] = json!({"type":"boolean"});
+    props["snapback"] = json!({"type":"boolean","description":"Restore unchanged background areas and match original color tone when output dimensions match image 1 (default true when dimensions match)."});
     let mut edit = tool(
         "oxe_edit_image",
-        "Use a workspace PNG or JPEG as image 1 (canvas), then number up to three references by role. Request one focused change, preserve other details, save to a workspace image and compare previews.",
+        "Use a workspace PNG or JPEG as image 1 (canvas), then number up to three references by role. Request one focused change, preserve other details, save to a workspace image and compare previews. Ideogram Turbo defaults to 6 steps for edits.",
         props, required,
     );
     edit["inputSchema"]["oneOf"] = json!([{"required":["image"]},{"required":["images"]}]);

@@ -32,6 +32,18 @@ pub fn config() -> PathBuf {
         .unwrap_or_else(|| std::env::home_dir().unwrap_or_default().join(".config"))
         .join("oxe/arcade.json")
 }
+pub fn load() -> std::io::Result<Settings> {
+    read(&config())
+}
+
+pub fn read(path: &std::path::Path) -> std::io::Result<Settings> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e),
+    }
+}
+
 fn default_true() -> bool {
     true
 }

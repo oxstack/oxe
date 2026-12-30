@@ -1,4 +1,4 @@
-use super::{Result, Rgb};
+use super::{Manifest, Result, Rgb};
 use image::{imageops::FilterType, RgbImage};
 
 const PIXELS: u32 = 4096 * 4096;
@@ -15,7 +15,46 @@ const PRESETS: [(&str, (u32, u32)); 7] = [
     ("21:9", (1456, 624)),
 ];
 
-pub fn capabilities(edit: bool, declarative: bool) -> serde_json::Value {
+#[derive(serde::Serialize)]
+pub(super) struct StepDefaults {
+    strict: usize,
+    fast: usize,
+    turbo: usize,
+}
+
+impl StepDefaults {
+    pub(super) fn for_mode(&self, mode: &str) -> usize {
+        match mode {
+            "fast" => self.fast,
+            "turbo" => self.turbo,
+            _ => self.strict,
+        }
+    }
+}
+
+pub(super) const IDEOGRAM_STEPS: StepDefaults = StepDefaults {
+    strict: 12,
+    fast: 12,
+    turbo: 6,
+};
+pub(super) const KLEIN_STEPS: StepDefaults = StepDefaults {
+    strict: 4,
+    fast: 4,
+    turbo: 3,
+};
+pub(super) const IDEOGRAM_FAST_SIZE: (usize, usize) = (512, 512);
+pub(super) const IDEOGRAM_FAST_STEPS: usize = 8;
+pub(super) const IDEOGRAM_QUALITY_STEPS: [(&str, usize); 5] = [
+    ("low", 6),
+    ("medium", 8),
+    ("standard", 8),
+    ("high", 12),
+    ("hd", 12),
+];
+
+pub fn capabilities(manifest: &Manifest) -> serde_json::Value {
+    let edit = matches!(manifest, Manifest::Ideogram { .. });
+    let declarative = manifest.is_declarative();
     let mut presets = vec!["auto"];
     presets.extend(PRESETS.map(|(name, _)| name));
     if !declarative {
@@ -23,16 +62,30 @@ pub fn capabilities(edit: bool, declarative: bool) -> serde_json::Value {
     }
     // With the 4096-patch cap and 6:1 ratio, 2496 x 416 is the widest
     // declarative grid. The next width would require at least 432 rows.
-    serde_json::json!({
+    let mut caps = serde_json::json!({
         "image_generation":true,"magic_prompt":edit, "edit":edit, "max_references":if edit {4} else {0},
         "magic_prompt_ready":false, "supports_caption_object":edit, "streaming":true, "max_images":4,
         "mask_modes":if edit {vec!["alpha","luma"]} else {vec![]},
         "mask_polarity":if edit {Some("alpha: transparent edits, opaque keeps. luma: white edits, black keeps. Intermediate values blend.")} else {None},
         "output_formats":["png","jpeg"],
-        "step_limits":{"strict":if edit {[12,12]} else {[1,32]}, "fast":[1,32],"turbo":if declarative {None} else {Some([1,32])}},
+        "step_limits":{"strict":if edit {[IDEOGRAM_STEPS.strict; 2]} else {[1,32]}, "fast":[1,32],"turbo":if declarative {None} else {Some([1,32])}},
         "max_side":if declarative {2496} else {4096},
         "max_pixels":if declarative {1024*1024} else {PIXELS}, "presets":presets
-    })
+    });
+    if edit {
+        let (width, height) = IDEOGRAM_FAST_SIZE;
+        caps["step_defaults"] = serde_json::json!(IDEOGRAM_STEPS);
+        caps["step_overrides"] = serde_json::json!([{
+            "mode": "fast", "operation": "generation", "size": format!("{width}x{height}"),
+            "steps": IDEOGRAM_FAST_STEPS
+        }]);
+        caps["quality_steps"] = serde_json::json!(IDEOGRAM_QUALITY_STEPS
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>());
+    } else if matches!(manifest, Manifest::Klein { .. }) {
+        caps["step_defaults"] = serde_json::json!(KLEIN_STEPS);
+    }
+    caps
 }
 
 #[derive(Clone, Copy, Debug)]

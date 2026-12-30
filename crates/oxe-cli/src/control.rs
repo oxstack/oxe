@@ -7,7 +7,7 @@ use oxe_control::{
     capabilities::ControlCapabilities,
     catalog::{ModelRoute, CATALOG},
     launch::Integration,
-    status::{ControlStatus, HardwareSnapshot, ModelState},
+    status::{ControlStatus, HardwareSnapshot, ModelState, ParkedWorker},
 };
 use oxe_supervisor::{lifecycle::Status, State};
 
@@ -59,7 +59,7 @@ pub(super) async fn route(
             Ok(limit) => live.decisions.snapshot(limit, 0),
             Err(msg) => return error_body(StatusCode::BAD_REQUEST, msg),
         },
-        (&Method::GET, "capabilities") => json!(ControlCapabilities::default()),
+        (&Method::GET, "capabilities") => json!(host.control_capabilities()),
         (&Method::GET, "status") => {
             host.refresh_child_throughput().await;
             host.control_status()
@@ -127,6 +127,12 @@ async fn unload(live: Arc<LiveHost>) -> Response<ServeBody> {
 }
 
 async fn reload(live: Arc<LiveHost>) -> Response<ServeBody> {
+    if live.current.read().await.direct {
+        return error_body(
+            StatusCode::BAD_REQUEST,
+            "Direct listeners cannot reload a model catalog. Restart oxe serve with the model file, or start oxe serve --config PATH to enable catalog reload.",
+        );
+    }
     let Ok(permit) = live.reload.clone().try_acquire_owned() else {
         return error_body(StatusCode::CONFLICT, "reload or unload already in progress");
     };
@@ -216,6 +222,7 @@ fn reload_host(live: &LiveHost, mut next: Host, saved: bool) -> Response<ServeBo
         std::mem::swap(&mut old.public, &mut next.public);
         std::mem::swap(&mut old.editable_images, &mut next.editable_images);
         std::mem::swap(&mut old.declarative_images, &mut next.declarative_images);
+        std::mem::swap(&mut old.image_capabilities, &mut next.image_capabilities);
         std::mem::swap(&mut old.endpoints, &mut next.endpoints);
         std::mem::swap(&mut old.auths, &mut next.auths);
         std::mem::swap(&mut old, next);
@@ -327,14 +334,23 @@ impl ModelConfig {
 }
 
 impl Host {
-    fn selectable_text_routes(&self) -> impl Iterator<Item = &str> {
-        self.routes.iter().filter_map(|(id, (base, mode))| {
-            self.cfg
-                .models
-                .get(base)?
-                .route_metadata(base, mode)
+    fn control_capabilities(&self) -> ControlCapabilities {
+        ControlCapabilities {
+            direct: self.direct,
+            can_reload: !self.direct,
+            can_edit_catalog: !self.direct,
+            config_path: (!self.direct).then(|| {
+                std::path::absolute(&self.cfg.path).unwrap_or_else(|_| self.cfg.path.clone())
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn selectable_text_routes(&self) -> impl Iterator<Item = &profiles::Route> {
+        self.public.iter().filter(|route| {
+            self.cfg.models[&route.child]
+                .route_metadata(&route.base, route.mode)
                 .selectable_text()
-                .then_some(id.as_str())
         })
     }
 
@@ -347,22 +363,26 @@ impl Host {
             .then_some(cache.model.as_deref())
             .flatten();
         self.selectable_text_routes()
-            .find(|id| Some(*id) == self.cfg.recommended_model.as_deref())
+            .find(|r| Some(r.alias.as_str()) == self.cfg.recommended_model.as_deref())
             .or_else(|| {
                 self.selectable_text_routes()
-                    .find(|id| Some(*id) == preferred)
+                    .find(|r| Some(r.child.as_str()) == preferred && r.mode == "strict")
             })
             .or_else(|| {
                 self.selectable_text_routes()
-                    .find(|id| self.routes[*id].1 == "strict")
+                    .find(|r| Some(r.alias.as_str()) == preferred)
             })
+            .or_else(|| self.selectable_text_routes().find(|r| r.mode == "strict"))
             .or_else(|| self.selectable_text_routes().next())
-            .map(str::to_owned)
+            .map(|r| r.alias.clone())
     }
 
     fn integrations(&self, address: SocketAddr, keyed: bool) -> Value {
         let model = self.recommended();
-        let text: Vec<_> = self.selectable_text_routes().collect();
+        let text: Vec<_> = self
+            .selectable_text_routes()
+            .map(|r| r.alias.as_str())
+            .collect();
         let plan = |tool: Integration| {
             if !keyed {
                 if let Some(p) = model
@@ -499,6 +519,8 @@ impl Host {
             }
         }
         ControlStatus {
+            parked_workers: Vec::new(),
+            has_unloadable_workers: false,
             mesh_peers: Vec::new(),
             latin_vocab_only: None,
             hardware: HardwareSnapshot {
@@ -537,6 +559,38 @@ impl Host {
 
     fn status_value(&self, cache: &ControlStatus) -> Value {
         let mut status = json!(cache);
+        let mut parked = Vec::new();
+        // The pressure ticker can hold the image lock while waiting on the lifecycle.
+        if let Ok(idle) = self.idle_image.try_lock() {
+            if let Some(model) = idle.as_ref().and_then(|img| {
+                let status = img.child.status();
+                status.model.filter(|_| status.pid.is_some())
+            }) {
+                parked.push(ParkedWorker {
+                    model: model.into(),
+                    kind: "image".into(),
+                });
+            }
+        }
+        let audio_active = self.audio_active.lock().unwrap_or_else(|e| e.into_inner());
+        parked.extend(
+            self.audio_companions
+                .iter()
+                .filter(|(id, companion)| {
+                    audio_active.as_ref() != Some(*id) && companion.resident()
+                })
+                .map(|(id, _)| ParkedWorker {
+                    model: id.clone(),
+                    kind: "audio".into(),
+                }),
+        );
+        drop(audio_active);
+        status["has_unloadable_workers"] = json!(
+            self.active_requests.load(Ordering::Acquire) == 0
+                && (!parked.is_empty()
+                    || matches!(cache.state, ModelState::Ready | ModelState::Hibernated))
+        );
+        status["parked_workers"] = json!(parked);
         if let Some(model) = &cache.model {
             // Instant routes share the resident child. Report that child's default mode.
             let mut routes = self.public.iter().filter(|r| r.child == *model);
@@ -650,6 +704,27 @@ mod tests {
             drop(activity);
         }
         assert_eq!(unload(live).await.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn direct_listener_cannot_reload_unrelated_disk_catalog() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "[models]\n").unwrap();
+        let mut host = Host::new(Config::load(file.path()).unwrap()).unwrap();
+        let caps = host.control_capabilities();
+        assert!(caps.can_reload && caps.can_edit_catalog && !caps.direct);
+        assert_eq!(caps.config_path.as_deref(), Some(file.path()));
+        host.direct = true;
+        let caps = host.control_capabilities();
+        assert!(caps.direct && !caps.can_reload && !caps.can_edit_catalog);
+        assert!(caps.config_path.is_none());
+        let host = Arc::new(host);
+        let live = LiveHost::new(host.clone());
+        let response = reload(live.clone()).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(String::from_utf8_lossy(&bytes).contains("Restart oxe serve"));
+        assert!(Arc::ptr_eq(&host, &*live.current.read().await));
     }
 
     #[tokio::test]

@@ -277,6 +277,17 @@ fn status_line(snapshot: &ControlStatus, mode: Option<&str>) -> String {
     if let Some(info) = mode.and_then(opt_ins::mode) {
         line.push_str(&format!("  ({})", info.title));
     }
+    if !snapshot.parked_workers.is_empty() {
+        let models: Vec<_> = snapshot
+            .parked_workers
+            .iter()
+            .map(|w| w.model.as_str())
+            .collect();
+        line.push_str(&format!("  ·  In RAM: {}", models.join(", ")));
+        if snapshot.has_unloadable_workers {
+            line.push_str(" (run oxe unload to release memory)");
+        }
+    }
     line
 }
 
@@ -325,11 +336,11 @@ fn watch_status(addr: SocketAddr, json: bool, verbose: bool) -> Result<(), Strin
         .timeout_recv_response(Some(Duration::from_secs(3)))
         .build()
         .new_agent();
-    let mut response = agent
-        .get(format!("http://{addr}/_control/v1/events"))
-        .header("Accept", "text/event-stream")
-        .call()
-        .map_err(|e| format!("cannot watch local oxe serve at {addr}: {e}"))?;
+    let mut response =
+        oxe_control::local_get(&agent, &format!("http://{addr}/_control/v1/events"))?
+            .header("Accept", "text/event-stream")
+            .call()
+            .map_err(|e| format!("cannot watch local oxe serve at {addr}: {e}"))?;
     oxe_control::check_response(&mut response)?;
     let mut reader = BufReader::new(response.body_mut().as_reader());
     let stdout = io::stdout();
@@ -422,10 +433,10 @@ fn control_get(addr: SocketAddr, route: &str) -> Result<Value, String> {
         .build()
         .new_agent();
 
-    let mut response = agent
-        .get(format!("http://{addr}/_control/v1/{route}"))
-        .call()
-        .map_err(|e| format!("cannot read {route} from local oxe serve at {addr}: {e}"))?;
+    let mut response =
+        oxe_control::local_get(&agent, &format!("http://{addr}/_control/v1/{route}"))?
+            .call()
+            .map_err(|e| format!("cannot read {route} from local oxe serve at {addr}: {e}"))?;
     oxe_control::check_response(&mut response)?;
     let body = response
         .body_mut()

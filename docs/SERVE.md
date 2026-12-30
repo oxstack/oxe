@@ -91,8 +91,8 @@ uninstall. JSON and YAML formatting may change. Setup preserves Continue
 comments in block lists and stops if it cannot preserve comments safely.
 Uninstall restores unchanged files byte for byte or removes owned entries
 from files with unrelated edits. It skips missing files and entries.
-Changes to owned values still block removal. To change
-the model or URL, uninstall before applying new settings.
+Changes to owned values still block removal. To change the model, endpoint or
+MCP options, rerun setup with `--apply` and the new options.
 
 ## Use Claude Code or Codex locally
 
@@ -106,16 +106,16 @@ oxe use claude --endpoint http://127.0.0.1:8090 --print-command
 oxe use codex --print-command
 ```
 
-Both commands query `/v1/models` on a keyless HTTP loopback endpoint. Automatic
-selection uses Exact or Fast, preferring the recommended or ready route when available.
+Both commands query `/v1/models` on an HTTP loopback endpoint and use
+`OXE_API_KEY_FILE` for protected listeners. Automatic selection uses Exact or Fast, preferring the recommended or ready route when available.
 Use `--model ID` to select any advertised local text route, including Turbo or 1M Context.
 `oxe use --list` shows the IDs and trade-offs.
 Older servers without route metadata cannot confirm a selection. Discovery disables
 proxies and redirects. If discovery fails the client doesn't start. Use `--print-command`
 to inspect the invocation without launching it.
 
-Claude Code gets the listener root, a dummy API key and no inherited Anthropic auth
-token. Codex gets a process-local Responses provider at `/v1` with WebSockets disabled.
+The agent launch settings are for keyless listeners. Claude Code gets the
+listener root and a dummy API key with inherited Anthropic authentication cleared. Codex gets a process-local Responses provider at `/v1` with WebSockets disabled.
 OXE does not edit either client's configuration. These settings select the inference
 endpoint. They do not sandbox the client's tools or other network activity.
 
@@ -126,6 +126,7 @@ catalog starts in the Empty state. Invalid configurations still fail. After addi
 models, run `curl -X POST http://127.0.0.1:8090/_control/v1/reload`. The listener
 keeps its address and authentication settings. A rejected catalog leaves the
 previous one in service. If a request is in progress, retry after it finishes.
+Direct `oxe serve FILE` listeners require a restart to replace the supplied model.
 
 Only a loopback-bound listener accepts `/_control/v1/` requests. The peer must also be
 loopback. Send the exact listener address or `localhost` with the bound port as Host.
@@ -134,11 +135,11 @@ still applies to protected listeners, where launch commands are withheld.
 
 | Method | Suffix | Result |
 | --- | --- | --- |
-| GET | `capabilities` | Protocol and standalone API support. Fixture transcription and experimental mesh functions are excluded. |
-| GET | `status` | Model state, active and queued counts, hardware and memory in bytes. `model_mode` gives the loaded route's default mode when known. Unknown counters are null. Warm KV is reported when the child supplies a hibernation count. |
+| GET | `capabilities` | Protocol and standalone API support, plus `direct`, `can_reload`, `can_edit_catalog` and the catalog `config_path` for file-backed listeners. |
+| GET | `status` | Model state, active and queued counts, hardware and memory in bytes. `model_mode` gives the loaded route's default mode when known. Unknown counters are null. Warm KV is reported when the child supplies a hibernation count. `parked_workers` lists idle image and audio models still in RAM, and `has_unloadable_workers` indicates when the listener can release resident memory. |
 | GET | `models` | Installed models with supervisor budgets where available, plus five curated estimates in MiB. |
 | GET | `jobs` | Bounded history of engine-owned pulls. |
-| POST | `reload` | Reload the configured file, emit a status event and return the updated model catalog. A busy engine returns HTTP 409. |
+| POST | `reload` | Reload the configured file, emit a status event and return the updated model catalog. A busy engine returns HTTP 409. Direct listeners return HTTP 400. |
 | POST | `jobs/{id}/cancel` | Cancel a queued, running or paused job. |
 | GET | `integrations` | Executable availability and launch plans for the recommended text model. |
 | GET | `events` | SSE snapshot followed by status and jobs updates. Slow readers receive a fresh snapshot after lagging. |
@@ -330,10 +331,11 @@ Use the same command with the Klein manifest and `--id flux2-klein`.
 
 For [image generation and edits](IMAGES.md), `kind = "image"` defaults to fast when
 `fast_mode` is omitted or true. The base ID and `:fast` use the same path.
-Choose `:strict` for the unpacked FP32 reference (12 steps for Ideogram)
-or `:turbo` for more approximation. Setting `fast_mode = false` makes the
-base ID strict and disables the automatic `:fast` alias. An explicit
-`fast_alias` still selects fast. Check `GET /v1/models` for configured IDs
+Ideogram defaults to 12 steps in `:strict` at reference precision, 8 steps
+in `:fast` for 512×512 generation and 12 for other sizes and edits, and
+6 steps in `:turbo` for every size and edit. Setting `fast_mode = false`
+makes the base ID strict. The Fast route remains available through the
+automatic `:fast` alias or a configured `fast_alias`. Check `GET /v1/models` for configured IDs
 and `oxe.mode` in the image response for the mode used.
 
 ### Warm the first turn

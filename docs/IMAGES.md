@@ -73,7 +73,7 @@ model = "/absolute/path/to/ideogram46/manifest.json"
 
 `ideogram-46` and `ideogram-46:fast` select the same fast mode. Use `ideogram-46:strict` for the unpacked FP32 reference or `ideogram-46:turbo` for more aggressive approximation. The same suffixes work for FLUX.2 Klein. Fast and turbo can change pixels. Available acceleration depends on the build, hardware and manifest, including HMX, Metal, SMMLA and packed VAE kernels.
 
-Both `fast_mode` and `turbo_mode` default to true. Set `fast_mode = false` for a strict base without an automatic `:fast` alias. An explicit `fast_alias` still works. LLMs keep their strict default.
+Both `fast_mode` and `turbo_mode` default to true. Set `fast_mode = false` to make the base ID strict. The Fast route remains available through the automatic `:fast` alias or a configured `fast_alias`. LLMs keep their strict default.
 
 With port 8090 free, run the following. Use a user service with `MemorySwapMax=0` for no-swap operation. Point any existing top-level `binary` setting at this build's `oxe-server`.
 
@@ -95,7 +95,7 @@ For FLUX.2 klein generation, register another image section pointing to a JSON m
 }
 ```
 
-Klein runs four steps by default and supports generation only. The [Q8_0 transformer](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF), [Qwen3-4B Q8_0](https://huggingface.co/unsloth/Qwen3-4B-GGUF) and [FLUX.2 VAE](https://huggingface.co/unsloth/FLUX.2-VAE) can be used directly. The decoder accepts both native and Diffusers names.
+Klein defaults to four steps in Exact and Fast and three steps in Turbo. It supports generation only. The [Q8_0 transformer](https://huggingface.co/unsloth/FLUX.2-klein-4B-GGUF), [Qwen3-4B Q8_0](https://huggingface.co/unsloth/Qwen3-4B-GGUF) and [FLUX.2 VAE](https://huggingface.co/unsloth/FLUX.2-VAE) can be used directly. The decoder accepts both native and Diffusers names.
 
 On ARM64 with I8MM, Klein `:fast` and `:turbo` use parallel Q8_0 text projections, packed SMMLA transformer blocks and packed int8 VAE convolutions. Use a Q8_0 text encoder for this path. Packing runs once per image and the worker reuses transformer weights for every denoising step. Both aliases change arithmetic. Strict keeps the reference path.
 
@@ -165,13 +165,19 @@ Ideogram `:fast` and `:turbo` accept explicit `steps` from 1 to 32. When omitted
 | `low` | 6 |
 | `medium`, `standard` | 8 |
 | `high`, `hd` | 12 |
-| `auto` or absent | 8 fast or 6 turbo for 512² generation, 12 for edits and other sizes |
+| `auto` or absent | See automatic schedules below |
 
-Choose `output_format` of `png` (default) or `jpeg` (quality 95). Both return `b64_json`. Inspect `oxe.effective` for mode, steps, delivered size, initial seed, prompt seed, batch count, snapback, mask mode, Magic Prompt status, output format and timings. `oxe.ignored_fields` identifies unused style or quality hints. `/v1/models` and `oxe_list_image_models` report `magic_prompt_ready` for configured local providers, `supports_caption_object`, mask modes and polarity, output formats, per-mode step ranges, `max_images` and streaming support.
+| Ideogram mode | 512×512 generation | Other generation sizes and all edits |
+|---|---:|---:|
+| `:strict` | 12 | 12 |
+| `:fast` | 8 | 12 |
+| `:turbo` | 6 | 6 |
+
+Choose `output_format` of `png` (default) or `jpeg` (quality 95). Both return `b64_json`. Inspect `oxe.effective` for mode, steps, delivered size, initial seed, prompt seed, batch count, snapback, mask mode, Magic Prompt status, output format and timings. `oxe.ignored_fields` identifies unused style or quality hints. `/v1/models` and `oxe_list_image_models` report `magic_prompt_ready` for configured local providers, `supports_caption_object`, mask modes and polarity, output formats, per-mode step ranges, `step_defaults`, any `step_overrides` and `quality_steps`, `max_images` and streaming support.
 
 ## Streaming and Arcade
 
-Use `--progress` to report stages and denoising steps on stderr. The CLI writes the completed PNG to the requested file.
+Use `--progress` to report stages and denoising steps on stderr. Use `--quality` or `--steps` to choose a schedule, and `--mask-mode alpha|luma` to set mask polarity. The CLI infers PNG or JPEG from the output filename and accepts `--output-format png|jpeg`. Masked edits require PNG.
 
 ```sh
 oxe image generate ideogram-46 'A letterpress card reading "OXE"' card.png 1:1 --progress
@@ -318,7 +324,7 @@ print(turn(f"The tool saved {asset}. Write the README Markdown to embed it."))
 
 - The `ideogram-46:strict` reference requires 12 CFG-free Euler evaluations. It caches static conditioning projections only. The Rust fixture compares every output at zero ULP against recomputing the projections. A separate 512-value comparison against [the pinned graph](https://github.com/ideogram-oss/ideogram4.6/blob/8d4685de27e2ba222dee8c757842c923f4cbb67d/src/ideogram4/modeling_ideogram4_6.py) had maximum absolute error 1.32e-6 or less in the x86_64 test. A seed reproduces the local noise generator. PyTorch RNG, BF16 arithmetic and OpenCV restoration can produce different pixels.
 - The default CPU attention walks 64 queries by 64 keys at a time and rescales the softmax as it goes. This changes floating-point rounding relative to the previous implementation. Strict uses all rows, all keys and f32 projections.
-- Ideogram uses approximate inference in `:fast` (the default) and `:turbo` modes. For 512×512 generation the defaults are 8 and 6 steps respectively. Explicit step counts take priority. Other sizes and edits retain the 12-step default. Both use SMMLA int8 block projections on ARM with I8MM unless the manifest selects HMX. SpeCa tests block 0 drift against 0.03 or 0.09. TaylorSeer extrapolates deep residuals from three evaluated steps. For six-step 512×512 turbo generation, the drift threshold is 0.13 and the predictor uses the last two evaluations. Extrapolation is capped at one observed interval. A skip forces a refresh and the final two steps disable whole-trunk skips.
+- Ideogram uses approximate inference in `:fast` (the default) and `:turbo` modes. Fast defaults to 8 steps for 512×512 generation and 12 for other sizes and edits. Turbo defaults to 6 steps across all generations and edits. Explicit step counts take priority. Both use SMMLA int8 block projections on ARM with I8MM unless the manifest selects HMX. SpeCa tests block 0 drift against 0.03 or 0.09. TaylorSeer extrapolates deep residuals from three evaluated steps. For six-step 512×512 turbo generation, the drift threshold is 0.13 and the predictor uses the last two evaluations. Extrapolation is capped at one observed interval. A skip forces a refresh and the final two steps disable whole-trunk skips.
 - Late region-adaptive sampling (RAS) keeps text, references and the highest-energy 75% or 50% of output patches. Patches whose energy changes by more than 15% also stay active after a prior energy measurement. On evaluated steps the remaining patches bypass QKV, attention and FFN in blocks 1–33 and reuse previous trunk features. On skipped steps they retain cached features instead of a forecast. Inspect `oxe.pruned_patches`, `frozen_patches`, `skips`, `rejected` and `last_relative_l1`.
 - SpargeAttn-style pruning uses a maximum key norm per 64-key tile. A query omits that tile only when its scaled dot-product upper bound is more than 10 or 8 below the running maximum. This conservative test can skip nothing. Quality and speed vary by workload.
 - On an attended v73 installation with a matching DSP library and the server's `npu-device` feature, set `"hmx":"fp16"`, `"hmx":"w8a8"` or `"hmx":"w4a8"` in the Ideogram manifest for relaxed aliases. The transformer reuses one session across layers and steps. Each synchronous publish uses up to 1152 activation rows within the 32 MiB input and output limits. The W8A8 and W4A8 paths stream the text encoder through a separate W8A8 session that closes before transformer setup. W4 weights expand to W8 records on this dense ABI. They have the same device storage cost as W8. See the lab note for device setup.
