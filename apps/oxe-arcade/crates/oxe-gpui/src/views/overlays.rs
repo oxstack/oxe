@@ -169,7 +169,7 @@ impl OxeArcadeView {
             Overlay::Explain=>col()
                 .child(title("Explain Speedup"))
                 .child("Exact checks each guess against the full model. Higher Creativity adds variety.")
-                .child("Speed shows how fast words appear. First word is the wait before the reply starts.")
+                .child("Speed shows how fast tokens appear. First token is the wait before the reply starts.")
                 .child("Reused shows how much of your prompt the engine remembered from earlier turns."),
             Overlay::Selector=>self.model_list(cx),
         };
@@ -222,13 +222,12 @@ impl OxeArcadeView {
                             v.overlay = None;
                         })),
                 )
-                .children((drawer && !self.note.is_empty()).then(|| {
-                    div()
-                        .id("settings-notice")
-                        .max_h(px(64.))
-                        .overflow_y_scroll()
-                        .child(label(self.note.clone(), p.secondary))
-                }))
+                .children(
+                    drawer
+                        .then(|| self.note_banner("settings-notice", cx))
+                        .flatten(),
+                )
+                .children(drawer.then(|| self.reload_banner(cx)).flatten())
                 .child(
                     div()
                         .min_h_0()

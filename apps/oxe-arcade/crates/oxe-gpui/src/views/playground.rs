@@ -53,6 +53,9 @@ impl OxeArcadeView {
                                 if user { "YOU" } else { "OXA" },
                                 if user { p.muted } else { p.accent },
                             ))
+                            .children(
+                                (turn["interrupted"] == true).then(|| label("Interrupted", AMBER)),
+                            )
                             .children(copy_text(turn).map(|_| {
                                 key_id(
                                     p,
@@ -89,17 +92,20 @@ impl OxeArcadeView {
                     .child(turn["content"].as_str().unwrap_or_default().to_owned()),
             )
         }
-        if let Some(prompt) = &self.chat.retry {
-            let prompt = prompt.clone();
-            transcript = transcript.child(
-                row()
-                    .child(label("Response interrupted", p.muted))
-                    .child(key(p, "Retry", true, cx, move |v, _, cx| {
-                        if v.busy.is_none() {
-                            v.submit_prompt(prompt.clone(), None, cx);
+        if self.chat.retry.is_some() {
+            transcript = transcript.child(row().child(label("Response interrupted", AMBER)).child(
+                if self.can_submit() {
+                    div().child(key(p, "Retry", true, cx, |v, _, cx| {
+                        if v.can_submit()
+                            && let Some(prompt) = v.chat.take_retry()
+                        {
+                            v.submit_prompt(prompt, None, cx);
                         }
-                    })),
-            );
+                    }))
+                } else {
+                    muted_key(p, "Retry")
+                },
+            ));
         }
         let t = &self.chat.timings;
         let speed = t["predicted_per_second"]
@@ -116,23 +122,29 @@ impl OxeArcadeView {
         let base = self.base_id(&self.model);
         let tiers = row()
             .flex_wrap()
-            .children(opt_ins::MODES.iter().take(3).filter_map(|d| {
-                let id = self.snapshot.as_ref()?.models.iter().find(|r| {
+            .children(opt_ins::MODES.iter().filter_map(|d| {
+                let route = self.snapshot.as_ref()?.models.iter().find(|r| {
                     r["kind"] == "text"
                         && r["advertised"] != false
                         && r["base_id"] == base
                         && r["mode"] == d.id
-                })?["id"]
-                    .as_str()?
-                    .to_owned();
-                Some(pill_id(
-                    p,
-                    d.id,
-                    format!(":{}", d.id),
-                    id == self.model,
-                    cx,
-                    move |v, _, _| v.switch_model(id.clone(), Mode::Chat),
-                ))
+                })?;
+                let id = route["id"].as_str()?.to_owned();
+                Some(
+                    row()
+                        .child(pill_id(
+                            p,
+                            d.id,
+                            d.title.to_owned(),
+                            id == self.model,
+                            cx,
+                            move |v, _, _| v.switch_model(id.clone(), Mode::Chat),
+                        ))
+                        .children(
+                            (route["reload_on_switch"] == true)
+                                .then(|| label(opt_ins::switch_label(true), p.muted)),
+                        ),
+                )
             }))
             .child(div().flex_1())
             .child(label(
@@ -154,7 +166,7 @@ impl OxeArcadeView {
                 self.selected()["mode"]
                     .as_str()
                     .and_then(opt_ins::mode)
-                    .map(|d| label(format!("{}  ·  {}", d.benefit, d.downside), p.secondary)),
+                    .map(|d| label(format!("{} · {}", d.benefit, d.downside), p.secondary)),
             )
             .child(
                 panel(p)
@@ -202,8 +214,9 @@ impl OxeArcadeView {
                     }))
                     .child(div().flex_1())
                     .child(key(p, "New chat", false, cx, |v, _, _| {
-                        if v.busy.is_none() {
-                            v.clear_chat()
+                        if !v.generating() {
+                            v.clear_chat();
+                            v.reset_composer = true;
                         }
                     })),
             )
@@ -224,83 +237,124 @@ impl OxeArcadeView {
         };
         let studio = &self.studio_state;
         let editing = !studio.sources.is_empty();
+        let masked = studio.mask.is_some();
+        let mode = self.image_mode;
+        let caps = &self.selected()["capabilities"];
+        let size = self.image_size();
+        let steps = image_steps(self.selected(), mode, editing, &size, studio.sampling);
         let mut page = col()
             .child(preview)
-            .child(label(self.render_info.clone(), p.secondary))
-            .child(
-                row().flex_wrap().children(
-                    ASPECTS
-                        .into_iter()
-                        .enumerate()
-                        .filter(|(_, ratio)| {
-                            self.selected()["capabilities"]["presets"]
-                                .as_array()
-                                .is_none_or(|list| list.iter().any(|v| v == *ratio))
-                        })
-                        .map(|(i, ratio)| {
-                            pill_id(
-                                p,
-                                ("aspect", i),
-                                if i == 0 {
-                                    if editing {
-                                        "Match image 1"
-                                    } else {
-                                        "Square size"
-                                    }
-                                } else {
-                                    ratio
-                                }
-                                .into(),
-                                self.aspect == i,
-                                cx,
-                                move |v, _, _| v.aspect = i,
-                            )
-                        }),
-                ),
+            .children(
+                (!self.render_info.is_empty())
+                    .then(|| label(self.render_info.clone(), p.secondary)),
             )
             .child(
                 row()
                     .flex_wrap()
                     .children(
-                        QUALITY
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, mode)| {
+                        IMAGE_MODES
+                            .into_iter()
+                            .filter(|mode| {
                                 self.snapshot.as_ref().is_some_and(|s| {
                                     image_route(&s.models, &self.model, mode).is_some()
                                 })
                             })
-                            .map(|(i, mode)| {
+                            .map(|mode| {
                                 key(
                                     p,
-                                    opt_ins::mode(mode).map_or(*mode, |d| d.title),
-                                    self.quality == i,
+                                    image_mode_title(mode),
+                                    self.image_mode == mode,
                                     cx,
-                                    move |v, _, _| v.quality = i,
+                                    move |v, _, _| {
+                                        v.image_mode = mode;
+                                    },
                                 )
                             }),
                     )
-                    .child(div().flex_1())
+                    .children(steps.map(|steps| label(format!("{steps} steps"), p.secondary))),
+            )
+            .children(
+                (mode != "strict" && caps["quality_steps"].is_object()).then(|| {
+                    row()
+                        .flex_wrap()
+                        .child(label("Quality", p.secondary))
+                        .children(
+                            ["Auto", "Low (6)", "Medium (8)", "High (12)"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, name)| {
+                                    key(p, name, studio.sampling == i, cx, move |v, _, _| {
+                                        v.studio_state.sampling = i;
+                                    })
+                                }),
+                        )
+                }),
+            )
+            .child({
+                let row = row().flex_wrap().child(label("Image size", p.secondary));
+                if masked {
+                    row.child(label("Match Canvas size", p.text))
+                } else {
+                    row.children(editing.then(|| {
+                        key(p, "Match Canvas size", self.aspect == 0, cx, |v, _, _| {
+                            v.aspect = 0
+                        })
+                    }))
                     .children(
                         sizes
                             .iter()
                             .enumerate()
-                            .filter(|_| self.aspect == 0 && !editing)
-                            .map(|(i, s)| {
-                                key(p, format!("{s} px"), resolution == i, cx, move |v, _, _| {
-                                    v.resolution = i
-                                })
+                            .filter(|_| !editing)
+                            .map(|(i, side)| {
+                                key(
+                                    p,
+                                    format!("{side} × {side} px"),
+                                    self.aspect == 0 && resolution == i,
+                                    cx,
+                                    move |v, _, _| {
+                                        v.aspect = 0;
+                                        v.resolution = i;
+                                    },
+                                )
                             }),
-                    ),
-            )
+                    )
+                    .children(
+                        ASPECTS
+                            .into_iter()
+                            .enumerate()
+                            .skip(if editing { 1 } else { 2 })
+                            .filter(|(_, ratio)| {
+                                caps["presets"]
+                                    .as_array()
+                                    .is_none_or(|list| list.iter().any(|v| v == *ratio))
+                            })
+                            .map(|(i, ratio)| {
+                                key(p, ratio, self.aspect == i, cx, move |v, _, _| v.aspect = i)
+                            }),
+                    )
+                }
+            })
             .children((self.aspect == 0 && !editing && side == 4096).then(|| {
                 label(
                     "Experimental 4K · peak RAM unverified, may take hours",
                     p.secondary,
                 )
             }))
+            .child({
+                let row = row().flex_wrap().child(label("Output format", p.secondary));
+                if masked {
+                    row.child(label("PNG required with a mask", p.text))
+                } else {
+                    row.children([("PNG", false), ("JPEG", true)].map(|(name, jpeg)| {
+                        key(p, name, studio.jpeg == jpeg, cx, move |v, _, _| {
+                            v.studio_state.jpeg = jpeg
+                        })
+                    }))
+                }
+            })
             .child(
                 row()
+                    .flex_wrap()
                     .child(key(
                         p,
                         self.seed
@@ -321,13 +375,28 @@ impl OxeArcadeView {
                             }
                         },
                     ))
-                    .child(key(p, "Export PNG", self.png.is_some(), cx, |v, _, cx| {
-                        v.export(cx)
-                    })),
+                    .children(
+                        self.png
+                            .is_some()
+                            .then(|| key(p, "Export image", false, cx, |v, _, cx| v.export(cx))),
+                    )
+                    .child(if self.generating() {
+                        muted_key(p, "Clear studio")
+                    } else {
+                        div().child(key(p, "Clear studio", false, cx, |v, _, _| {
+                            v.png = None;
+                            v.studio_state = Studio::default();
+                            v.seed = None;
+                            v.aspect = 0;
+                            v.resolution = 0;
+                            v.render_info.clear();
+                            v.reset_composer = true;
+                        }))
+                    }),
             );
         if let Some(d) = opt_ins::IMAGE_MODES
             .iter()
-            .find(|d| d.id == QUALITY[self.quality])
+            .find(|d| d.id == self.image_mode)
         {
             page = page.child(label(
                 format!("{} · {}", d.benefit, d.downside),
@@ -349,7 +418,7 @@ impl OxeArcadeView {
                 );
         }
         if let Some(caption) = &studio.caption {
-            page = page.child(key(p, "Revised prompt", studio.expanded, cx, |v, _, _| {
+            page = page.child(key(p, "Expanded prompt", studio.expanded, cx, |v, _, _| {
                 v.studio_state.expanded = !v.studio_state.expanded
             }));
             if studio.expanded {
@@ -362,24 +431,58 @@ impl OxeArcadeView {
             }
         }
         if self.supports_magic() {
-            page = page.child(
-                row().child(label("Magic Prompt", p.secondary)).children(
-                    ["Off", "Auto", "On"]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, name)| {
-                            key(p, name, i == studio.magic, cx, move |v, _, _| {
-                                v.studio_state.magic = i
-                            })
-                        }),
-                ),
-            );
+            let ready = self.magic_ready();
+            page =
+                page.child(
+                    row()
+                        .flex_wrap()
+                        .child(label("Magic Prompt", p.secondary))
+                        .children(["Off", "Auto", "On"].into_iter().enumerate().map(
+                            |(i, name)| {
+                                if !ready && i != 0 {
+                                    muted_key(p, name)
+                                } else {
+                                    div().child(key(
+                                        p,
+                                        name,
+                                        i == if ready { studio.magic } else { 0 },
+                                        cx,
+                                        move |v, _, _| {
+                                            v.studio_state.magic = i;
+                                        },
+                                    ))
+                                }
+                            },
+                        )),
+                );
+            if !ready {
+                page = page.child(
+                    row().flex_wrap()
+                        .child(label("Magic Prompt needs an advertised local Exact text model to expand prompts.", p.secondary))
+                        .child(key(p, "Models", false, cx, |v, _, cx| v.open(Page::Models, cx))),
+                );
+            }
         }
-        if self.supports_edit() {
+        if !self.supports_edit() && self.selected()["kind"] == "image" {
+            let name = if self.model.starts_with("flux2-klein") {
+                "FLUX.2 Klein"
+            } else {
+                "This model"
+            };
+            page = page.child(label(
+                format!("{name} generates new images from text. Add Ideogram 4.6 in Models to edit or inpaint existing images."),
+                p.secondary,
+            ));
+        }
+        if self.supports_edit() || editing {
             let mut strip = row().flex_wrap();
             for (i, source) in studio.sources.iter().enumerate() {
                 let mut cell = row().child(label(
-                    format!("{} {}", i + 1, if i == 0 { "Canvas" } else { "Ref" }),
+                    if i == 0 {
+                        "Canvas (Image 1)".into()
+                    } else {
+                        format!("Reference {}", i + 1)
+                    },
                     p.secondary,
                 ));
                 cell = match source {
@@ -414,41 +517,57 @@ impl OxeArcadeView {
                     "×",
                     false,
                     cx,
-                    move |v, _, _| v.studio_state.remove(i),
+                    move |v, _, _| {
+                        v.studio_state.remove(i);
+                        if v.studio_state.sources.is_empty() && v.aspect == 1 {
+                            v.aspect = 0;
+                        }
+                    },
                 )));
             }
             if studio.sources.len() < reference_limit(self.selected()) {
-                strip = strip.child(key(p, "+ Reference", false, cx, |v, _, cx| {
-                    let model = v.model.clone();
-                    let paths = cx.prompt_for_paths(PathPromptOptions {
-                        files: true,
-                        directories: false,
-                        multiple: false,
-                        prompt: Some("Choose PNG or JPEG".into()),
-                    });
-                    cx.spawn(async move |this, cx| {
-                        if let Ok(Ok(Some(paths))) = paths.await
-                            && let Some(file) = paths.into_iter().next()
-                        {
-                            let _ = this.update(cx, |v, cx| {
-                                if v.model == model
-                                    && v.studio_state.sources.len() < reference_limit(v.selected())
-                                {
-                                    if v.studio_state.sources.is_empty() {
-                                        v.aspect = 0
+                strip = strip.child(key(
+                    p,
+                    if editing {
+                        "+ Add Style/Subject Reference"
+                    } else {
+                        "+ Edit or Reference Image"
+                    },
+                    false,
+                    cx,
+                    |v, _, cx| {
+                        let model = v.model.clone();
+                        let paths = cx.prompt_for_paths(PathPromptOptions {
+                            files: true,
+                            directories: false,
+                            multiple: false,
+                            prompt: Some("Choose PNG or JPEG".into()),
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(Some(paths))) = paths.await
+                                && let Some(file) = paths.into_iter().next()
+                            {
+                                let _ = this.update(cx, |v, cx| {
+                                    if v.model == model
+                                        && v.studio_state.sources.len()
+                                            < reference_limit(v.selected())
+                                    {
+                                        if v.studio_state.sources.is_empty() {
+                                            v.aspect = 0
+                                        }
+                                        v.studio_state.sources.push(Source::File(file));
+                                        cx.notify();
                                     }
-                                    v.studio_state.sources.push(Source::File(file));
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }));
+                                });
+                            }
+                        })
+                        .detach();
+                    },
+                ));
             }
             page = page.child(strip);
-            if editing {
-                let mut tools = row().child(key(
+            if editing && (self.supports_edit() || masked) {
+                let mut tools = row().flex_wrap().child(key(
                     p,
                     if studio.mask.is_some() {
                         "Replace mask"
@@ -463,7 +582,7 @@ impl OxeArcadeView {
                             files: true,
                             directories: false,
                             multiple: false,
-                            prompt: Some("Choose a PNG mask for image 1".into()),
+                            prompt: Some("Choose a PNG mask for Canvas (Image 1)".into()),
                         });
                         cx.spawn(async move |this, cx| {
                             if let Ok(Ok(Some(paths))) = paths.await
@@ -472,6 +591,7 @@ impl OxeArcadeView {
                                 let _ = this.update(cx, |v, cx| {
                                     if v.model == model && !v.studio_state.sources.is_empty() {
                                         v.studio_state.mask = Some(file);
+                                        v.aspect = 0;
                                         cx.notify();
                                     }
                                 });
@@ -488,7 +608,14 @@ impl OxeArcadeView {
                                 .bg(rgb(CYAN))
                                 .object_fit(ObjectFit::Contain),
                         )
-                        .child(label("Transparent pixels edit the canvas", p.secondary))
+                        .child(label(
+                            if studio.luma {
+                                "White pixels edit the canvas"
+                            } else {
+                                "Transparent pixels edit the canvas"
+                            },
+                            p.secondary,
+                        ))
                         .child(label(
                             mask.file_name()
                                 .unwrap_or_default()
@@ -500,9 +627,24 @@ impl OxeArcadeView {
                             v.studio_state.mask = None
                         }));
                 }
-                page = page.child(tools);
+                page = page.child(tools).children(masked.then(|| {
+                    row()
+                        .flex_wrap()
+                        .child(label("Mask mode", p.secondary))
+                        .children(
+                            [
+                                ("Transparent hole (Alpha)", false),
+                                ("Black & White (Luma)", true),
+                            ]
+                            .map(|(name, luma)| {
+                                key(p, name, studio.luma == luma, cx, move |v, _, _| {
+                                    v.studio_state.luma = luma
+                                })
+                            }),
+                        )
+                }));
             }
-            if !studio.history.is_empty() {
+            if self.supports_edit() && !studio.history.is_empty() {
                 page = page
                     .child(label("Edit history · newest first", p.secondary))
                     .child(
@@ -519,7 +661,7 @@ impl OxeArcadeView {
                                     .child(key_id(
                                         p,
                                         ("reuse", i),
-                                        "Use as image 1",
+                                        "Use as Canvas (Image 1)",
                                         false,
                                         cx,
                                         move |v, _, _| {
@@ -535,7 +677,7 @@ impl OxeArcadeView {
     }
     pub(super) fn playground(&self, height: Pixels, cx: &Cx) -> Div {
         let p = self.p;
-        let mut page = col().child(
+        let mut page = col().children(self.start_local_button(cx)).child(
             row()
                 .flex_wrap()
                 .children(
@@ -573,7 +715,11 @@ impl OxeArcadeView {
                 )
                 .child(self.selector(cx)),
         );
-        if self.mode == Mode::Create && self.model.is_empty() {
+        if self.mode == Mode::Create
+            && self.model.is_empty()
+            && self.png.is_none()
+            && self.studio_state.sources.is_empty()
+        {
             let card = panel(p)
                 .border_color(rgb(p.accent))
                 .child(label("IMAGE STUDIO   /   GET STARTED", p.accent))
@@ -628,7 +774,14 @@ impl OxeArcadeView {
                     ),
                 "Read Aloud",
             ),
-            Mode::Create => (self.studio(cx), "Develop"),
+            Mode::Create => (
+                self.studio(cx),
+                if self.studio_state.sources.is_empty() {
+                    "Generate image"
+                } else {
+                    "Apply edit"
+                },
+            ),
         };
         page.child(body).child(
             row()
@@ -647,7 +800,7 @@ impl OxeArcadeView {
                         key_id(p, "stop-composer", "Stop", true, cx, |v, _, _| v.stop())
                             .border_color(rgb(RED)),
                     )
-                } else if self.busy.is_some() {
+                } else if !self.can_submit() {
                     muted_key(p, name)
                 } else {
                     div().child(key(p, name, true, cx, |v, w, cx| v.submit(w, cx)))

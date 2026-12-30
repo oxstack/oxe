@@ -16,11 +16,13 @@ impl OxeArcadeView {
         d.revision = d.revision.wrapping_add(1);
         let revision = d.revision;
         cx.spawn(async move |this, cx| {
-            let (background, login, terminal) = cx
+            let (background, running, service, login, terminal) = cx
                 .background_executor()
                 .spawn(async {
                     (
                         Item::Engine.enabled(),
+                        autostart::running(),
+                        autostart::engine_service(),
                         Item::Arcade.enabled(),
                         cli_path::status(),
                     )
@@ -31,6 +33,8 @@ impl OxeArcadeView {
                     && d.revision == revision
                 {
                     d.background = background;
+                    d.background_running = running;
+                    d.engine_service = service;
                     d.login = login;
                     d.terminal = terminal;
                     cx.notify();
@@ -67,6 +71,7 @@ impl OxeArcadeView {
             let _ = this.update(cx, |v, cx| {
                 v.busy = None;
                 v.sync_desktop(cx);
+                v.refresh_cli(cx);
                 v.note = result.err().map(|e| e.to_string()).unwrap_or_default();
                 cx.notify();
             });
@@ -110,7 +115,7 @@ impl OxeArcadeView {
         .detach();
     }
     pub(super) fn install_update(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.busy.is_some() || self.downloads_active() {
             self.note = "Wait for the current job to finish.".into();
             return;
         }
@@ -148,6 +153,10 @@ impl OxeArcadeView {
         .detach();
     }
     pub(super) fn toggle_login(&mut self, item: Item, cx: &mut Context<Self>) {
+        if item == Item::Engine && autostart::installer_managed() {
+            self.note = "The background engine is managed by the OXE installer.".into();
+            return;
+        }
         if self.busy.is_some() {
             self.note = "Wait for the current job to finish.".into();
             return;
@@ -205,10 +214,12 @@ impl OxeArcadeView {
                 match follow_up {
                     LoginFollowUp::None => {}
                     LoginFollowUp::WaitForEngine(addr) => {
+                        v.sync_desktop(cx);
                         v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
                         v.wait_for_engine(addr, false, cx);
                     }
                     LoginFollowUp::Refresh => {
+                        v.sync_desktop(cx);
                         v.save(cx, |s| s.login_hint_dismissed = true, |_, _| {});
                         v.refresh(cx);
                     }

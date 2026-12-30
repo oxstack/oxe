@@ -79,10 +79,10 @@ impl OxeArcadeView {
         if matches!(self.busy, Some("Connecting" | "Starting")) {
             return ("LOADING", AMBER);
         }
-        if matches!(
-            self.busy,
-            Some("Generating" | "Reading aloud" | "Developing")
-        ) {
+        if self.snapshot.is_none() {
+            return ("OFFLINE", RED);
+        }
+        if self.generating() {
             return ("BUSY", AMBER);
         }
         match self.local()["state"]
@@ -91,21 +91,20 @@ impl OxeArcadeView {
             .to_ascii_lowercase()
             .as_str()
         {
-            "empty" | "stopped" => ("EMPTY", NIGHT.muted),
+            "empty" | "idle" => ("IDLE", NIGHT.muted),
+            "stopped" => ("OFFLINE", RED),
             "offline" | "backoff" | "failed" => ("OFFLINE", RED),
             "loading" | "starting" | "stopping" => ("LOADING", AMBER),
             "ready" => ("READY", self.p.phosphor),
             "busy" => ("BUSY", AMBER),
             "hibernated" => ("HIBERNATED", CYAN),
-            _ if self.snapshot.is_none() => ("OFFLINE", RED),
+
             _ => ("UNKNOWN", NIGHT.muted),
         }
     }
     pub(crate) fn show_settings(&mut self, cx: &mut Cx) {
-        self.agent_action(None, cx);
+        self.refresh_cli(cx);
         self.sync_desktop(cx);
-        self.cli_on_path = terminal::on_path();
-        self.cli_binary = terminal::resolve_sibling_oxe();
         self.overlay = Some(Overlay::Settings);
     }
     pub(crate) fn open(&mut self, page: Page, cx: &mut Cx) {
@@ -156,7 +155,7 @@ impl OxeArcadeView {
                     ("Home", Page::Home),
                     ("Models", Page::Models),
                     ("Playground", Page::Playground),
-                    ("Fleet", Page::Fleet),
+                    ("Home Fleet", Page::Fleet),
                 ]
                 .map(|(s, page)| {
                     let text = match &self.transfer {
@@ -213,6 +212,24 @@ impl OxeArcadeView {
             v.overlay = Some(Overlay::Selector)
         })
     }
+    pub(super) fn start_local_button(&self, cx: &Cx) -> Option<Div> {
+        (self.snapshot.is_none() && control::address(&self.settings.endpoint).is_some()).then(
+            || {
+                if self.busy.is_some() {
+                    muted_key(self.p, "▶ Start local engine")
+                } else {
+                    div().child(key(
+                        self.p,
+                        "▶ Start local engine",
+                        true,
+                        cx,
+                        |v, _, cx| v.start_engine(cx),
+                    ))
+                }
+            },
+        )
+    }
+
     pub(super) fn unload_button(&self, name: &'static str, cx: &Cx) -> Option<Div> {
         if self.busy == Some("Unloading…") {
             return Some(muted_key(self.p, "Unloading…"));

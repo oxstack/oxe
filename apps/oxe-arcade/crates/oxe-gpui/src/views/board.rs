@@ -218,14 +218,7 @@ impl OxeArcadeView {
                 },
             ));
         }
-        header = header.child(badge(
-            p,
-            if v.reload_on_switch {
-                "Reloads model on switch"
-            } else {
-                opt_ins::switch_label(false)
-            },
-        ));
+        header = header.child(badge(p, opt_ins::switch_label(v.reload_on_switch)));
         if v.enabled && matches!(mode, "strict" | "fast") {
             let alias = v.alias.clone();
             let selected = self
@@ -342,7 +335,7 @@ impl OxeArcadeView {
         section.child(controls)
     }
 
-    // Keep save and undo reachable even at the bottom of a long catalogue.
+    // Keep save and undo reachable even at the bottom of a long catalog.
     pub(super) fn draft_actions(&self, cx: &Cx) -> Option<Div> {
         let d = self.advertise.as_ref()?;
         let p = self.p;
@@ -376,7 +369,7 @@ impl OxeArcadeView {
                 .map(|_| {
                     col().child(title("Advertise to Clients")).child(
                         row()
-                            .child(warning("Could not load the catalogue."))
+                            .child(warning("Could not load the catalog."))
                             .child(key(p, "Retry", true, cx, |v, _, cx| v.refresh(cx))),
                     )
                 });
@@ -452,7 +445,7 @@ impl OxeArcadeView {
                         if m.advertised {
                             "✓ Advertised"
                         } else {
-                            "○ Hidden"
+                            "Show to clients"
                         },
                         m.advertised,
                         cx,
@@ -616,7 +609,7 @@ impl OxeArcadeView {
                                     },
                                 ))
                                 .child(label(format!("{}:1m", m.id), p.secondary))
-                                .child(badge(p, "Reloads model on switch")),
+                                .child(badge(p, opt_ins::switch_label(true))),
                         )
                         .child(explanation(p, *info));
                 }

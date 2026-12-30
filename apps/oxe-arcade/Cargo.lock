@@ -4548,6 +4548,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "oxe-control",
  "roxmltree 0.21.3",
  "rustix",

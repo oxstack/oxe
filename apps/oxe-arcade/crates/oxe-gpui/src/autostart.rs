@@ -2,7 +2,7 @@
 use crate::{Engine as OwnedChild, client::Result, terminal::resolve_sibling_oxe};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Command,
@@ -120,10 +120,7 @@ fn owned(path: &Path) -> Result<bool> {
                 && fs::read_to_string(path)?.lines().any(|s| {
                     matches!(
                         s,
-                        "<!-- Managed by OXE Arcade -->"
-                            | "# Managed by OXE Arcade"
-                            | "# Managed by oxe install.sh"
-                            | "<!-- Managed by oxe install.sh -->"
+                        "<!-- Managed by OXE Arcade -->" | "# Managed by OXE Arcade"
                     )
                 }) =>
         {
@@ -133,6 +130,74 @@ fn owned(path: &Path) -> Result<bool> {
         _ => Err(format!("Existing {} is managed outside Arcade", path.display()).into()),
     }
 }
+fn service_text(path: &Path) -> Option<String> {
+    const LIMIT: u64 = 64 << 10;
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= LIMIT).then_some(text)
+}
+
+fn installer_owned(text: &str) -> bool {
+    text.lines().any(|line| {
+        matches!(
+            line.trim(),
+            "# Managed by oxe install.sh" | "<!-- Managed by oxe install.sh -->"
+        )
+    })
+}
+
+pub fn installer_managed() -> bool {
+    Engine
+        .path()
+        .ok()
+        .and_then(|p| service_text(&p))
+        .is_some_and(|text| installer_owned(&text))
+}
+
+#[derive(Default)]
+pub struct EngineService {
+    pub listen: Option<SocketAddr>,
+    pub installer_managed: bool,
+}
+
+impl EngineService {
+    pub fn address_warning(&self, endpoint: &str) -> Option<String> {
+        let addr = crate::control::address(endpoint)?;
+        let listen = self.listen?;
+        (listen.port() != addr.port()).then(|| {
+            format!(
+                "Background service listens at {listen}. Arcade is set to port {}.",
+                addr.port()
+            )
+        })
+    }
+}
+
+pub fn engine_service() -> EngineService {
+    Engine
+        .path()
+        .ok()
+        .and_then(|p| service_text(&p))
+        .map_or_else(EngineService::default, |text| EngineService {
+            listen: listen_address(&text),
+            installer_managed: installer_owned(&text),
+        })
+}
+
+pub fn running() -> bool {
+    #[cfg(target_os = "macos")]
+    return Engine.enabled();
+    #[cfg(not(target_os = "macos"))]
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "oxe.service"])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 fn literal(path: &Path) -> Result<&str> {
     let s = path.to_str().ok_or("Path must be UTF-8")?;
     if !path.is_absolute() || s.chars().any(char::is_control) {
@@ -317,30 +382,41 @@ fn disable(path: &Path, stop: impl FnOnce() -> Result<()>) -> Result<()> {
     Ok(())
 }
 
-fn matches_address(text: &str, addr: SocketAddr) -> bool {
-    let default = addr == SocketAddr::from(([127, 0, 0, 1], 8090));
-    let compact = text.lines().map(str::trim).collect::<String>();
-    let router = format!(
-        "<string>serve</string><string>--allow-empty</string><string>--listen</string><string>{addr}</string></array>"
-    );
-    if compact.contains(&router) {
-        return true;
+fn listen_address(text: &str) -> Option<SocketAddr> {
+    let compact;
+    let args: Vec<&str> = if let Some(exec) = text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("ExecStart="))
+    {
+        exec.split_whitespace().collect()
+    } else {
+        compact = text.lines().map(str::trim).collect::<String>();
+        compact
+            .split_once("<key>ProgramArguments</key>")?
+            .1
+            .split_once("</array>")?
+            .0
+            .split("<string>")
+            .filter_map(|arg| arg.split_once("</string>").map(|(value, _)| value))
+            .collect()
+    };
+    let args = &args[args.iter().position(|arg| *arg == "serve")? + 1..];
+    match args.iter().position(|arg| *arg == "--listen") {
+        Some(i) => args.get(i + 1)?.trim_matches('"').parse().ok(),
+        None => Some(SocketAddr::from(([127, 0, 0, 1], 8090))),
     }
-    text.lines().any(|line| {
-        (line.starts_with("ExecStart=")
-            && (line.ends_with(&format!(" serve --allow-empty --listen {addr}"))
-                || (default && line.ends_with(" serve --allow-empty"))))
-            || (line.starts_with("<key>ProgramArguments</key>")
-                && (line.ends_with(&format!(
-                    "<string>--listen</string><string>{addr}</string></array>"
-                )) || (default && line.ends_with("<string>--allow-empty</string></array>"))))
-    })
+}
+
+fn matches_address(text: &str, addr: SocketAddr) -> bool {
+    listen_address(text) == Some(addr)
 }
 
 pub fn configured(addr: SocketAddr) -> bool {
     Engine.path().is_ok_and(|path| {
-        owned(&path).unwrap_or(false)
-            && fs::read_to_string(path).is_ok_and(|text| matches_address(&text, addr))
+        service_text(&path).is_some_and(|text| {
+            matches_address(&text, addr)
+                && (installer_owned(&text) || owned(&path).unwrap_or(false))
+        })
     })
 }
 
@@ -399,6 +475,9 @@ pub fn change_with_cancel(
         return Err("Cancelled while quitting.".into());
     }
     let path = item.path()?;
+    if item == Engine && service_text(&path).is_some_and(|text| installer_owned(&text)) {
+        return Err("The background engine is managed by the OXE installer.".into());
+    }
     if !enable && !owned(&path)? && item.enabled() {
         return Err("This login service is managed outside Arcade.".into());
     }

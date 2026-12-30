@@ -19,7 +19,7 @@ mod rendering {
         assert_eq!(latin_status(&Json::Null), None);
         assert_eq!(
             latin_status(&json!({"latin_vocab_only":{"qwen4":false,"nemo":true}})).unwrap(),
-            "English-only boost on server · Qwen4 Off · Nano On"
+            "English-only boost on server · Qwen4 Off · Mistral Nano On"
         );
         assert_eq!(hexagon_status(&Json::Null), None);
         assert_eq!(accelerator_status(&Json::Null), None);
@@ -286,6 +286,16 @@ mod alignment {
         assert!(!can_unload(
             &json!({"state":"Ready","active_model":"demo","queued_requests":1})
         ));
+        assert!(can_unload(&json!({
+            "state":"Empty",
+            "parked_workers":[{"model":"image"}],
+            "has_unloadable_workers":true
+        })));
+        assert!(!can_unload(&json!({
+            "state":"Busy",
+            "parked_workers":[{"model":"image"}],
+            "has_unloadable_workers":true
+        })));
     }
 
     #[test]
@@ -388,7 +398,7 @@ mod alignment {
         }
         assert_eq!(
             codex["mcp_servers"]["oxe"]["tool_timeout_sec"].as_integer(),
-            Some(900)
+            Some(1800)
         );
     }
 }

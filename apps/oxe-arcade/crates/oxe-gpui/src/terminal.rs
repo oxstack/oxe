@@ -8,10 +8,31 @@ fn executable(path: &Path) -> bool {
     path.metadata()
         .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
+pub fn shell_path() -> impl Iterator<Item = PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| {
+            dir.is_absolute()
+                && !(cfg!(target_os = "linux") && dir.ends_with("lib/oxe-arcade/usr/bin"))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+}
+
 pub fn on_path() -> bool {
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| dir.is_absolute() && executable(&dir.join("oxe")))
-    })
+    shell_path().any(|dir| executable(&dir.join("oxe")))
+}
+
+fn local_bin() -> Option<PathBuf> {
+    std::env::home_dir()
+        .map(|dir| dir.join(".local/bin/oxe"))
+        .filter(|path| executable(path))
+}
+
+pub fn agent_binary(resolved: &Path) -> Option<PathBuf> {
+    // Prefer a stable command for agent configs when an app bundle gets updated.
+    let public = local_bin();
+    public.or_else(|| (resolved.is_absolute() && executable(resolved)).then(|| resolved.to_owned()))
 }
 pub fn resolve_sibling_oxe() -> PathBuf {
     std::env::current_exe()
@@ -24,6 +45,7 @@ pub fn resolve_sibling_oxe() -> PathBuf {
                 .map(|d| d.join("oxe"))
                 .find(|p| executable(p))
         })
+        .or_else(local_bin)
         .unwrap_or_else(|| "oxe".into())
 }
 

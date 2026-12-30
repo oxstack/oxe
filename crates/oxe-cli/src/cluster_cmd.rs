@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     convert::Infallible,
     fs,
+    io::Read,
     net::SocketAddr,
     path::PathBuf,
     sync::{
@@ -41,7 +42,7 @@ oxe cluster join --master URL [--name NAME] (--advertise URL | --iroh) [--local 
   [--host HOST] [--master-host HOST] [--worker-key-file PATH] [--role worker] [--tags a,b]
   [--priority N] [--throughput N] [--lease-secs 30] [--heartbeat-secs 10] [--drain-timeout-secs 30]
 oxe cluster serve [--listen 127.0.0.1:8095] [--allow-remote] [--api-key-file PATH]
-  [--join-key-file PATH] [--local URL] [--shared-prefill auto|off]
+  [--join-key-file PATH] [--local URL] [--worker-key-file PATH] [--shared-prefill auto|off]
 Static commands accept --config PATH (default ~/.config/oxe/cluster.toml) and --nodes URL[=HOST],...
 For tunnels use --nodes http://127.0.0.1:18090=127.0.0.1:8090
 See docs/CLUSTER.md for node credentials and model sizing.";
@@ -211,10 +212,25 @@ impl Node {
 #[path = "cluster_join.rs"]
 mod agent;
 fn read_key(path: &str) -> Result<String, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("key file: {e}"))?;
+    read_key_file(path, false)
+}
+
+fn read_worker_key(path: &str) -> Result<String, String> {
+    read_key_file(path, true)
+}
+
+fn read_key_file(path: &str, skip_comments: bool) -> Result<String, String> {
+    const LIMIT: u64 = 64 << 10;
+    let mut text = String::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(LIMIT + 1).read_to_string(&mut text))
+        .map_err(|e| format!("key file: {e}"))?;
+    if text.len() as u64 > LIMIT {
+        return Err("oversized key file".into());
+    }
     text.lines()
         .map(str::trim)
-        .find(|k| !k.is_empty())
+        .find(|k| !k.is_empty() && !(skip_comments && k.starts_with('#')))
         .filter(|k| valid_key(k))
         .map(String::from)
         .ok_or("invalid key file".into())
@@ -266,6 +282,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut json = false;
     let mut address: SocketAddr = "127.0.0.1:8095".parse().unwrap();
     let mut key_file = None;
+    let mut worker_key_file = None;
     let mut shared = true;
     let mut remote = false;
     while let Some(a) = args.next() {
@@ -289,6 +306,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 address = value()?.parse().map_err(|_| "invalid listen address")?
             }
             "--local" if cmd == "serve" => local = Some(value()?.clone()),
+            "--worker-key-file" if cmd == "serve" => worker_key_file = Some(value()?.clone()),
             "--join-key-file" if cmd == "serve" => join_file = Some(value()?.clone()),
             "--master" if matches!(cmd, "status" | "plan") => master = Some(value()?.clone()),
             "--master-host" if matches!(cmd, "status" | "plan") => {
@@ -385,6 +403,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
             return Err("duplicate node name".into());
         }
     }
+    let worker_key = worker_key_file
+        .as_deref()
+        .map(|path| {
+            let uri = local.as_deref().and_then(|url| url.parse::<Uri>().ok());
+            if !uri.as_ref().and_then(Uri::host).is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }) {
+                return Err("--worker-key-file requires a loopback --local URL".into());
+            }
+            read_worker_key(path)
+        })
+        .transpose()?;
     if let Some(url) = local {
         if cfg
             .nodes
@@ -393,6 +427,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 NodeConfig {
                     url,
                     role: Some("master".into()),
+                    api_key: worker_key,
                     ..Default::default()
                 },
             )

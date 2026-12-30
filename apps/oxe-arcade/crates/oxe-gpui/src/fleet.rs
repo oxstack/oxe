@@ -148,6 +148,10 @@ fn command(dir: &Path, local: &str, worker: Option<(&str, &str)>) -> Result<Comm
         "--join-key-file",
     ])
     .arg(dir.join(KEY));
+    if let Some(path) = std::env::var_os("OXE_API_KEY_FILE").filter(|p| !p.is_empty()) {
+        cmd.arg("--worker-key-file")
+            .arg(std::path::absolute(path).map_err(|_| FILE_ERROR)?);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -264,6 +268,35 @@ mod tests {
         std::os::unix::fs::symlink(dir.join(API), &path).unwrap();
         assert!(keys(dir, Some(&imported)).is_err());
         assert!(read(&path).is_err());
+    }
+
+    #[test]
+    fn keyed_engine_is_passed_to_both_fleet_roles() {
+        const CHILD: &str = "ARCADE_FLEET_KEY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap()])
+                    .env(CHILD, "1")
+                    .env("OXE_API_KEY_FILE", file.path())
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = std::env::var_os("OXE_API_KEY_FILE").unwrap();
+        let master = format!("oxe://{}", "b".repeat(64));
+        for role in [None, Some((master.as_str(), ""))] {
+            let cmd = command(tmp.path(), "http://127.0.0.1:8090", role).unwrap();
+            let args: Vec<_> = cmd.get_args().collect();
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--worker-key-file" && w[1] == path)
+            );
+        }
     }
 
     #[test]

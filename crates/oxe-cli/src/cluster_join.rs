@@ -63,7 +63,7 @@ pub(super) async fn run(
             "--local" => local.url = v.clone(),
             "--advertise" => worker.url = v.clone(),
             "--host" => worker.host = Some(v.clone()),
-            "--worker-key-file" => worker.api_key = Some(read_key(v)?),
+            "--worker-key-file" => worker.api_key = Some(read_worker_key(v)?),
             "--name" => name = v.clone(),
             "--priority" => worker.priority = v.parse().map_err(|_| "invalid priority")?,
             "--throughput" => {

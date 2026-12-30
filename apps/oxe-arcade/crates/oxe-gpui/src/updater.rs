@@ -380,6 +380,12 @@ mod mac {
         if let Some(r) = latest(&releases, Release::image)
             && r.version.cmp_precedence(&current).is_gt()
         {
+            if let Err(e) = install_target() {
+                return Ok(Check {
+                    message: format!("OXE Arcade {} available. {e}", r.version),
+                    offer: None,
+                });
+            }
             return Ok(Check {
                 message: format!("OXE Arcade {} available", r.version),
                 offer: Some(Offer::Desktop(r)),
@@ -445,13 +451,25 @@ mod mac {
         renameat_with(CWD, a, CWD, b, RenameFlags::EXCHANGE)?;
         Ok(())
     }
-    pub fn install(r: Release) -> Result<String> {
+    fn install_target() -> Result<std::path::PathBuf> {
         let exe = std::env::current_exe()?;
         if !exe.ends_with("OXE Arcade.app/Contents/MacOS/OXE Arcade") || exe.starts_with("/Volumes")
         {
-            return Err("Install OXE Arcade in Applications first".into());
+            return Err("Install OXE Arcade in Applications first.".into());
         }
         let app = exe.ancestors().nth(3).ok_or("Missing app bundle")?;
+        let parent = app.parent().ok_or("Missing install directory")?;
+        use rustix::fs::{Access, access};
+        access(parent, Access::WRITE_OK | Access::EXEC_OK)
+            .map_err(|_| "Arcade needs a writable install directory to update.")?;
+        access(app, Access::WRITE_OK)
+            .map_err(|_| "Arcade needs a writable app bundle to update.")?;
+        Ok(app.to_owned())
+    }
+
+    pub fn install(r: Release) -> Result<String> {
+        let target = install_target()?;
+        let app = target.as_path();
         let team = identity(app)?;
         let work = tempfile::tempdir()?;
         let image = r.image();

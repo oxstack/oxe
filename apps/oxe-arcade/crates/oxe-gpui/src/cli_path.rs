@@ -56,7 +56,7 @@ fn status_for(home: &Path, exe: &Path, on_path: bool, manage_profiles: bool) -> 
     if !managed(&home.join(".local/bin/oxe"), exe) {
         return Status::NotInstalled;
     }
-    if !manage_profiles || path_integrated(home, on_path) {
+    if on_path || (manage_profiles && path_integrated(home, false)) {
         Status::Installed
     } else {
         Status::LinkedNeedsPath
@@ -70,8 +70,7 @@ pub fn status() -> Status {
     let Ok(exe) = std::env::current_exe() else {
         return Status::NotInstalled;
     };
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let on_path = std::env::split_paths(&path).any(|p| p == dir.join(".local/bin"));
+    let on_path = crate::terminal::shell_path().any(|p| p == dir.join(".local/bin"));
     status_for(
         &dir,
         &exe.with_file_name("oxe"),
@@ -382,7 +381,10 @@ mod tests {
         configure_with(home, &exe, true, true, true, true).unwrap();
         assert_eq!(status_for(home, &exe, true, true), Status::Installed);
         assert_eq!(status_for(home, &exe, false, true), Status::LinkedNeedsPath);
-        assert_eq!(status_for(home, &exe, false, false), Status::Installed);
+        assert_eq!(
+            status_for(home, &exe, false, false),
+            Status::LinkedNeedsPath
+        );
 
         // Completing install writes shell PATH block into .zprofile (and existing .bash_profile).
         fs::write(home.join(".bash_profile"), "export B=1\n").unwrap();
