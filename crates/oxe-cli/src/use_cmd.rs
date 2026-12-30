@@ -58,9 +58,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .timeout_global(Some(Duration::from_secs(3)))
         .build()
         .new_agent();
-    let mut response = agent.get(format!("http://{addr}/v1/models")).call().map_err(|_| {
-        format!("cannot list local models at {addr}. Start `oxe serve` on a keyless loopback listener or check --endpoint")
-    })?;
+    let mut response = oxe_control::local_get(&agent, &format!("http://{addr}/v1/models"))?
+        .call()
+        .map_err(|e| {
+            format!("cannot list models at {addr}: {e}. Start `oxe serve` or check --endpoint.")
+        })?;
     oxe_control::check_response(&mut response)?;
     let body = response
         .body_mut()

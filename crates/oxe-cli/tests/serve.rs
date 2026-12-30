@@ -1001,6 +1001,47 @@ fn authentication_precedes_body_and_child_launch() {
 }
 
 #[test]
+fn keyed_loopback_clients_use_shared_endpoint_and_bearer() {
+    let f = Fixture::new(&[("tiny", "")]);
+    let key = f.root.join("keys");
+    std::fs::write(&key, "local-only\n").unwrap();
+    let mut serve = f.command();
+    serve.env("OXE_API_KEY_FILE", &key);
+    let _serve = f.start_command(serve);
+    let endpoint = format!("http://127.0.0.1:{}", f.listen);
+    let settings = f.root.join(".config/oxe");
+    std::fs::create_dir_all(&settings).unwrap();
+    std::fs::write(
+        settings.join("arcade.json"),
+        json!({"endpoint":endpoint}).to_string(),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        let out = Command::new(OXE)
+            .env_clear()
+            .env("HOME", &f.root)
+            .env("OXE_API_KEY_FILE", &key)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(cli(&["status", "--json"]).contains("parked_workers"));
+    assert!(cli(&["decisions", "--json"]).contains("decisions"));
+    assert!(cli(&["use", "--list"]).contains("tiny"));
+    std::fs::copy(&f.config, settings.join("models.toml")).unwrap();
+    let doctor: Value = serde_json::from_str(&cli(&["doctor", "--json"])).unwrap();
+    assert_eq!(doctor["health"], true);
+    assert_eq!(doctor["models"][0]["id"], "tiny");
+    cli(&["setup", "codex", "--apply", "--model", "tiny"]);
+    let bin = f.root.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(OXE, bin.join("oxe")).unwrap();
+    cli(&["setup", "codex", "--check", "--live"]);
+}
+
+#[test]
 fn keyless_loopback_checks_host_and_bound_port() {
     let fixture = Fixture::new(&[("tiny", "")]);
     let _serve = fixture.start();
@@ -1823,6 +1864,10 @@ fn image_quality_changes_only_the_base_route() {
         .unwrap();
         let _serve = f.start();
         let catalog = read_local(f.listen, "/v1/models");
+        assert_eq!(
+            catalog["data"][0]["capabilities"]["step_defaults"],
+            json!({"strict":4,"fast":4,"turbo":3})
+        );
         for (id, mode) in [
             ("art", if fast { "fast" } else { "strict" }),
             ("art:strict", "strict"),
@@ -1849,6 +1894,30 @@ fn image_quality_changes_only_the_base_route() {
             assert_eq!(body["model"], id, "{body}");
             assert_eq!(body["size"], "16:9");
         }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let status = read_local(f.listen, "/_control/v1/status");
+            if status["has_unloadable_workers"] == true {
+                assert_eq!(status["state"], "Empty");
+                assert_eq!(
+                    status["parked_workers"],
+                    json!([{"model":"art","kind":"image"}])
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "{status}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let unloaded = agent()
+            .post(format!("http://127.0.0.1:{}/_control/v1/unload", f.listen))
+            .send_empty()
+            .unwrap()
+            .body_mut()
+            .read_to_string()
+            .unwrap();
+        let unloaded: Value = serde_json::from_str(&unloaded).unwrap();
+        assert_eq!(unloaded["unloaded"], "art");
+        assert_eq!(unloaded["status"]["has_unloadable_workers"], false);
         let (args, _, _, _): (Vec<String>, Option<String>, Option<String>, Option<String>) =
             serde_json::from_slice(&std::fs::read(f.marker("art", ".args")).unwrap()).unwrap();
         assert_eq!(args.iter().any(|a| a == "--image-strict-default"), !fast);
@@ -2018,6 +2087,19 @@ fn advertise_transaction_sisters_and_hidden_routes() {
         let bad = json!({"revision":rev,"models":[edit]});
         assert_eq!(put_editor(port, &bad).0, 400, "{bad}");
     }
+    for id in ["tiny:strict", "other:strict"] {
+        for context in [4096, 8192] {
+            let patch = json!({"revision":rev,"models":[{"id":"tiny",
+                "turbo":{"enabled":true,"alias":id,"context_window":context}}]});
+            let (code, body) = put_editor(port, &patch);
+            assert_eq!(code, 400, "{body}");
+            assert!(
+                body.as_str()
+                    .is_some_and(|message| message.contains("reserved for Exact")),
+                "{body}"
+            );
+        }
+    }
     assert_eq!(std::fs::read(&f.config).unwrap(), file);
     let body = json!({"revision":rev,"recommended_client_model":"quick","models":[
         {"id":"tiny","fast":{"enabled":true,"context_window":8192,"alias":"quick"},
@@ -2051,6 +2133,27 @@ fn advertise_transaction_sisters_and_hidden_routes() {
     assert!(exited(pid));
     assert_eq!(chat(port, "tiny").0, 200);
     assert_ne!(pid, f.pid("tiny").unwrap());
+}
+
+#[test]
+fn renamed_exact_route_is_recommended_before_and_after_load() {
+    let f = Fixture::new(&[("tiny", "")]);
+    let mut cfg = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&f.config)
+        .unwrap();
+    writeln!(cfg, "[models.tiny.strict]\nalias='exact'").unwrap();
+    let _serve = f.start();
+    for _ in 0..2 {
+        let catalog = read_local(f.listen, "/v1/models");
+        assert_eq!(catalog["recommended"], "exact");
+        assert!(catalog["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == "exact" && row["mode"] == "strict"));
+        assert_eq!(chat(f.listen, "tiny:strict").0, 200);
+    }
 }
 
 #[test]

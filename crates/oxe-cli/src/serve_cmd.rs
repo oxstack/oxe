@@ -92,7 +92,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let mut index = 0;
     while matches!(
         args.get(index).map(String::as_str),
-        Some("--listen" | "--api-key-file")
+        Some("--listen" | "--endpoint" | "--base-url" | "--api-key-file")
     ) {
         index += 2;
     }
@@ -108,10 +108,19 @@ pub fn image(args: &[String]) -> Result<(), String> {
     let mut size = None;
     let mut output = None;
     let mut options = json!({});
-    let usage =
-        "usage: oxe image inspect PATH_OR_REPO [--json]\n       oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]\n       oxe image [--api-key-file PATH] [--listen HOST:PORT] [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT.png [SIZE] [--image FILE]... [--magic-prompt off|auto|on] [--mask PNG] [--progress] [--preview FILE.png]\n       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]";
+    let usage = "usage: oxe image inspect PATH_OR_REPO [--json]
+       oxe image add PATH_OR_REPO [--alias NAME] [--config PATH] [--dry-run]
+       oxe image [--endpoint URL | --listen HOST:PORT] [--api-key-file PATH]
+         [generate|edit] MODEL (PROMPT | --caption-file FILE) OUTPUT [SIZE]
+         [--image FILE]... [--mask PNG] [--mask-mode alpha|luma]
+         [--quality auto|low|medium|standard|high|hd] [--steps N]
+         [--output-format png|jpeg] [--magic-prompt off|auto|on] [--progress] [--preview FILE.png]
+       oxe image prompt MODEL --prompt TEXT [--size SIZE] [--image FILE] [--json]
+
+An explicit --steps takes precedence over --quality. Ideogram Turbo defaults to 6 steps.
+Masked edits require PNG output.";
     let mut api_key_file: Option<String> = None;
-    let mut listen = "127.0.0.1:8090".to_string();
+    let mut endpoint = None;
     let mut images = Vec::new();
     let mut remaining = 20u64 << 20;
     let mut pos: Vec<&str> = Vec::new();
@@ -176,6 +185,19 @@ pub fn image(args: &[String]) -> Result<(), String> {
                     }
                 }
             }
+            flag @ ("--quality" | "--mask-mode" | "--output-format") if !preview => {
+                i += 1;
+                let val = args.get(i).ok_or(usage)?.as_str();
+                let choices: &[&str] = match flag {
+                    "--quality" => &["auto", "low", "medium", "standard", "high", "hd"],
+                    "--mask-mode" => &["alpha", "luma"],
+                    _ => &["png", "jpeg"],
+                };
+                if !choices.contains(&val) {
+                    return Err(format!("{flag} expects {}", choices.join("|")));
+                }
+                options[flag[2..].replace('-', "_")] = json!(val);
+            }
             flag @ ("--image" | "--mask") => {
                 use base64::{engine::general_purpose::STANDARD, Engine};
                 use std::io::Read;
@@ -184,7 +206,7 @@ pub fn image(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| format!("{flag} requires a file"))?;
                 if flag == "--mask" && (preview || options.get("mask").is_some()) {
-                    return Err("supply one alpha mask for an image edit".into());
+                    return Err("supply one mask for an image edit".into());
                 }
                 if flag == "--image" && images.len() == 4 {
                     return Err("at most four references".into());
@@ -209,12 +231,18 @@ pub fn image(args: &[String]) -> Result<(), String> {
                 };
                 api_key_file = Some(path.clone());
             }
-            "--listen" => {
+            flag @ ("--listen" | "--endpoint" | "--base-url") => {
                 i += 1;
-                let Some(addr) = args.get(i) else {
-                    return Err(format!("--listen requires HOST:PORT\n{usage}"));
-                };
-                listen = addr.clone();
+                let addr = args.get(i).ok_or(usage)?;
+                if endpoint.is_some() {
+                    return Err("specify the image endpoint once".into());
+                }
+                endpoint = Some(if flag == "--listen" {
+                    format!("http://{addr}")
+                } else {
+                    let base = addr.trim_end_matches('/');
+                    base.strip_suffix("/v1").unwrap_or(base).to_owned()
+                });
             }
             arg if arg.starts_with('-') => return Err(format!("unknown flag {arg}\n{usage}")),
             arg => pos.push(arg),
@@ -243,13 +271,49 @@ pub fn image(args: &[String]) -> Result<(), String> {
     {
         return Err(usage.into());
     }
-    if options.get("mask").is_some() && images.is_empty() {
+    let has_mask = options.get("mask").is_some();
+    if has_mask && images.is_empty() {
         return Err("--mask needs an --image canvas".into());
     }
-    if preview_path.is_some() && preview_path == output {
-        return Err("choose distinct preview and final PNG paths".into());
+    if !has_mask && options.get("mask_mode").is_some() {
+        return Err("--mask-mode requires --mask".into());
     }
-    let keys = client_auth::load_keys(api_key_file, "oxe image")?;
+    if preview_path.is_some() && preview_path == output {
+        return Err("choose distinct preview and final image paths".into());
+    }
+    let mut jpeg = false;
+    if let Some(path) = output {
+        let format = image_output_format(path, options["output_format"].as_str(), has_mask)?;
+        jpeg = format == "jpeg";
+        options["output_format"] = json!(format);
+    }
+    let endpoint = endpoint.unwrap_or_else(|| {
+        crate::preferences::load()
+            .unwrap_or_default()
+            .local_endpoint()
+    });
+    let uri = endpoint
+        .parse::<ureq::http::Uri>()
+        .map_err(|_| "invalid image endpoint")?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.authority().is_none_or(|a| a.as_str().contains('@'))
+        || uri.path() != "/"
+        || uri.query().is_some()
+    {
+        return Err("image endpoint must be an HTTP or HTTPS origin".into());
+    }
+    let auth = if api_key_file.is_some() {
+        client_auth::load_keys(api_key_file, "oxe image")?
+            .first()
+            .map(|key| {
+                std::str::from_utf8(key)
+                    .map(|token| format!("Bearer {token}"))
+                    .map_err(|_| "api key must be valid UTF-8")
+            })
+            .transpose()?
+    } else {
+        oxe_control::local_auth(&endpoint).map_err(|e| e.to_string())?
+    };
     let mut body = options;
     body["model"] = json!(model);
     body["prompt"] = json!(prompt);
@@ -274,12 +338,10 @@ pub fn image(args: &[String]) -> Result<(), String> {
         (true, _) => "prompt",
         _ => route,
     };
-    let url = format!("http://{listen}/v1/images/{route}");
+    let url = format!("{endpoint}/v1/images/{route}");
     let mut req = agent.post(&url).header("Content-Type", "application/json");
-    if let Some(key) = keys.first() {
-        let token =
-            std::str::from_utf8(key).map_err(|_| "api key must be valid UTF-8".to_string())?;
-        req = req.header("Authorization", format!("Bearer {token}"));
+    if let Some(auth) = auth {
+        req = req.header("Authorization", auth);
     }
     let mut response = req
         .send(body.to_string().as_bytes())
@@ -345,13 +407,10 @@ pub fn image(args: &[String]) -> Result<(), String> {
                 }
                 Some("image_generation.completed" | "image_edit.completed") => {
                     use base64::{engine::general_purpose::STANDARD, Engine};
-                    let png = STANDARD
+                    let bytes = STANDARD
                         .decode(event["b64_json"].as_str().ok_or("missing image")?)
                         .map_err(|_| "invalid image")?;
-                    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-                        return Err("invalid image".into());
-                    }
-                    return std::fs::write(output.ok_or(usage)?, png).map_err(|e| e.to_string());
+                    return save_image(output.ok_or(usage)?, &bytes, jpeg);
                 }
                 Some("error") => {
                     return Err(event["error"]["message"]
@@ -384,8 +443,45 @@ pub fn image(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let png = image_flow::images::first_png(&bytes)?;
-    std::fs::write(output.ok_or(usage)?, png).map_err(|e| e.to_string())
+    let image = image_flow::images::first_image(&bytes)?;
+    save_image(output.ok_or(usage)?, &image, jpeg)
+}
+
+fn image_output_format(
+    path: &str,
+    requested: Option<&str>,
+    has_mask: bool,
+) -> Result<&'static str, String> {
+    let extension = Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase);
+    let implied = match extension.as_deref() {
+        Some("jpg" | "jpeg") => Some("jpeg"),
+        Some("png") => Some("png"),
+        _ => None,
+    };
+    let jpeg = requested.or(implied) == Some("jpeg");
+    if jpeg && has_mask {
+        return Err("masked edits require PNG output to preserve protected pixels".into());
+    }
+    let format = if jpeg { "jpeg" } else { "png" };
+    if implied.is_some_and(|ext| ext != format) {
+        return Err("choose an output filename extension matching --output-format".into());
+    }
+    Ok(format)
+}
+
+fn save_image(path: &str, bytes: &[u8], jpeg: bool) -> Result<(), String> {
+    let signature: &[u8] = if jpeg {
+        b"\xff\xd8\xff"
+    } else {
+        b"\x89PNG\r\n\x1a\n"
+    };
+    if !bytes.starts_with(signature) {
+        return Err("image response does not match the requested output format".into());
+    }
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
 pub fn run(args: &[String]) -> ! {
@@ -573,7 +669,9 @@ pub fn temporary(
     listener: TcpListener,
     chat: impl FnOnce() -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    let host = Arc::new(Host::new(cfg)?);
+    let mut host = Host::new(cfg)?;
+    host.direct = true;
+    let host = Arc::new(host);
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2670,6 +2768,7 @@ struct Host {
     image_active: Mutex<Option<String>>,
     editable_images: BTreeSet<String>,
     declarative_images: BTreeSet<String>,
+    image_capabilities: BTreeMap<String, Value>,
     audio_active: Mutex<Option<String>>,
     audio_companions: BTreeMap<String, Arc<server::realtime::Companion>>,
     companion_ttl: Duration,
@@ -2902,9 +3001,11 @@ impl Host {
                 ignored.join(", ")
             );
         }
+        cfg.validate_aliases()?;
         let mut editable_images = BTreeSet::new();
         let mut declarative_images = BTreeSet::new();
         let mut image_bytes = BTreeMap::new();
+        let mut image_capabilities = BTreeMap::new();
         for (id, model) in &mut cfg.models {
             if !model.advertised {
                 continue;
@@ -2912,6 +3013,7 @@ impl Host {
             if model.image() {
                 let manifest = image_flow::images::Manifest::open(&model.model)?;
                 image_bytes.insert(id.clone(), manifest.required()?);
+                image_capabilities.insert(id.clone(), image_flow::images::capabilities(&manifest));
                 if matches!(manifest, image_flow::images::Manifest::Ideogram { .. }) {
                     editable_images.insert(id.clone());
                 }
@@ -2964,9 +3066,16 @@ impl Host {
         for route in &public {
             let m = &cfg.models[&route.child];
             if route.mode == "strict" && !m.image() && m.audio_kind().is_none() {
-                routes
-                    .entry(format!("{}:strict", route.base))
-                    .or_insert_with(|| (route.child.clone(), "strict"));
+                let alias = format!("{}:strict", route.base);
+                let target = (route.child.clone(), "strict");
+                if routes
+                    .insert(alias.clone(), target.clone())
+                    .is_some_and(|prior| prior != target)
+                {
+                    return Err(format!(
+                        "Route {alias:?} is reserved for Exact. Choose a different alias."
+                    ));
+                }
             }
         }
         for (id, route) in launches {
@@ -3026,6 +3135,7 @@ impl Host {
             image_active: Mutex::default(),
             editable_images,
             declarative_images,
+            image_capabilities,
             idle_image: Mutex::default(),
             closing: AtomicBool::new(false),
             turn: tokio::sync::Mutex::default(),
@@ -3356,10 +3466,7 @@ impl Host {
             if model.image() {
                 let edit = self.editable_images.contains(&r.base);
                 entry["supports_edit"] = json!(edit);
-                entry["capabilities"] = image_flow::images::capabilities(
-                    edit,
-                    self.declarative_images.contains(&r.base),
-                );
+                entry["capabilities"] = self.image_capabilities[&r.base].clone();
                 entry["capabilities"]["magic_prompt_ready"] =
                     json!(edit && image_prompt::ready(self));
             }
@@ -4067,10 +4174,10 @@ impl Host {
             audio_resident = false;
         }
         let mut idle = self.idle_image.lock().unwrap_or_else(|e| e.into_inner());
-        if idle
+        let image_evicted = idle
             .as_mut()
-            .is_some_and(|image| self.reusable_image(image, 0).is_none())
-        {
+            .is_some_and(|image| self.reusable_image(image, 0).is_none());
+        if image_evicted {
             if let Err(e) = idle.take().unwrap().child.finish_transient() {
                 eprintln!("oxe serve: idle image shutdown: {e}");
             }
@@ -4092,6 +4199,9 @@ impl Host {
                 return TickOutcome::Ready;
             }
             self.ticker.store(false, Ordering::SeqCst);
+            drop(lifecycle);
+            drop(idle);
+            self.jobs.notify(Event::Status);
             return TickOutcome::Stop;
         }
         let before = status.state;
@@ -4149,7 +4259,8 @@ impl Host {
             TickOutcome::Transitioning
         };
         drop(lifecycle);
-        if changed {
+        drop(idle);
+        if changed || image_evicted || matches!(outcome, TickOutcome::Stop) {
             self.jobs.notify(Event::Status);
         }
         outcome
@@ -4226,6 +4337,11 @@ impl Host {
     }
 
     fn unload_idle(&self) -> io::Result<(Option<String>, Value)> {
+        let audio = self
+            .audio_companions
+            .iter()
+            .find(|(_, companion)| companion.resident())
+            .map(|(id, _)| id.clone());
         self.pressure_audio();
         let image = self.evict_image()?;
         let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
@@ -4249,7 +4365,7 @@ impl Host {
         lifecycle.unload(Instant::now())?;
         self.wait_stopped(&mut lifecycle)?;
         let status = self.refresh_status(&lifecycle, Some(Self::empty_status()));
-        Ok((model.or(image), status))
+        Ok((model.or(image).or(audio), status))
     }
 
     fn wait_stopped(&self, lifecycle: &mut Lifecycle) -> io::Result<()> {
@@ -4775,6 +4891,18 @@ mod tests {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
+    #[test]
+    fn cli_image_output_format_supports_jpg_and_protects_masks() {
+        use super::image_output_format;
+        for file in ["draft.jpg", "draft.jpeg", "draft.JPG"] {
+            assert_eq!(image_output_format(file, None, false), Ok("jpeg"));
+            assert!(image_output_format(file, None, true).is_err());
+            assert!(image_output_format(file, Some("png"), false).is_err());
+        }
+        assert!(image_output_format("draft.png", Some("jpeg"), false).is_err());
+        assert_eq!(image_output_format("edit.png", None, true), Ok("png"));
+    }
+
     #[tokio::test]
     async fn failed_child_poll_preserves_previous_cursor() {
         use super::*;
@@ -5029,6 +5157,50 @@ mod tests {
         assert_eq!(request["size"], "16:9");
         assert_eq!(request["oxe_progress"], true);
         assert_eq!(std::fs::read(output).unwrap(), b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn image_cli_writes_jpeg_from_json_and_stream_completion() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        let encoded = STANDARD.encode(jpeg);
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content_type, reply) in [
+            (
+                "out.jpg",
+                "application/json",
+                serde_json::json!({"data":[{"b64_json":encoded}]}).to_string(),
+            ),
+            (
+                "out.jpeg",
+                "text/event-stream",
+                format!(
+                    "data: {}\n\n",
+                    serde_json::json!({"type":"image_generation.completed", "b64_json":encoded}),
+                ),
+            ),
+        ] {
+            let output = dir.path().join(name);
+            let (addr, worker) = image_endpoint("200 OK", content_type, reply);
+            super::image(&[
+                "--endpoint".into(),
+                format!("http://{addr}/v1"),
+                "generate".into(),
+                "art:turbo".into(),
+                "poster".into(),
+                output.to_string_lossy().into_owned(),
+                "--quality".into(),
+                "medium".into(),
+                "--steps".into(),
+                "7".into(),
+            ])
+            .unwrap();
+            let body = worker.join().unwrap();
+            assert_eq!(body["quality"], "medium");
+            assert_eq!(body["steps"], 7);
+            assert_eq!(body["output_format"], "jpeg");
+            assert_eq!(std::fs::read(output).unwrap(), jpeg);
+        }
     }
 
     #[test]

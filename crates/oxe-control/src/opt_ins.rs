@@ -53,7 +53,7 @@ pub const IMAGE_MODES: &[Descriptor] = &[
     option!(
         "strict",
         "Exact",
-        "Draws with the full set of steps.",
+        "Draws with the full set of steps at reference precision.",
         "Keeps more fine detail.",
         "Takes longer to finish.",
         ":strict"
@@ -61,7 +61,7 @@ pub const IMAGE_MODES: &[Descriptor] = &[
     option!(
         "fast",
         "Fast",
-        "Uses speed shortcuts for everyday images.",
+        "Uses faster 8-bit math on supported hardware and 8 steps for 512×512 Ideogram generations.",
         "See results sooner.",
         "Small details may change.",
         ":fast"
@@ -69,7 +69,7 @@ pub const IMAGE_MODES: &[Descriptor] = &[
     option!(
         "turbo",
         "Turbo",
-        "Prioritizes speed for drafts.",
+        "Uses 6 steps for Ideogram and 3 for Klein by default.",
         "Try more ideas in less time.",
         "Textures and lettering may lose detail.",
         ":turbo"

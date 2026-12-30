@@ -1229,30 +1229,28 @@ impl Job {
         if let Some(steps) = self.steps {
             return steps;
         }
-        if mode != "strict" && matches!(manifest, Manifest::Ideogram { .. }) {
-            match self.quality.as_deref() {
-                Some("low") => return 6,
-                Some("medium" | "standard") => return 8,
-                Some("high" | "hd") => return 12,
-                _ => {}
-            }
-        }
+        let size = (self.width, self.height);
         match manifest {
-            Manifest::Klein { .. } if mode == "turbo" => 3,
-            Manifest::Klein { .. } => 4,
+            Manifest::Klein { .. } => geometry::KLEIN_STEPS.for_mode(mode),
             Manifest::Schnell { .. } | Manifest::ZImageTurbo { .. } | Manifest::Dev { .. } => {
                 manifest.pipeline().unwrap().steps()
             }
-            Manifest::Ideogram { .. }
-                if self.refs.is_empty() && (self.width, self.height) == (512, 512) =>
-            {
-                match mode {
-                    "fast" => 8,
-                    "turbo" => 6,
-                    _ => 12,
+            Manifest::Ideogram { .. } => {
+                if mode != "strict" {
+                    if let Some((_, steps)) = geometry::IDEOGRAM_QUALITY_STEPS
+                        .iter()
+                        .find(|(quality, _)| Some(*quality) == self.quality.as_deref())
+                    {
+                        return *steps;
+                    }
                 }
+                if mode == "fast" && self.refs.is_empty() && size == geometry::IDEOGRAM_FAST_SIZE {
+                    return geometry::IDEOGRAM_FAST_STEPS;
+                }
+                geometry::IDEOGRAM_STEPS.for_mode(mode)
             }
-            _ => 12,
+            #[cfg(debug_assertions)]
+            Manifest::Test => 12,
         }
     }
 
@@ -2430,6 +2428,14 @@ impl Job {
 }
 
 pub fn first_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let png = first_image(bytes)?;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("invalid PNG response".into());
+    }
+    Ok(png)
+}
+
+pub fn first_image(bytes: &[u8]) -> Result<Vec<u8>> {
     // Borrow unescaped base64 directly from the wire. Skip metadata
     // without constructing a second owned JSON tree.
     #[derive(Deserialize)]
@@ -2444,17 +2450,13 @@ pub fn first_png(bytes: &[u8]) -> Result<Vec<u8>> {
     }
     let result: Response<'_> =
         serde_json::from_slice(bytes).map_err(|_| "invalid image response")?;
-    let png = file(
+    file(
         result
             .data
             .first()
             .and_then(|e| e.b64_json.as_deref())
             .ok_or("missing image")?,
-    )?;
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("invalid PNG response".into());
-    }
-    Ok(png)
+    )
 }
 #[test]
 fn snapback_mask_is_absolute() {
@@ -2548,15 +2550,45 @@ fn ideogram_generation_schedules_are_scoped() {
     assert!(job.validate(&manifest, "strict").is_err());
     assert_eq!(job.sample_steps(&manifest, "fast"), 7);
     job.steps = None;
-    job.quality = None;
-    job.refs.push(Reference {
-        bytes: vec![],
-        geometry: ReferenceGeometry::new((512, 512)).unwrap(),
-    });
-    assert_eq!(job.sample_steps(&manifest, "turbo"), 12);
-    job.refs.clear();
-    job.width = 1024;
-    assert_eq!(job.sample_steps(&manifest, "fast"), 12);
+    for (size, edit, fast) in [
+        ((512, 512), false, 8),
+        ((1024, 768), false, 12),
+        ((512, 512), true, 12),
+        ((1280, 720), true, 12),
+    ] {
+        (job.width, job.height) = size;
+        job.refs.clear();
+        if edit {
+            job.refs.push(Reference {
+                bytes: vec![],
+                geometry: ReferenceGeometry::new((size.0 as u32, size.1 as u32)).unwrap(),
+            });
+        }
+        for quality in [None, Some("auto")] {
+            job.quality = quality.map(str::to_owned);
+            assert_eq!(job.sample_steps(&manifest, "turbo"), 6);
+            assert_eq!(job.sample_steps(&manifest, "fast"), fast);
+            assert_eq!(job.sample_steps(&manifest, "strict"), 12);
+        }
+        job.quality = Some("high".into());
+        assert_eq!(job.sample_steps(&manifest, "turbo"), 12);
+        job.steps = Some(7);
+        assert_eq!(job.sample_steps(&manifest, "turbo"), 7);
+        job.steps = None;
+    }
+    let caps = capabilities(&manifest);
+    assert_eq!(
+        caps["step_defaults"],
+        json!({"strict":12,"fast":12,"turbo":6})
+    );
+    assert_eq!(
+        caps["step_overrides"],
+        json!([{"mode":"fast","operation":"generation","size":"512x512","steps":8}])
+    );
+    assert_eq!(
+        caps["quality_steps"],
+        json!({"low":6,"medium":8,"standard":8,"high":12,"hd":12})
+    );
 }
 
 #[test]
@@ -2645,6 +2677,10 @@ fn klein_manifest_defaults_and_opt_out() {
     assert_eq!(job.sample_steps(&m, "turbo"), 3);
     assert_eq!(job.sample_steps(&m, "fast"), 4);
     assert_eq!(job.sample_steps(&m, "strict"), 4);
+    assert_eq!(
+        capabilities(&m)["step_defaults"],
+        json!({"strict":4,"fast":4,"turbo":3})
+    );
 }
 
 fn profile_time(stage: &str, start: std::time::Instant) {

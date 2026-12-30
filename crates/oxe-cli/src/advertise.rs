@@ -443,10 +443,15 @@ fn save(live: &LiveHost, patch: AdvertisePatch) -> Response<ServeBody> {
         (h.cfg.path.clone(), h.fair_ms)
     };
     let mut prepared = None;
+    let mut alias_error = None;
     let expected = patch.revision.clone();
     let result = models_cmd::update_revision(&path, Some(&expected), |cfg| {
         edit(cfg, patch)?;
-        // Validate collisions and admission before publishing the new inode.
+        if let Err(error) = cfg.validate_aliases() {
+            alias_error = Some(error.clone());
+            return Err(error);
+        }
+        // Validate admission before publishing the new inode.
         let checked = Config::parse(&path, &cfg.to_toml())?;
         prepared = Some(Host::with_quantum(checked, fair)?);
         Ok(())
@@ -455,7 +460,9 @@ fn save(live: &LiveHost, patch: AdvertisePatch) -> Response<ServeBody> {
         Err(e) if e == models_cmd::STALE => error_body(StatusCode::CONFLICT, models_cmd::STALE),
         Err(_) => error_body(
             StatusCode::BAD_REQUEST,
-            "invalid catalogue edit, unsupported profile or conflicting alias",
+            alias_error
+                .as_deref()
+                .unwrap_or("Invalid catalogue edit. Check the selected profiles and aliases."),
         ),
         Ok(_) => reload_host(live, prepared.expect("validated catalogue"), true),
     }

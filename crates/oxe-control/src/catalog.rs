@@ -15,8 +15,7 @@ impl ModelRoute<'_> {
     }
 
     pub fn playground_text(&self) -> bool {
-        self.selectable_text()
-            || (!self.base_id.is_empty() && self.kind == "text" && self.mode == "turbo")
+        self.explicit_text()
     }
     /// Text routes eligible for automatic selection by coding agents.
     pub fn selectable_text(&self) -> bool {
@@ -41,6 +40,7 @@ fn explicit_text_accepts_all_known_text_modes() {
     for mode in ["strict", "fast", "turbo", "1m"] {
         route.mode = mode;
         assert!(route.explicit_text());
+        assert!(route.playground_text());
         assert_eq!(route.selectable_text(), matches!(mode, "strict" | "fast"));
     }
     route.mode = "other";

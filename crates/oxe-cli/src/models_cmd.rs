@@ -440,32 +440,42 @@ impl Config {
                 },
             );
         }
-        let mut seen_aliases = std::collections::BTreeSet::new();
-        for (id, model) in &cfg.models {
+        cfg.validate_aliases()?;
+        Ok(cfg)
+    }
+
+    pub(crate) fn validate_aliases(&self) -> Result<(), String> {
+        use oxe_control::advertise::validate_strict_alias;
+        let reserved: BTreeMap<_, _> = self
+            .models
+            .iter()
+            .filter(|(_, model)| model.audio_kind().is_none())
+            .map(|(id, _)| (format!("{id}:strict"), id.as_str()))
+            .collect();
+        let mut seen_aliases = BTreeMap::new();
+        for (id, model) in &self.models {
+            validate_strict_alias(id, id, "base", &reserved)?;
+            let mut routes = model.routes(id);
             if model.long_ctx_1m {
-                let alias = format!("{id}:1m");
-                if cfg.models.contains_key(&alias) || !seen_aliases.insert(alias.clone()) {
-                    return Err(format!(
-                        "models.{id}: {alias} collides with another model id"
-                    ));
-                }
+                routes.push((format!("{id}:1m"), "1m"));
             }
-            for (index, (alias, mode)) in model.routes(id).into_iter().enumerate() {
-                if alias == *id && (mode == "strict" || (model.image() && index == 0)) {
-                    continue;
+            for (alias, mode) in routes {
+                validate_strict_alias(&alias, id, mode, &reserved)?;
+                if alias.len() > 128 {
+                    return Err(format!("Model {id:?} {mode} alias {alias:?} is too long. Choose an alias of up to 128 characters."));
                 }
-                if alias.len() > 128
-                    || cfg.models.contains_key(&alias)
-                    || !seen_aliases.insert(alias.clone())
-                {
-                    return Err(format!(
-                        "{}: models.{id} {mode} alias {alias:?} is too long or collides with another model id",
-                        path.display()
-                    ));
+                let other = self
+                    .models
+                    .get_key_value(&alias)
+                    .filter(|(owner, _)| *owner != id)
+                    .map(|(owner, _)| (owner, "base"))
+                    .or_else(|| seen_aliases.insert(alias.clone(), (id, mode)));
+                if let Some((other_id, other_mode)) = other {
+                    return Err(format!("Model {id:?} {mode} alias {alias:?} collides with the {other_mode} route on model {other_id:?}. Choose a different alias."));
                 }
             }
         }
-        Ok(cfg)
+        Ok(())
     }
 
     /// Canonical TOML for this catalog. Comments and unknown keys are not preserved.
@@ -725,7 +735,7 @@ fn absolute(path: &Path) -> Result<PathBuf, String> {
 pub fn run_models(args: &[String]) -> ! {
     const USAGE: &str = concat!(
         "usage: oxe models list [--config PATH] | add <path> [--kind text|image] ",
-        "[--id ID] [--ctx N] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID"
+        "[--id ID] [--ctx N] [--config PATH] [--streamed-experts] [--hot-experts-bytes N] [--multimodal] | rm ID"
     );
     if matches!(args, [flag] if flag=="--help" || flag=="-h") {
         println!("{}\n{USAGE}\n\nAvailable choices depend on the model and device. Edit profiles in models.toml or Arcade.{}", opt_ins::mode_guide(), opt_ins::model_help());
@@ -923,7 +933,7 @@ pub(super) fn image_config(
 pub fn image_setup(args: &[String]) -> Result<(), String> {
     let usage = concat!(
         "usage: oxe image inspect PATH_OR_REPO [--json] | ",
-        "oxe image add PATH_OR_REPO [--alias NAME] [--dry-run]"
+        "oxe image add PATH_OR_REPO [--alias NAME] [--config PATH] [--dry-run]"
     );
     let [command, input, flags @ ..] = args else {
         return Err(usage.into());
@@ -932,11 +942,15 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
     let mut json = false;
     let mut dry = false;
     let mut alias = None;
+    let mut config = None;
     let mut flags = flags.iter();
     while let Some(arg) = flags.next() {
         match arg.as_str() {
             "--json" if inspect => json = true,
             "--dry-run" if !inspect => dry = true,
+            "--config" if !inspect && config.is_none() => {
+                config = Some(Path::new(flags.next().ok_or(usage)?));
+            }
             "--alias" if !inspect && alias.is_none() => {
                 alias = Some(flags.next().ok_or(usage)?.as_str())
             }
@@ -952,10 +966,14 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "{} · {} · {:?}\nTransformer {:.2} GiB · recommended RAM ~{} GiB\nText encoder {} · VAE {}",
+        "{} · {} · {}\nTransformer {:.2} GiB · recommended RAM ~{} GiB\nText encoder {} · VAE {}",
         report.family,
         report.variant.as_deref().unwrap_or("variant ambiguous"),
-        report.readiness,
+        opt_ins::image_readiness_label(match report.readiness {
+            image_resolver::Readiness::RunnableNow => "RunnableNow",
+            image_resolver::Readiness::NeedsSetup => "NeedsSetup",
+            image_resolver::Readiness::RecognizedPending => "RecognizedPending",
+        }),
         report.weight_bytes as f64 / 1073741824.,
         report.recommended_ram_gib,
         report.text_encoder,
@@ -967,7 +985,7 @@ pub fn image_setup(args: &[String]) -> Result<(), String> {
     if inspect {
         return Ok(());
     }
-    register_image(&default_config_path(), report, alias, dry)
+    register_image(&absolute(&rest_config(config))?, report, alias, dry)
 }
 
 pub fn register_klein(config: &Path, manifest: serde_json::Value) -> Result<(), String> {
@@ -1743,6 +1761,47 @@ margin_bytes=1
             );
         }
     }
+    #[test]
+    fn catalog_reserves_implicit_exact_aliases_for_text_models() {
+        let catalog = |route: &str| {
+            format!(
+                r#"
+[models.demo]
+model = "/models/demo.gguf"
+context_window = 4096
+max_output = 64
+allocation_budget = {{ kv_bytes_per_position = 1, scratch_bytes = 0, mtp_state_bytes = 0, margin_bytes = 1 }}
+[models.demo.strict]
+alias = "exact"
+
+[models.other]
+model = "/models/other.gguf"
+context_window = 4096
+max_output = 64
+allocation_budget = {{ kv_bytes_per_position = 1, scratch_bytes = 0, mtp_state_bytes = 0, margin_bytes = 1 }}
+{route}
+"#
+            )
+        };
+        let path = Path::new("models.toml");
+        for mode in ["fast", "turbo"] {
+            for alias in ["demo:strict", "other:strict"] {
+                for context in [4096, 8192] {
+                    let text = catalog(&format!(
+                        "[models.other.{mode}]\nalias = '{alias}'\ncontext_window = {context}"
+                    ));
+                    let err = Config::parse(path, &text).unwrap_err();
+                    assert!(err.contains("reserved for Exact"), "{err}");
+                }
+            }
+        }
+        assert!(Config::parse(
+            path,
+            &catalog("[models.other.strict]\nalias = 'other:strict'")
+        )
+        .is_ok());
+    }
+
     #[test]
     fn image_modes_and_reserved_strict_alias() {
         let path = Path::new("models.toml");

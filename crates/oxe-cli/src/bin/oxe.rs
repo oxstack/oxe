@@ -459,10 +459,32 @@ fn cmd_npu_f32_check(_a: &Args) {
 }
 
 fn usage_line() -> String {
-    let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+    let engine_tools: Vec<_> = COMMANDS.iter().map(|(name, _)| *name).collect();
     format!(
-        "usage: oxe {} [options]  (see the source header or docs/lab-notes/M2.md)\n       oxe cluster id|probe|plan <model>|status|serve|join [--config PATH] [--nodes URL,...]\n       oxe mcp [--endpoint URL] [--fleet] | print-config --client claude|codex\n       oxe qual MODEL.gguf [strict|fast|turbo|all] [context]\n       oxe compile --help\n       oxe setup --help\n       oxe status [--endpoint URL] [--json] [--watch|-w]\n       oxe decisions [--limit N] [--json] [--endpoint URL]\n       oxe unload [--endpoint URL] [--json]\n       oxe settings --help\n       oxe models --help\n       oxe update --help\n       oxe chat [model] [prompt] [--endpoint URL]\n       oxe mesh --help\n       oxe image --help\n       oxe tune MODEL.gguf\n       oxe pack-fitq2 MODEL [--output-rotation] [--hessian H.oxh] --out DIR|MODEL.fitq2 [--sqnr-db 22 | --rco-budget-bpw N | --rco-budget-gib N | --target-bpw 3.0..3.5 | --profile fast|turbo|resident-32g-3|resident-32g-3.5] [--rco-draft-weight W]\n       oxe cache calibrate MODEL --prompts FILE --out H.oxh\n       oxe cache pack-turbo MODEL [--hessian H.oxh]\n       oxe spec-train MODEL --prompts FILE --out DRAFT.oxs2 [--heads 1..4]\n       oxe calibrate [--plan] [--write PATH] [--json] [--verbose]\n       oxe doctor [--json]\n       oxe start [--check] [--model ID] [--config PATH] [--listen ADDR]\n       oxe use claude|codex [--model ID] [--endpoint URL] [--print-command]\n       oxe pull --list | <auto|qwen4|minicpm5|nanbeige|flux|hf:owner/repo[:quant_or_file]> [--dry-run]\n       oxe run <model> [prompt] [--endpoint URL]  (chat interactively without a prompt)",
-        names.join("|")
+        "Usage: oxe <command> [options]
+
+Everyday commands
+  start       Start the local engine
+  pull        Download and register models
+  chat        Chat with the running engine
+  run         Chat with a model and start a local engine if needed
+  status      Show engine activity and memory use
+  models      List, add, or remove models
+  image       Generate, edit, inspect, or add image models
+  setup       Connect a coding agent to OXE
+  use         Launch a coding agent with a local model
+  doctor      Diagnose the engine and hardware setup
+  update      Manage engine updates
+  mcp         Serve tools for coding agents
+
+Engine management
+  serve, unload, decisions, settings, import-oxa, cluster, mesh
+
+Engineering and benchmarking
+  {}, qual, compile, tune, pack-fitq2, spec-train, calibrate
+
+Run oxe <command> --help for command options.",
+        engine_tools.join(", ")
     )
 }
 
@@ -4011,9 +4033,15 @@ mod n3_tests {
     #[test]
     fn usage_lists_every_dispatched_command_once() {
         let line = usage_line();
-        let listed = line.split_whitespace().nth(2).unwrap();
+        let (everyday, engineering) = line.split_once("Engineering and benchmarking\n").unwrap();
+        assert!(everyday.contains("Everyday commands"));
+        assert!(everyday.contains("  start ") && everyday.contains("  mcp "));
         let names: Vec<&str> = COMMANDS.iter().map(|(n, _)| *n).collect();
-        assert_eq!(listed.split('|').collect::<Vec<_>>(), names);
+        let listed = engineering.lines().next().unwrap().trim();
+        assert_eq!(
+            listed.split(", ").take(names.len()).collect::<Vec<_>>(),
+            names
+        );
         let mut unique = names.clone();
         unique.sort();
         unique.dedup();

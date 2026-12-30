@@ -86,6 +86,15 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    pub fn local() -> Self {
+        Self {
+            url: crate::settings::load().unwrap_or_default().local_endpoint(),
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Serialize, PartialEq, Debug, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -567,7 +576,7 @@ impl Transaction {
         for (i, u) in self.updates.iter().enumerate() {
             let result = read(&u.path).and_then(|current| {
                 if current != u.old {
-                    return Err(CONFLICT.into());
+                    return Err(format!("{CONFLICT} in {}", u.path.display()));
                 }
                 write(&u.path, u.new.as_deref()).map_err(|e| e.to_string())
             });
@@ -619,6 +628,35 @@ fn normalize_spec(a: Agent, options: &Options, before: &str, spec: &mut Spec) ->
     Ok(())
 }
 
+fn restore(
+    a: Agent,
+    spec: &Spec,
+    current: Option<&str>,
+    prior: &Option<String>,
+) -> Result<Option<String>> {
+    let before = prior.as_deref().unwrap_or_default();
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    if current == before {
+        return Ok(Some(current.into()));
+    }
+    // Older Continue installs serialized the entire document.
+    let legacy_yaml = if a == Agent::Continue && !current.contains('#') {
+        let mut root = parse(before, true)?;
+        edit(&mut root, &spec.add, &Value::Null, Action::Install)?;
+        Some(serde_yaml_ng::to_string(&root).map_err(|_| INVALID)?)
+    } else {
+        None
+    };
+    if legacy_yaml.as_deref() == Some(current)
+        || render(spec, before, before, Action::Install).is_ok_and(|installed| installed == current)
+    {
+        return Ok(prior.clone());
+    }
+    render(spec, current, before, Action::Remove).map(Some)
+}
+
 fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> Result<Transaction> {
     let path = marker(dir, a);
     let raw = read(&path)?;
@@ -628,27 +666,11 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         .transpose()
         .map_err(|_| "invalid setup snapshot")?;
     let installed = snapshot.is_some();
-    let options = snapshot
-        .as_ref()
-        .map(|s| s.options.clone())
-        .or_else(|| requested.cloned())
+    let options = requested
+        .cloned()
+        .or_else(|| snapshot.as_ref().map(|s| s.options.clone()))
         .unwrap_or_default();
-    if requested.is_some_and(|r| r != &options) {
-        return Err("different setup already installed; remove it before changing options".into());
-    }
-    // Keep the managed names recorded by older installs so check and uninstall still match.
-    let plain_fast_label = snapshot.as_ref().is_none_or(|s| s.plain_fast_label);
-    let mut files = specs(a, &options, plain_fast_label)?;
-    // Older snapshots own a 900-second timeout. Uninstall must match it exactly.
-    if a == Agent::Codex && options.mcp && snapshot.as_ref().is_some_and(|s| !s.long_mcp_timeout) {
-        files[0].add["mcp_servers"]["oxe"]["tool_timeout_sec"] = json!(900);
-    }
-    if snapshot
-        .as_ref()
-        .is_some_and(|s| s.originals.len() != files.len())
-    {
-        return Err(CONFLICT.into());
-    }
+    let reapply = snapshot.as_ref().is_some_and(|s| s.options != options);
     let mut report = Report {
         agent: a,
         action: "preview",
@@ -656,95 +678,110 @@ fn prepare(dir: &Path, a: Agent, requested: Option<&Options>, remove: bool) -> R
         note: String::new(),
     };
     if a == Agent::Cursor && !options.mcp_only {
-        report.note=format!("Cursor model {} requires manual Override OpenAI Base URL {}/v1. Cursor cloud cannot reach loopback. Only local MCP can be automated.",options.model,format_args!("http://{}",endpoint(&options.url)?));
+        report.note = format!(
+            "Cursor model {} requires manual Override OpenAI Base URL http://{}/v1. Cursor cloud cannot reach loopback. Only local MCP can be automated.",
+            options.model, endpoint(&options.url)?
+        );
     }
+
     let mut updates = vec![];
-    let mut originals = vec![];
-    for (i, mut spec) in files.into_iter().enumerate() {
-        let target = dir.join(spec.file);
-        let old = read(&target)?;
-        let current = old.as_deref().unwrap_or_default();
-        let before = snapshot
-            .as_ref()
-            .map_or(current, |s| s.originals[i].as_deref().unwrap_or_default());
-        normalize_spec(a, &options, before, &mut spec)?;
-        let new = if let Some(s) = &snapshot {
-            let prior = &s.originals[i];
+    if let Some(s) = &snapshot {
+        let mut files = specs(a, &s.options, s.plain_fast_label)?;
+        // Older snapshots own a 900-second timeout. Match it when checking or removing.
+        if a == Agent::Codex && s.options.mcp && !s.long_mcp_timeout {
+            files[0].add["mcp_servers"]["oxe"]["tool_timeout_sec"] = json!(900);
+        }
+        if s.originals.len() != files.len() {
+            return Err(format!("{CONFLICT} in {}", path.display()));
+        }
+        for (mut spec, prior) in files.into_iter().zip(&s.originals) {
+            let target = dir.join(spec.file);
+            let old = read(&target)?;
+            let current = old.as_deref().unwrap_or_default();
+            let before = prior.as_deref().unwrap_or_default();
+            let at_path = |error: String| format!("{}: {error}", target.display());
+            normalize_spec(a, &s.options, before, &mut spec).map_err(at_path)?;
             if !remove {
-                render(&spec, current, before, Action::Check)?;
-                continue;
+                render(&spec, current, before, Action::Check).map_err(at_path)?;
             }
-            if old.is_none() || current == before {
-                continue;
-            }
-            // Older Continue installs serialized the whole document. Recognize
-            // their exact output too, so the snapshot restores original comments.
-            let legacy_yaml = if a == Agent::Continue && !current.contains('#') {
-                let mut root = parse(before, true)?;
-                edit(&mut root, &spec.add, &Value::Null, Action::Install)?;
-                Some(serde_yaml_ng::to_string(&root).map_err(|_| INVALID)?)
-            } else {
-                None
-            };
-            if legacy_yaml.as_deref() == Some(current)
-                || render(&spec, before, before, Action::Install)
-                    .is_ok_and(|installed| installed == current)
-            {
-                prior.clone()
-            } else {
-                let restored = render(&spec, current, before, Action::Remove)?;
-                if restored == current {
-                    continue;
+            if remove || reapply {
+                let new = restore(a, &spec, old.as_deref(), prior).map_err(at_path)?;
+                if remove && new != old {
+                    redact(&mut spec.add);
+                    report.changes.push(Change {
+                        path: target.clone(),
+                        additions: spec.add,
+                    });
                 }
-                Some(restored)
+                updates.push(Update {
+                    path: target,
+                    old,
+                    new,
+                });
             }
-        } else {
-            if remove {
-                continue;
-            }
-            let data = render(&spec, current, current, Action::Install)?;
-            if data.len() as u64 > LIMIT {
-                return Err("result exceeds size limit".into());
-            }
-            originals.push(old.clone());
-            Some(data)
-        };
-        redact(&mut spec.add);
-        report.changes.push(Change {
-            path: target.clone(),
-            additions: spec.add,
-        });
-        updates.push(Update {
-            path: target,
-            old,
-            new,
-        });
+        }
     }
+
     if remove && installed {
+        updates.retain(|update| update.old != update.new);
         updates.push(Update {
             path,
             old: raw,
             new: None,
         });
-    } else if !updates.is_empty() {
-        let data = serde_json::to_string(&Snapshot {
-            options: options.clone(),
-            originals,
-            plain_fast_label,
-            long_mcp_timeout: true,
-        })
-        .map_err(|_| INVALID)?;
-        if data.len() as u64 > LIMIT {
-            return Err("backup exceeds size limit".into());
-        }
-        updates.insert(
-            0,
-            Update {
-                path,
-                old: None,
+    } else if !remove && (!installed || reapply) {
+        let files = specs(a, &options, true)?;
+        let mut originals = Vec::new();
+        for mut spec in files {
+            let target = dir.join(spec.file);
+            let prior = updates.iter().position(|update| update.path == target);
+            let (old, original) = if let Some(i) = prior {
+                let update = updates.remove(i);
+                (update.old, update.new)
+            } else {
+                let old = read(&target)?;
+                (old.clone(), old)
+            };
+            let before = original.as_deref().unwrap_or_default();
+            let at_path = |error: String| format!("{}: {error}", target.display());
+            normalize_spec(a, &options, before, &mut spec).map_err(at_path)?;
+            let data = render(&spec, before, before, Action::Install).map_err(at_path)?;
+            if data.len() as u64 > LIMIT {
+                return Err("result exceeds size limit".into());
+            }
+            originals.push(original);
+            redact(&mut spec.add);
+            report.changes.push(Change {
+                path: target.clone(),
+                additions: spec.add,
+            });
+            updates.push(Update {
+                path: target,
+                old,
                 new: Some(data),
-            },
-        );
+            });
+        }
+        if !updates.is_empty() {
+            let data = serde_json::to_string(&Snapshot {
+                options: options.clone(),
+                originals,
+                plain_fast_label: true,
+                long_mcp_timeout: true,
+            })
+            .map_err(|_| INVALID)?;
+            if data.len() as u64 > LIMIT {
+                return Err("backup exceeds size limit".into());
+            }
+            updates.retain(|update| update.old != update.new);
+            updates.insert(
+                0,
+                Update {
+                    path,
+                    old: raw,
+                    new: Some(data),
+                },
+            );
+        }
     }
     Ok(Transaction {
         report,
@@ -811,13 +848,29 @@ pub fn uninstall(a: Agent) -> Result<Report> {
 }
 
 pub fn check(a: Agent, expected: Option<&Options>, live: bool) -> Result<Report> {
-    let mut tx = prepare(&home()?, a, expected, false)?;
+    let dir = home()?;
+    let mut tx = prepare(&dir, a, None, false)?;
     if !tx.installed {
-        return Err("no oxe installation found".into());
+        return Err(format!(
+            "Not connected through OXE yet. Run `oxe setup {} --apply` or click Connect first.",
+            a.id()
+        ));
+    }
+    if expected.is_some_and(|o| o != &tx.options) {
+        return Err(format!(
+            "Setup options differ in {}. Reapply the connection to update them.",
+            dir.join(a.path()).display()
+        ));
     }
     let command = tx.options.mcp_command.as_deref().unwrap_or("oxe");
-    if tx.options.mcp && resolve(command).is_none() {
-        return Err(format!("MCP command {command} is unavailable"));
+    let local_cli = dir.join(".local/bin/oxe");
+    if tx.options.mcp
+        && resolve(command).is_none()
+        && !(command == "oxe" && local_cli.to_str().and_then(resolve).is_some())
+    {
+        return Err(format!(
+            "MCP command {command} is unavailable. Install OXE or set its executable path."
+        ));
     }
     if live {
         check_live(&tx.options)?;
@@ -835,16 +888,14 @@ fn check_live(options: &Options) -> Result<()> {
         .timeout_global(Some(Duration::from_secs(3)))
         .build()
         .new_agent();
-    if !client
-        .get(format!("http://{addr}/health"))
+    if !crate::local_get(&client, &format!("http://{addr}/health"))?
         .call()
         .is_ok_and(|r| r.status().is_success())
     {
         return Err("local /health check failed".into());
     }
 
-    let mut res = client
-        .get(format!("http://{addr}/v1/models"))
+    let mut res = crate::local_get(&client, &format!("http://{addr}/v1/models"))?
         .call()
         .ok()
         .filter(|r| r.status().is_success())
@@ -1098,6 +1149,59 @@ mod tests {
                 check_model(invalid.as_bytes(), "qwen4").unwrap_err(),
                 "invalid /v1/models response"
             );
+        }
+    }
+
+    #[test]
+    fn reapply_updates_managed_settings_and_preserves_user_edits() {
+        for agent in AGENTS {
+            let dir = tempfile::tempdir().unwrap();
+            let dir = dir.path();
+            let old = Options::default();
+            prepare(dir, agent, Some(&old), false)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let updated = Options {
+                url: "http://127.0.0.1:9090".into(),
+                model: "new-model".into(),
+                ..old
+            };
+            prepare(dir, agent, Some(&updated), false)
+                .unwrap()
+                .commit()
+                .unwrap();
+            let checked = prepare(dir, agent, None, false).unwrap();
+            assert_eq!(checked.options, updated);
+            let path = dir.join(agent.path());
+            let body = fs::read_to_string(&path).unwrap();
+            let unrelated = if agent == Agent::Codex {
+                format!("unrelated = 'keep'\n{body}")
+            } else if agent == Agent::Continue {
+                format!("{body}# keep\n")
+            } else {
+                let mut parsed: Value = serde_json::from_str(&body).unwrap();
+                parsed["unrelated"] = json!("keep");
+                parsed.to_string()
+            };
+            write(&path, Some(&unrelated)).unwrap();
+            let tools_only = Options {
+                mcp_only: true,
+                ..updated
+            };
+            prepare(dir, agent, Some(&tools_only), false)
+                .unwrap()
+                .commit()
+                .unwrap();
+            assert_eq!(
+                prepare(dir, agent, None, false).unwrap().options,
+                tools_only
+            );
+            prepare(dir, agent, None, true).unwrap().commit().unwrap();
+            let remaining = fs::read_to_string(path).unwrap();
+            assert!(remaining.contains("keep"));
+            assert!(!remaining.contains("new-model") && !remaining.contains("9090"));
+            assert!(!marker(dir, agent).exists());
         }
     }
 

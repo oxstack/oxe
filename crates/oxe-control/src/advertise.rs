@@ -31,6 +31,23 @@ pub fn valid_alias(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
+/// An implicit Exact route is reserved even when the public Exact ID is renamed.
+pub fn validate_strict_alias(
+    alias: &str,
+    base: &str,
+    mode: &str,
+    reserved: &BTreeMap<String, &str>,
+) -> Result<(), String> {
+    if let Some(owner) = reserved.get(alias) {
+        if *owner != base || mode != "strict" {
+            return Err(format!(
+                "Model {base:?} {mode} route {alias:?} is reserved for Exact on model {owner:?}. Choose a different ID or alias."
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl VariantProfile {
     pub fn validate(&self, strict: bool, max_output: u32) -> Result<(), String> {
         if self.alias.as_deref().is_some_and(|a| !valid_alias(a)) {

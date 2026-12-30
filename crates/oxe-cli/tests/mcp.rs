@@ -99,7 +99,8 @@ fn mock(listener: TcpListener) {
         let response=match expected{
             "/v1/images/prompt"=>json!({"data":[{"revised_prompt":"ok"}]}).to_string().into_bytes(),
             "/v1/models"=>json!({"data":[{"id":"art","kind":"image","capabilities":{"max_references":4}},{"id":"chat","base_id":"chat","mode":"strict","kind":"text"},{"id":"other","base_id":"chat","mode":"fast","kind":"text"}]}).to_string().into_bytes(),
-            "/_control/v1/models"=>json!({"installed":[{"id":"chat","fit":"fits_comfortably"}]}).to_string().into_bytes(),
+            "/_control/v1/models"=>json!({"installed":[{"id":"chat","fit":"fits_comfortably"},
+                {"id":"hidden","base_id":"hidden","kind":"text","advertised":false}]}).to_string().into_bytes(),
             "/v1/images/generations"|"/v1/images/edits"=>{
                 if expected.ends_with("edits"){
                     if a["snapback"]==false{
@@ -213,7 +214,10 @@ fn stdio_tool_session() {
         assert_eq!(r["isError"], false, "{r}");
         r["content"][0]["text"].as_str().unwrap().to_owned()
     };
-    assert!(text(call("oxe_list_models", json!({}))).contains("fits_comfortably"));
+    let listed = text(call("oxe_list_models", json!({})));
+    assert!(listed.contains("fits_comfortably"));
+    assert!(listed.contains("art"));
+    assert!(!listed.contains("hidden") && !listed.contains("other"));
     assert_eq!(
         call("oxe_list_image_models", json!({}))["structuredContent"]["data"][0]["id"],
         "art"

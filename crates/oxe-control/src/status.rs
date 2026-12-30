@@ -56,6 +56,10 @@ pub struct LatinVocabOnly {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ControlStatus {
     #[serde(default)]
+    pub parked_workers: Vec<ParkedWorker>,
+    #[serde(default)]
+    pub has_unloadable_workers: bool,
+    #[serde(default)]
     pub mesh_peers: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latin_vocab_only: Option<LatinVocabOnly>,
@@ -65,6 +69,12 @@ pub struct ControlStatus {
     pub warm_kv_tokens: Option<u64>,
     pub active_requests: usize,
     pub queued_requests: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ParkedWorker {
+    pub model: String,
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
